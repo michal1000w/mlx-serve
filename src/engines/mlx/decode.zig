@@ -172,6 +172,23 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
         }
     }
     try runMtpGroups(sch, mtp_buf[0..mtp_group_n]);
+    // A model's DSpark crowd wider than one group round decodes in ONE plain batched tick: the rounds would read the
+    // experts once a group, and the module keeps each state's draft context on plain rows.
+    {
+        std.sort.pdq(*Slot, ds_buf[0..ds_n], {}, struct {
+            fn lt(_: void, a: *Slot, b: *Slot) bool {
+                return @intFromPtr(a.model) < @intFromPtr(b.model);
+            }
+        }.lt);
+        var crowd_buf: [MAX_BATCH_GROUP]*Slot = undefined;
+        var crowd_n: usize = 0;
+        ds_n = splitCrowds(*Slot, ds_buf[0..ds_n], slotModel, dspark_group.MAX_SLOTS, crowd_buf[0 .. batchable_buf.len - batchable_n], &crowd_n);
+        for (crowd_buf[0..crowd_n]) |slot| {
+            if (try guardSpentTick(sch, slot)) continue;
+            batchable_buf[batchable_n] = slot;
+            batchable_n += 1;
+        }
+    }
     try dspark_group.runDsparkGroups(sch, ds_buf[0..ds_n]);
     try native_group.runNativeGroups(sch, nat_buf[0..nat_n]);
     if (batchable_n == 0) {
@@ -465,6 +482,46 @@ fn expectSoloMtpRoundFailure(latched: ?[:0]const u8, want: []const u8) !void {
     try testing.expect(slot.legacy_gen.?.spec_cost_solo);
     try testing.expectEqual(@as(u32, 0), slot.legacy_gen.?.mtp_group_cap);
     try testing.expectEqual(@as(u64, 0), sch.inflight_generated_tokens.load(.monotonic));
+}
+
+fn slotModel(s: *Slot) usize {
+    return @intFromPtr(s.model);
+}
+
+/// Moves each run of `items` (sorted by `key`) longer than `group` into `crowd` while it has room, keeping the rest in
+/// `items` in order; `crowd_n` = how many moved. Returns how many stay.
+fn splitCrowds(comptime T: type, items: []T, key: fn (T) usize, group: usize, crowd: []T, crowd_n: *usize) usize {
+    var kept: usize = 0;
+    var i: usize = 0;
+    while (i < items.len) {
+        var j = i + 1;
+        while (j < items.len and key(items[j]) == key(items[i])) j += 1;
+        if (j - i > group and crowd_n.* + (j - i) <= crowd.len) {
+            for (items[i..j]) |it| {
+                crowd[crowd_n.*] = it;
+                crowd_n.* += 1;
+            }
+        } else for (items[i..j]) |it| {
+            items[kept] = it;
+            kept += 1;
+        }
+        i = j;
+    }
+    return kept;
+}
+
+test "a model's run wider than one group goes to the crowd; narrower runs and a run with no room stay" {
+    const key = struct {
+        fn f(x: u32) usize {
+            return x / 100;
+        }
+    }.f;
+    var items = [_]u32{ 101, 102, 201, 202, 203, 204, 301, 302, 303 };
+    var crowd: [6]u32 = undefined;
+    var n: usize = 0;
+    const kept = splitCrowds(u32, &items, key, 2, crowd[0..5], &n);
+    try std.testing.expectEqualSlices(u32, &.{ 201, 202, 203, 204 }, crowd[0..n]);
+    try std.testing.expectEqualSlices(u32, &.{ 101, 102, 301, 302, 303 }, items[0..kept]);
 }
 
 test "a failed solo MTP round fails only its own request" {

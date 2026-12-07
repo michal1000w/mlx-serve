@@ -7,7 +7,7 @@ if (c >= head) {
   const int p = (c - head) / 2;
   const size_t b = i - (c - head) % 2;
   const float x1 = float(x[b]), x2 = float(x[b + 1]);
-  const float theta = scal[0] * float(row + off) * (1.0f / periods[p]);
+  const float theta = scal[0] * float(dsv41_pos(off, row)) * (1.0f / periods[p]);
   const float cs = metal::fast::cos(theta), sn = metal::fast::sin(theta);
   r = float(T((c - head) % 2 == 0 ? x1 * cs - x2 * sn : x1 * sn + x2 * cs));
 }

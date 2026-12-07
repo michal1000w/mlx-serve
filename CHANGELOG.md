@@ -6,7 +6,7 @@
 
 - **Fusion engine (experimental) for agent fleets on Qwen4, GLM-5.3-Flash and DeepSeek-V4.1.** Switch it on in Settings › Engines (`--fusion`; Model Settings says which models it serves) and agents that share a long system prompt compute it once instead of once each, so their first tokens come many times sooner; a single user runs on the same kernels and memory as on MLX.
 - **The Benchmark panel runs several agents at once and picks the engine**, reporting aggregate tokens per second and first-token times.
-- **Many agents on GLM-5.3-Flash and DeepSeek-V4.1 decode together**: up to 128 conversations share each decode step, so a fleet's total decode speed keeps rising past 16 agents instead of levelling off there.
+- **Many agents on GLM-5.3-Flash and DeepSeek-V4.1 decode together**: up to 128 conversations share each decode step, so a fleet's total decode speed keeps rising past 16 agents instead of levelling off there. DeepSeek-V4.1 with DSpark on no longer splits a fleet into rounds of 16: past 16 agents they decode in one step (about 25% more total speed at 128 agents).
 - **On M5, Qwen4 Flash-Next checks drafts and decodes long chats on the GPU's neural accelerators**, as inferd does; Model Settings shows whether the server's accelerators are on and whether the loaded model uses them, and Settings › Engines turns them off (`--no-nax`) to run as on earlier Macs.
 
 ---

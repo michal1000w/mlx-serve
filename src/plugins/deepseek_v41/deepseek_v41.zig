@@ -523,6 +523,9 @@ pub const Dsv41Model = struct {
     /// The query tail: `rope_kernel`'s roped channels alone.
     rope_tail_only_kernel: mlx.mlx_fast_metal_kernel,
     kv_row_kernel: mlx.mlx_fast_metal_kernel,
+    /// `rope_kernel` and `kv_row_kernel` with a position a row (`dsv41_pos`): a batch's rows roped in one launch.
+    rope_rows_kernel: ?mlx.mlx_fast_metal_kernel = null,
+    kv_rows_kernel: ?mlx.mlx_fast_metal_kernel = null,
     engram_kernel: mlx.mlx_fast_metal_kernel,
     moe_gu_kernel: mlx.mlx_fast_metal_kernel,
     moe_dn_kernel: mlx.mlx_fast_metal_kernel,
@@ -628,6 +631,8 @@ pub const Dsv41Model = struct {
         _ = mlx.mlx_fast_metal_kernel_free(self.rope_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.rope_tail_only_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.kv_row_kernel);
+        if (self.rope_rows_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (self.kv_rows_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(self.engram_kernel);
         self.dec.deinit();
         gtwin.deinit();
@@ -1996,6 +2001,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         .rope_kernel = try buildKernel("dsv41_rope_tail", &.{ "x", "periods", "off", "scal" }, &.{"out"}, ROPE_TAIL_SOURCE, FP8_HEADER),
         .rope_tail_only_kernel = try buildKernel("dsv41_rope_tail_only", &.{ "x", "periods", "off", "scal" }, &.{"out"}, qtail.rope_tail_only_source, ""),
         .kv_row_kernel = try buildKernel("dsv41_kv_row", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, KV_ROW_SOURCE, FP8_HEADER),
+        .rope_rows_kernel = try buildKernel("dsv41_rope_rows", &.{ "x", "periods", "off", "scal" }, &.{"out"}, ROPE_TAIL_SOURCE, FP8_HEADER),
+        .kv_rows_kernel = try buildKernel("dsv41_kv_rows", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, KV_ROW_SOURCE, FP8_HEADER),
         .engram_kernel = try buildKernel("dsv41_engram", &ENGRAM_INS, &.{"out"}, ENGRAM_SOURCE, ""),
         .moe_gu_kernel = try buildKernel("dsv41_moe_gu", &MOE_GU_INS, &.{"out"}, MOE_GU_SOURCE, MOE_HEADER),
         .moe_dn_kernel = try buildKernel("dsv41_moe_dn", &MOE_DN_INS, &.{"out"}, MOE_DN_SOURCE, MOE_HEADER),
@@ -2684,9 +2691,15 @@ pub fn ropeQat(sc: *Scope, m: *const Dsv41Model, x: A, periods: A, offset: A, sc
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, m.rope_kernel, iv, cfg, sc.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try rowsKernel(m.rope_kernel, m.rope_rows_kernel, offset), iv, cfg, sc.s));
     var o = mlx.mlx_array_new();
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
+}
+
+/// A rope kernel for `off`: a 0-d offset takes `one`, a position a row `rows`.
+fn rowsKernel(one: mlx.mlx_fast_metal_kernel, rows: ?mlx.mlx_fast_metal_kernel, off: A) !mlx.mlx_fast_metal_kernel {
+    if (mlx.mlx_array_ndim(off) == 0) return one;
+    return rows orelse error.Dsv41RopeRows;
 }
 
 /// The query tail: `ropeTail`'s roped channels of `x` [L, H, D] alone, [L, H, rope dims]: the same words as
@@ -3195,7 +3208,7 @@ pub const Shared = struct {
     /// so its MoE routes the last row only (`moeLast`).
     last_row: bool = false,
     /// A batch's projections made over every state's rows, this state's slice: the compressor's (`compProj`), the
-    /// indexer's queries before their rope `[L, heads * dim]` and its head weights.
+    /// indexer's roped queries `[L, heads, dim]` f32 and its head weights.
     comp_proj: A = none,
     idx_q: A = none,
     idx_w: A = none,
@@ -3842,7 +3855,7 @@ pub fn kvRow(sc: *Scope, m: *Dsv41Model, ly: *const Layer, periods: A, kv: A, po
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, m.kv_row_kernel, iv, cfg, sc.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try rowsKernel(m.kv_row_kernel, m.kv_rows_kernel, pos), iv, cfg, sc.s));
     var o = mlx.mlx_array_new();
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
@@ -4020,8 +4033,7 @@ pub fn topkRows(sc: *Scope, m: *const Dsv41Model, x: A, k: usize) !A {
 pub fn indexer(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, iw: *const Idx, x: A, qr: A, p0: usize, sh: *Shared) !A {
     const c = &m.cfg;
     const L = dim(x, 0);
-    const raw = if (sh.idx_q.ctx != null) sh.idx_q else try iw.wq_b.apply(sc, qr);
-    const q = try ropeQat(sc, m, try sc.reshape(raw, &.{ ci(L), ci(c.dsv4_index_n_heads), ci(c.dsv4_index_head_dim) }), m.rope_yarn.fwd, try sc.i(ci(p0)), 1.0, .fp4_ue8m0, .float32);
+    const q = if (sh.idx_q.ctx != null) sh.idx_q else try ropeQat(sc, m, try sc.reshape(try iw.wq_b.apply(sc, qr), &.{ ci(L), ci(c.dsv4_index_n_heads), ci(c.dsv4_index_head_dim) }), m.rope_yarn.fwd, try sc.i(ci(p0)), 1.0, .fp4_ue8m0, .float32);
     return indexerQ(sc, m, st, li, if (sh.idx_w.ctx != null) sh.idx_w else try rowLinear(sc, &iw.weights_proj, x), q, p0, sh);
 }
 /// the widest call the indexer's linears give the gemv twin, a verify's widest (5 drafts and the bonus
@@ -7526,14 +7538,22 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
     const x = try sc.concat(parts, 0);
     var a: [4]A = undefined; // the attention's pre, post, comb; its input
     try runRegion(&sc, m, li, .attn_in, &.{ x, try sc.concat(sp.pres, 0) }, &a);
-    // The projections read their weights once for every state's rows; the rope, the state and the attention are each
-    // state's own.
+    // The projections read their weights once for every state's rows and rope each row at its own position; the
+    // state and the attention are each state's own.
     var q: [3]A = undefined; // query heads, window rows, query latents
     try runRegion(&sc, m, li, .q_rows, &.{a[3]}, &q);
-    // The compressor's and the indexer's projections too, where the layer has them.
+    const pos_h = try gpa.alloc(i32, sp.L);
+    defer gpa.free(pos_h);
+    for (states, 0..) |st, k| {
+        const lo, const hi = sp.bounds(k);
+        for (pos_h[lo..hi], 0..) |*o, r| o.* = @intCast(st.n + r);
+    }
+    const pos = try sc.ints(pos_h, &.{ci(sp.L)});
     const ly = &m.layers[li];
+    const pj_all = try ropeProj(&sc, m, ly, ropeFor(m, li).fwd, .{ .q = q[0], .kv = q[1], .qr = q[2] }, pos);
+    // The compressor's and the indexer's projections too, where the layer has them.
     const comp_all = if (ly.comp) |*cw| try compProj(&sc, m, li, cw, a[3]) else none;
-    const iq_all = if (ly.idx) |*iw| try iw.wq_b.apply(&sc, q[2]) else none;
+    const iq_all = if (ly.idx) |*iw| try ropeQat(&sc, m, try sc.reshape(try iw.wq_b.apply(&sc, q[2]), &.{ ci(sp.L), ci(m.cfg.dsv4_index_n_heads), ci(m.cfg.dsv4_index_head_dim) }), m.rope_yarn.fwd, pos, 1.0, .fp4_ue8m0, .float32) else none;
     const iw_all = if (ly.idx) |*iw| try iw.weights_proj.apply(&sc, a[3]) else none;
     const heads = try gpa.alloc(A, N);
     defer gpa.free(heads);
@@ -7545,8 +7565,7 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
         if (comp_all.ctx != null) sh.comp_proj = try ssc.slice(comp_all, 0, lo, hi);
         if (iq_all.ctx != null) sh.idx_q = try ssc.slice(iq_all, 0, lo, hi);
         if (iw_all.ctx != null) sh.idx_w = try ssc.slice(iw_all, 0, lo, hi);
-        const rows: Proj = .{ .q = try ssc.slice(q[0], 0, lo, hi), .kv = try ssc.slice(q[1], 0, lo, hi), .qr = try ssc.slice(q[2], 0, lo, hi) };
-        const pj = try ropeProj(&ssc, m, &m.layers[li], ropeFor(m, li).fwd, rows, try ssc.i(ci(st.n)));
+        const pj: Proj = .{ .q = try ssc.slice(pj_all.q, 0, lo, hi), .kv = try ssc.slice(pj_all.kv, 0, lo, hi), .qr = try ssc.slice(pj_all.qr, 0, lo, hi) };
         o.* = try sc.keep(ssc.out(try attentionHeads(&ssc, m, st, li, try ssc.slice(a[3], 0, lo, hi), st.n, &sh, pj)));
         hold(&sp.topks[k], sh.topk);
         hold(&sp.cands[k], sh.cand);
@@ -9624,6 +9643,58 @@ test "dsv41 decode attention: rows split across threadgroups give the one-thread
         defer gpa.free(got);
         for (got, one) |a, b| try testing.expectApproxEqAbs(b, a, 1e-2 * @max(1.0, @abs(b)));
     }
+}
+
+test "dsv41 rope: a batch's rows roped at their own positions equal one call a row, bit for bit" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    var m: Dsv41Model = undefined;
+    m.cfg = .{};
+    m.cfg.dsv4_rope_head_dim = 64;
+    m.qat_off = false;
+    m.rope_kernel = try buildKernel("dsv41_rope_tail", &.{ "x", "periods", "off", "scal" }, &.{"out"}, ROPE_TAIL_SOURCE, FP8_HEADER);
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.rope_kernel);
+    m.rope_rows_kernel = try buildKernel("dsv41_rope_rows", &.{ "x", "periods", "off", "scal" }, &.{"out"}, ROPE_TAIL_SOURCE, FP8_HEADER);
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.rope_rows_kernel.?);
+    m.kv_row_kernel = try buildKernel("dsv41_kv_row", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, KV_ROW_SOURCE, FP8_HEADER);
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.kv_row_kernel);
+    m.kv_rows_kernel = try buildKernel("dsv41_kv_rows", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, KV_ROW_SOURCE, FP8_HEADER);
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.kv_rows_kernel.?);
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 11));
+    var per: [32]f32 = undefined;
+    for (&per, 0..) |*v, k| v.* = std.math.pow(f32, 10000, @as(f32, @floatFromInt(k)) / 32);
+    const periods = try sc.keep(mlx.mlx_array_new_data(&per, &[_]c_int{32}, 1, .float32));
+    const pos = [_]i32{ 7, 300, 0, 4095 };
+    const posa = try sc.ints(&pos, &.{pos.len});
+    var t: [3]A = undefined;
+    for ([_][]const c_int{ &.{ 4, 8, 512 }, &.{ 4, 512 }, &.{512} }, &t) |sh, *o| {
+        var r = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_random_normal(&r, sh.ptr, sh.len, .bfloat16, 0, 1, key, sc.s));
+        o.* = try sc.keep(r);
+    }
+    var ly: Layer = undefined;
+    ly.kv_norm = t[2];
+    for ([_]?Qat{ null, .fp4_ue8m0 }) |qk| {
+        const got = try hostF32(try ropeQat(&sc, &m, t[0], periods, posa, 1.0, qk, .float32));
+        defer gpa.free(got);
+        var rows: [pos.len]A = undefined;
+        for (&rows, pos, 0..) |*o, p, r| o.* = try ropeQat(&sc, &m, try sc.slice(t[0], 0, r, r + 1), periods, try sc.i(p), 1.0, qk, .float32);
+        const want = try hostF32(try sc.concat(&rows, 0));
+        defer gpa.free(want);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
+    }
+    const got = try hostF32(try kvRow(&sc, &m, &ly, periods, t[1], posa));
+    defer gpa.free(got);
+    var rows: [pos.len]A = undefined;
+    for (&rows, pos, 0..) |*o, p, r| o.* = try kvRow(&sc, &m, &ly, periods, try sc.slice(t[1], 0, r, r + 1), try sc.i(p));
+    const want = try hostF32(try sc.concat(&rows, 0));
+    defer gpa.free(want);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
 }
 
 test "dsv41 decode attention: the folded inverse rope is ropeTail of the heads, bit for bit" {

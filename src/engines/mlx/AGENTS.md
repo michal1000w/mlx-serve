@@ -106,6 +106,8 @@ Prefix cache (RAM + SSD):
 - **SSD-first** (qwen4 + disk tier, or `--no-prefix-cache-ram` + disk): SSD-only retains no idle RAM KV; writes ride `engines/mlx/cache/ssd/writer.zig`; a checkout is a PROMISE until append donates (`donateCheckout`/`releaseCheckout`).
 - **An index into `DiskTier.entries` does not survive a call that can evict** (`refreshDiskBudget`, `gcToBudget`, `dropPoisonedEntries` swap-remove): carry the entry's id across it (`indexOfId`). A stale index freed another entry's arrays (SIGABRT) or served its rows.
 - **The batched pad-waste cap reads `KVCache.kvLenForBatching`**, never `cache.step`.
+- **A model's spec crowd wider than one group round decodes in ONE plain batched tick** (MTP `mtpCrowdThresholdFor`, DSpark
+  `splitCrowds`): group rounds re-read every routed expert once a group; DSpark keeps its draft context on plain rows.
 - **A batch-group array is sized by `MAX_BATCH_GROUP`, never a literal** (`scripts/lint_pins.txt`): a `[32]` pad-waste
   buffer took 64 DeepSeek-V4.1 slots in ReleaseFast and the server died with SIGBUS.
 - **An in-place SSD commit bills by MEASURE** (`nonChunkBytes` after − before, #573): the per-term delta in `appendSsmOnly` under-billed whole checkpoint lists in ReleaseFast builds and the tier outgrew its cap. Its guard is red only under `zig build test -Doptimize=ReleaseFast`.

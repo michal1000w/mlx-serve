@@ -28,3 +28,6 @@ inline float dsv41_e2m1(float v) {
   const float lut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
   return metal::sign(v) * lut[k];
 }
+// Row `r`'s rope position: a call's offset plus `r`, or (an array a row) its own.
+inline int dsv41_pos(int off, int r) { return r + off; }
+template <typename P> inline int dsv41_pos(P off, int r) { return off[r]; }
