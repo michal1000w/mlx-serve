@@ -1,3 +1,8 @@
+> **This is a fork of [ddalcu/mlx-serve](https://github.com/ddalcu/mlx-serve)** by [michal1000w](https://github.com/michal1000w), who wrote the changes below. Everything else is upstream's work.
+>
+> - **Fusion engine (experimental), for agent fleets on Qwen4** (`qwen4_exp`, `qwen4`, `qwen4_moe`, and their `_text` variants). When several agents share a long system prompt, it is prefilled once and the other agents restore it, instead of every agent prefilling it again. To turn it on, open **Model Settings → Engine → "Fusion (experimental)"**. On an M2 Max with Qwen4-35B-A3B 8-bit and agents sharing a 4.4k-token prompt, total throughput went from 29–31 to 85–140 tok/s at 8–32 agents. The slowest first token went from 61–256 s to 8–15 s. Single-user speed is unchanged.
+> - **The Benchmark panel runs several agents at once.** It has 1 to 32 concurrent agents, a shared-prefix toggle and an engine picker, and reports total tokens per second and first-token times.
+
 ![MLX-Serve, a local LLM and media server for Apple Silicon](website/assets/mlx-serve-header.jpg)
 
 # MLX-Serve
