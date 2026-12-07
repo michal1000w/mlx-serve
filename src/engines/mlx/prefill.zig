@@ -668,6 +668,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 null,
             .branch_cut = branch_cut,
             .branch_hook = if (branch_cut != null) .{ .ctx = &branch_ctx, .call = fusion_branch.BranchCtx.call } else null,
+            .branch_by_plugin = branch_cut != null and fusion_branch.cutByPlugin(slot),
             .chunk_width_hook = if (scheduler_mod.prefill_chunk_adapt != null and !slot.prompt_logprobs)
                 .{ .ctx = &width_ctx, .call = chunkWidthCb, .confirm = chunkWidenConfirmCb }
             else

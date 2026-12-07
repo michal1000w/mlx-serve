@@ -1039,8 +1039,8 @@ pub const AuxExport = extern struct {
 /// Every call runs on the inference thread, except `free` at process teardown, which runs on the thread tearing the
 /// model down after the inference thread has exited. A snapshot's caller owns it until `free`.
 pub const AuxHooks = extern struct {
-    /// The smallest table a host accepts: the required members. `import_plan_details` and `settings_key` are optional
-    /// tails, absent from a table that ends before them.
+    /// The smallest table a host accepts: the required members. `import_plan_details`, `settings_key`, `branch_arm`
+    /// and `branch_take` are optional tails, absent from a table that ends before them.
     pub const min_size = @offsetOf(AuxHooks, "import_plan_details");
 
     size: u32 = @sizeOf(AuxHooks),
@@ -1081,6 +1081,13 @@ pub const AuxHooks = extern struct {
     /// A hash of this loaded instance's settings that change the bytes it caches, beyond the engine's own (a numerics
     /// lever, the arm the load chose). Hosts refuse a peer's entry when it differs; null contributes nothing.
     settings_key: ?*const fn (m: *anyopaque) callconv(.c) u64 = null,
+    /// Fusion: keep the slot's state exact at absolute position `pos`, inside the armed prompt (no shortcut chunk may
+    /// end there), so `branch_take` can hand over a snapshot when the prefill stands at it. Null: no branch snapshots.
+    branch_arm: ?*const fn (m: *anyopaque, slot: u32, pos: u64) callconv(.c) Verdict = null,
+    /// A snapshot of the slot's live state at the armed branch position, which it must stand at; the live state and
+    /// its armed prompt capture are untouched. A null `out` with `.ok`: nothing to hand over; `out` stays null on any
+    /// refusal.
+    branch_take: ?*const fn (m: *anyopaque, slot: u32, out: *Handle) callconv(.c) Verdict = null,
 };
 
 pub const CacheHooks = extern struct {

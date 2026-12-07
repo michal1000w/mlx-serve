@@ -1009,6 +1009,70 @@ test "deepseek_v41 aux: a prompt abandoned mid-prefill leaves a snapshot at its 
     try testing.expectEqualSlices(f32, cold, warm);
 }
 
+// Bar: Fusion's branch snapshot, taken mid-prefill while the prompt goes on, restores another slot to the state the
+// live slot stood in: both finish the prompt to the same logits, and the live slot still captures its own end.
+test "deepseek_v41 aux: a branch snapshot at an armed cut serves a sibling bit for bit while the prompt goes on" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const files = try fixture.v41Files(arena.allocator(), 7);
+    var p: [40]u32 = undefined;
+    for (&p, 0..) |*id, i| id.* = @intCast((i * 7 + 3) % 90 + 2);
+    const cut = 23;
+    const t = try Twin.open(files, "");
+    defer t.close();
+    const aux = v41.table.cache.aux orelse return error.MissingAuxHooks;
+    const arm = aux.branch_arm orelse return error.MissingBranchHooks;
+    const take = aux.branch_take orelse return error.MissingBranchHooks;
+
+    try testing.expect(aux.begin_prompt(t.m, 1, .of(&p), .{}, 0, true).isOk());
+    try testing.expect(!arm(t.m, 1, p.len - 1).isOk()); // at the prompt's own capture
+    try testing.expect(arm(t.m, 1, cut).isOk());
+    var none: abi.Handle = null;
+    try testing.expect(take(t.m, 1, &none).isOk());
+    try testing.expect(none == null); // not there yet
+    // The first chunk resets the state (position 0): the mark survives it.
+    testing.allocator.free(try slotForward(t, .prefill, &.{1}, p[0..9], &.{0}));
+    testing.allocator.free(try slotForward(t, .prefill, &.{1}, p[9..cut], &.{9}));
+    var branch: abi.Handle = null;
+    defer aux.free(t.m, branch);
+    try testing.expect(take(t.m, 1, &branch).isOk());
+    try testing.expect(branch != null);
+    var info: abi.AuxSnapshotInfo = .{};
+    try testing.expect(aux.describe(t.m, branch, &info).isOk());
+    try testing.expectEqual(@as(u64, cut), info.n);
+    try testing.expectEqualSlices(u32, p[0..cut], info.ids.slice());
+
+    // The leader goes on over the buffers the branch shares, and still captures its own end.
+    testing.allocator.free(try slotForward(t, .prefill, &.{1}, p[cut .. p.len - 1], &.{cut}));
+    const live = try slotForward(t, .prefill, &.{1}, p[p.len - 1 ..], &.{@intCast(p.len - 1)});
+    defer testing.allocator.free(live);
+    try testing.expect(take(t.m, 1, &none).isOk());
+    try testing.expect(none == null); // past the cut
+    var end: abi.Handle = null;
+    defer aux.free(t.m, end);
+    try testing.expect(aux.snapshot(t.m, 1, &end).isOk());
+    try testing.expect(aux.describe(t.m, end, &info).isOk());
+    try testing.expectEqual(@as(u64, p.len - 1), info.n);
+
+    // A sibling restored at the cut finishes the same prompt to the leader's logits.
+    try testing.expect(aux.restore_at(t.m, 2, branch, cut).isOk());
+    try testing.expect(aux.begin_prompt(t.m, 2, .of(&p), .{}, cut, true).isOk());
+    testing.allocator.free(try slotForward(t, .prefill, &.{2}, p[cut .. p.len - 1], &.{cut}));
+    const warm = try slotForward(t, .prefill, &.{2}, p[p.len - 1 ..], &.{@intCast(p.len - 1)});
+    defer testing.allocator.free(warm);
+    for (live) |value| try testing.expect(std.math.isFinite(value));
+    try testing.expectEqualSlices(f32, live, warm);
+
+    // Taking the branch leaves the leader where an unarmed prompt over the same chunks stands.
+    try testing.expect(aux.begin_prompt(t.m, 3, .of(&p), .{}, 0, true).isOk());
+    for ([_][2]usize{ .{ 0, 9 }, .{ 9, cut }, .{ cut, p.len - 1 } }) |c|
+        testing.allocator.free(try slotForward(t, .prefill, &.{3}, p[c[0]..c[1]], &.{@intCast(c[0])}));
+    const plain = try slotForward(t, .prefill, &.{3}, p[p.len - 1 ..], &.{@intCast(p.len - 1)});
+    defer testing.allocator.free(plain);
+    try testing.expectEqualSlices(f32, plain, live);
+}
+
 test "deepseek_v41 aux: disabled capture and short prompts retain no checkpoint" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

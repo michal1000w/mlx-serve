@@ -2602,7 +2602,7 @@
 "Int8 prefill (lossy)" = "Int8 预填充（有损）";
 "Faster prompt processing by quantizing activations to int8. Changes numerics; needs an M5-class GPU (Qwen3.5/3.8: with a DFlash drafter)." = "通过将激活量化为 int8 加快提示词处理速度。会改变数值精度；需要 M5 系列 GPU（Qwen3.5/3.8 需配合 DFlash 草稿模型）。";
 "Pushes the final loop pass away from an earlier one. Changes output; Logits and Adaptive run the final layers twice, so decode is slower." = "使最终循环轮次远离较早轮次。会改变输出；Logits 和自适应模式会运行两次最后几层，因此解码较慢。";
-"What serves this model; Automatic leaves it to the server. The Neural Engine leaves the GPU free (text only; the first load on this Mac compiles it for minutes). Fusion, for agent fleets on Qwen4, is switched on for every model in Settings › Engines." = "运行此模型的后端；“自动”由服务器决定。神经网络引擎可释放 GPU（仅限文本；首次在这台 Mac 上加载需编译数分钟）。面向 Qwen4 智能体集群的 Fusion 在 设置 › 引擎 中为所有模型统一开启。";
+"What serves this model; Automatic leaves it to the server. The Neural Engine leaves the GPU free (text only; the first load on this Mac compiles it for minutes). Fusion, for agent fleets on Qwen4, GLM-5.3-Flash and DeepSeek-V4.1, is switched on for every model in Settings › Engines." = "运行此模型的后端；“自动”由服务器决定。神经网络引擎可释放 GPU（仅限文本；首次在这台 Mac 上加载需编译数分钟）。面向 Qwen4、GLM-5.3-Flash 和 DeepSeek-V4.1 智能体集群的 Fusion 在 设置 › 引擎 中为所有模型统一开启。";
 "Config overrides" = "配置覆盖";
 "A JSON object the server deep-merges into this model's config.json at load — the per-model form of --config-overrides. A rope the model was not trained with reads as one-token answers: state it here as rope_parameters (rope_type yarn, its factor and original_max_position_embeddings) and raise max_position_embeddings with it. A launch --config-overrides wins a key both name." = "加载时由服务器深度合并到模型 config.json 中的 JSON 对象 —— 即 --config-overrides 的单模型形式。若使用了模型未训练过的 RoPE 导致只输出单个词元，请在此通过 rope_parameters 指定（rope_type 为 yarn、factor 及 original_max_position_embeddings）并同步提高 max_position_embeddings。若启动参数 --config-overrides 指定了相同键，则以启动参数为准。";
 "Fills the box with the rope document this model's plugin advertises, and sets the context size to what it resolves to." = "用此模型插件声明的 RoPE 配置填充输入框，并将上下文长度设为解析后的值。";
@@ -3127,9 +3127,9 @@
 "M5 tensor-unit attention: off with a quantized KV cache (its packed-KV kernels serve it)." = "M5 张量单元注意力：使用量化 KV 缓存时关闭（由其打包 KV 内核处理）。";
 "M5 tensor-unit attention: disabled (MLX_SERVE_NAX_ATTN=0)." = "M5 张量单元注意力：已禁用（MLX_SERVE_NAX_ATTN=0）。";
 "Fusion engine" = "Fusion 引擎";
-"Qwen4 models serve as Fusion: agents that share a long prompt compute it once, so their first tokens come much sooner. A model's own engine setting wins." = "Qwen4 模型以 Fusion 提供服务：共享长提示的智能体只计算一次，首个令牌来得快得多。模型自身的引擎设置优先。";
+"Qwen4, GLM-5.3-Flash and DeepSeek-V4.1 models serve as Fusion: agents that share a long prompt compute it once, so their first tokens come much sooner. A model's own engine setting wins." = "Qwen4、GLM-5.3-Flash 和 DeepSeek-V4.1 模型以 Fusion 提供服务：共享长提示的智能体只计算一次，首个令牌来得快得多。模型自身的引擎设置优先。";
 "Off runs every model, Fusion included, as on an M1–M4 Mac: still fast, without the GPU's tensor units. Changes nothing on earlier Macs." = "关闭后，所有模型（包括 Fusion）都像在 M1–M4 Mac 上一样运行：依然很快，只是不使用 GPU 的张量单元。在较早的 Mac 上没有变化。";
-"The MLX engine for agent fleets on Qwen4. Model Settings shows which models support it." = "面向 Qwen4 智能体集群的 MLX 引擎。模型设置会显示哪些模型支持它。";
+"The MLX engine for agent fleets on Qwen4, GLM-5.3-Flash and DeepSeek-V4.1. Model Settings shows which models support it." = "面向 Qwen4、GLM-5.3-Flash 和 DeepSeek-V4.1 智能体集群的 MLX 引擎。模型设置会显示哪些模型支持它。";
 "Fusion: in use for this model." = "Fusion：此模型正在使用。";
 "Fusion: supported and switched on; it applies once the server restarts with it and this model loads." = "Fusion：支持且已开启；服务器以此设置重启并加载此模型后生效。";
 "Fusion: chosen for this model; it applies the next time this model loads." = "Fusion：已为此模型选择；下次加载此模型时生效。";

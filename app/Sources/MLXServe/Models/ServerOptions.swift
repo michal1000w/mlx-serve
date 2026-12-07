@@ -260,7 +260,7 @@ struct ServerOptions: Codable, Equatable {
     /// `ds4_ssd_streaming = false`.
     var ssdStreaming: Bool = false
 
-    /// `--fusion`: every model Fusion supports (the Qwen4 family) serves as Fusion; a model's own engine
+    /// `--fusion`: every model Fusion supports (Qwen4, GLM-5.3-Flash, DeepSeek-V4.1) serves as Fusion; a model's own engine
     /// setting outranks it. Off mirrors the server default.
     var fusionEngine: Bool = false
     /// `--no-nax` when off: no M5 Neural Accelerator kernel runs (MLX's or mlx-serve's), so every model,
@@ -1352,7 +1352,7 @@ extension ServerOptions {
             needsRestart: true),
         "fusionEngine": .init(
             title: "Fusion engine",
-            explainer: "Qwen4 models serve as Fusion: agents that share a long prompt compute it once, so their first tokens come much sooner. A model's own engine setting wins.",
+            explainer: "Qwen4, GLM-5.3-Flash and DeepSeek-V4.1 models serve as Fusion: agents that share a long prompt compute it once, so their first tokens come much sooner. A model's own engine setting wins.",
             needsRestart: true),
         "m5Accelerators": .init(
             title: "M5 Neural Accelerators",

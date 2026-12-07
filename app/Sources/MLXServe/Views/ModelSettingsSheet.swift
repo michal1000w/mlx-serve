@@ -356,7 +356,7 @@ struct ModelSettingsSheet: View {
                         Text(ModelSettingsApply.engineLabel(e)).font(.app(.body)).tag(e)
                     }
                 }
-                .help("What serves this model; Automatic leaves it to the server. The Neural Engine leaves the GPU free (text only; the first load on this Mac compiles it for minutes). Fusion, for agent fleets on Qwen4, is switched on for every model in Settings › Engines.")
+                .help("What serves this model; Automatic leaves it to the server. The Neural Engine leaves the GPU free (text only; the first load on this Mac compiles it for minutes). Fusion, for agent fleets on Qwen4, GLM-5.3-Flash and DeepSeek-V4.1, is switched on for every model in Settings › Engines.")
                 }
                 if let note = ModelSettingsApply.fusionInfo(engines: live?.engines ?? [],
                                                              servedEngine: live?.loaded == true ? live?.engineName : nil,

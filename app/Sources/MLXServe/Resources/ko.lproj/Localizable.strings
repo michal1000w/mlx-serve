@@ -2542,12 +2542,12 @@
 "M5 tensor-unit attention: off with a quantized KV cache (its packed-KV kernels serve it)." = "M5 텐서 유닛 어텐션: 양자화된 KV 캐시에서는 꺼짐(패킹된 KV 커널이 처리).";
 "M5 tensor-unit attention: disabled (MLX_SERVE_NAX_ATTN=0)." = "M5 텐서 유닛 어텐션: 비활성화됨(MLX_SERVE_NAX_ATTN=0).";
 "Fusion engine" = "Fusion 엔진";
-"Qwen4 models serve as Fusion: agents that share a long prompt compute it once, so their first tokens come much sooner. A model's own engine setting wins." = "Qwen4 모델을 Fusion으로 제공합니다. 긴 프롬프트를 공유하는 에이전트는 한 번만 계산하므로 첫 토큰이 훨씬 빨리 나옵니다. 모델별 엔진 설정이 우선합니다.";
+"Qwen4, GLM-5.3-Flash and DeepSeek-V4.1 models serve as Fusion: agents that share a long prompt compute it once, so their first tokens come much sooner. A model's own engine setting wins." = "Qwen4, GLM-5.3-Flash, DeepSeek-V4.1 모델을 Fusion으로 제공합니다. 긴 프롬프트를 공유하는 에이전트는 한 번만 계산하므로 첫 토큰이 훨씬 빨리 나옵니다. 모델별 엔진 설정이 우선합니다.";
 "Off runs every model, Fusion included, as on an M1–M4 Mac: still fast, without the GPU's tensor units. Changes nothing on earlier Macs." = "끄면 Fusion을 포함한 모든 모델이 M1–M4 Mac에서처럼 실행됩니다. 여전히 빠르지만 GPU의 텐서 유닛은 쓰지 않습니다. 이전 Mac에서는 변화가 없습니다.";
-"The MLX engine for agent fleets on Qwen4. Model Settings shows which models support it." = "Qwen4 에이전트 무리를 위한 MLX 엔진입니다. 지원하는 모델은 모델 설정에 표시됩니다.";
+"The MLX engine for agent fleets on Qwen4, GLM-5.3-Flash and DeepSeek-V4.1. Model Settings shows which models support it." = "Qwen4, GLM-5.3-Flash, DeepSeek-V4.1 에이전트 무리를 위한 MLX 엔진입니다. 지원하는 모델은 모델 설정에 표시됩니다.";
 "Fusion: in use for this model." = "Fusion: 이 모델에서 사용 중.";
 "Fusion: supported and switched on; it applies once the server restarts with it and this model loads." = "Fusion: 지원되며 켜져 있음. 서버가 이 설정으로 다시 시작되고 이 모델을 불러오면 적용됩니다.";
 "Fusion: chosen for this model; it applies the next time this model loads." = "Fusion: 이 모델에 선택됨. 이 모델을 다음에 불러올 때 적용됩니다.";
 "Fusion: supported. Turn it on in Settings › Engines." = "Fusion: 지원됨. 설정 › 엔진에서 켜세요.";
 "Fusion: supported, but this model's engine is set to %@." = "Fusion: 지원되지만 이 모델의 엔진이 %@(으)로 설정되어 있습니다.";
-"What serves this model; Automatic leaves it to the server. The Neural Engine leaves the GPU free (text only; the first load on this Mac compiles it for minutes). Fusion, for agent fleets on Qwen4, is switched on for every model in Settings › Engines." = "이 모델을 실행하는 엔진입니다. 자동은 서버가 결정합니다. Neural Engine은 GPU를 비워 둡니다(텍스트 전용, 이 Mac에서 처음 불러올 때 몇 분 동안 컴파일). Qwen4 에이전트 플릿용 Fusion은 설정 › 엔진에서 모든 모델에 대해 켭니다.";
+"What serves this model; Automatic leaves it to the server. The Neural Engine leaves the GPU free (text only; the first load on this Mac compiles it for minutes). Fusion, for agent fleets on Qwen4, GLM-5.3-Flash and DeepSeek-V4.1, is switched on for every model in Settings › Engines." = "이 모델을 실행하는 엔진입니다. 자동은 서버가 결정합니다. Neural Engine은 GPU를 비워 둡니다(텍스트 전용, 이 Mac에서 처음 불러올 때 몇 분 동안 컴파일). Qwen4, GLM-5.3-Flash, DeepSeek-V4.1 에이전트 플릿용 Fusion은 설정 › 엔진에서 모든 모델에 대해 켭니다.";

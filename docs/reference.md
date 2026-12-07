@@ -354,7 +354,7 @@ document) and end in their own turn. It is the MLX engine (same kernels, MTP, ba
 scheduling rule: a lone user runs the same kernels, MTP and memory, with at most one extra chunk boundary (and
 checkpoint) where the prompt shares 512+ tokens with a cached entry past what it restored.
 
-- **Who**: the `qwen4_exp` plugin's model types (`fusion.supportsModelType`). `/v1/models` lists `"fusion"` in a
+- **Who**: the model types of the `qwen4_exp`, `glm5_next` and `deepseek_v41` plugins (`fusion.supportsModelType`). `/v1/models` lists `"fusion"` in a
   row's `engines` for them only and reports `meta.engine: "fusion"` when it serves; the setting on any other type
   logs `[fusion] engine "fusion" does not serve model type …` and the model serves as MLX (`model_settings_apply`).
 - **Rule** (`fusion_branch.cutFor` at each prefill start, after the slot's own restore at R; `fusion.pickCut`): X =
@@ -373,13 +373,20 @@ checkpoint) where the prompt shares 512+ tokens with a cached entry past what it
   entry already restores within 64 tokens declines). Carries an owned copy of the MTP head's history up to X, so
   followers draft from the shared prefix. Priced and room made BEFORE the copy (it is made mid-prefill, outside the
   slot's admission bill; the entry the prefill restored from is spared); billed and evicted like any entry.
+- **Module-owned state** (DeepSeek-V4.1, `AuxHooks.branch_arm` / `branch_take`, optional tails of the aux table): the
+  cut is ARMED on the slot's state at prefill start (inside the prompt, no image past it); the chunk that ends there
+  keeps its decoder layers (no encode-only lead across it), and the snapshot taken there shares the state's MLX
+  buffers (writes copy, `mlx_slice_update`), so the copy costs no memory until the state moves on.
+  `commitModuleBranch` keeps it out of the rung ladder, declines one over budget or already restorable within 64
+  tokens. Inert where aux snapshots are (a Thunderbolt pair, a streaming bank) and under `tp`.
 - **What it does not change**: which tokens a request decodes from a given state. Restoring a hybrid checkpoint is
   not bit-identical to prefilling the same tokens (as with any hot-cache hit), so replies may differ in late tokens.
 - **Neural Engine / NAX**: the ANE prefill route serves `qwen3_5_moe` only and NAX kernels need M5; on earlier Macs
   Fusion uses neither. On an M5 it takes every NAX arm the MLX engine takes, the tensor-unit attention below included;
   `--no-nax` (`MLX_DISABLE_NAX=1`, MLX patched to honour it) turns every one off, MLX's own included, as on an M4.
 - **Guards**: `fusion.zig` (the cut rules), `prefix_cache.zig` "a fusion branch entry …", model-settings and
-  `/v1/models` unit tests, `tests/test_fusion_fanout.sh` (mlx vs fusion arms on a real Qwen4 pack).
+  `/v1/models` unit tests, the deepseek_v41 proof "a branch snapshot at an armed cut", `tests/test_fusion_fanout.sh`
+  (mlx vs fusion arms on a real pack: Qwen4, GLM-5.3-Flash, DeepSeek-V4.1).
 
 ## M5 tensor-unit attention (`sdk/blocks/attention/kv_mpp.zig`, after inferd's `attn_fn`)
 

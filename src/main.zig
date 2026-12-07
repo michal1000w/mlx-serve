@@ -277,7 +277,8 @@ fn printUsage(io: std.Io) void {
         \\                        plugins.json has "enabled": true.
         \\  --no-drafter        Never load a speculative-decoding drafter, including
         \\                      one shipped inside the checkpoint (drafter/ subdir)
-        \\  --fusion            Serve every model Fusion supports (Qwen4) as Fusion:
+        \\  --fusion            Serve every model Fusion supports (Qwen4, GLM-5.3-Flash,
+        \\                        DeepSeek-V4.1) as Fusion:
         \\                        agents sharing a long prompt compute it once. A
         \\                        model's own engine setting outranks it.
         \\  --no-nax            Run no M5 Neural Accelerator kernel (MLX's and

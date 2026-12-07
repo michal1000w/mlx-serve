@@ -2991,7 +2991,7 @@ private struct EnginesSectionContent: View {
 
     var body: some View {
         let opts = $appState.serverOptions
-        EngineGroup(name: "Fusion", blurb: "The MLX engine for agent fleets on Qwen4. Model Settings shows which models support it.", boxed: grouped) {
+        EngineGroup(name: "Fusion", blurb: "The MLX engine for agent fleets on Qwen4, GLM-5.3-Flash and DeepSeek-V4.1. Model Settings shows which models support it.", boxed: grouped) {
             ForEach(["fusionEngine", "m5Accelerators"], id: \.self) { key in
                 if let m = meta[key] {
                     let isOn = key == "fusionEngine" ? opts.fusionEngine : opts.m5Accelerators

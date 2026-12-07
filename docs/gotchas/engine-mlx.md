@@ -1926,6 +1926,12 @@ chunk, so its only checkpoint sat at the prompt end and later agents missed it t
 engine cuts the first sibling's prefill where the shared part ends and commits that prefix at once as a branch entry
 the others restore (`fusion_branch.zig`, `commitBranch`). Guard: `tests/test_fusion_fanout.sh`, the `fusion` unit tests.
 
+### DeepSeek-V4.1's Fusion cut found no state to commit
+Defect: on DeepSeek-V4.1 the Fusion engine logged `shared prefix at 4608 not committed (the model holds no state
+there)` and every agent prefilled the whole prompt. Cause: the cut is armed on the slot's state at prefill start, and
+the plugin's `run` calls `dsv41.reset` at position 0, after the arm, which dropped `branch_at`. Fix: `reset` carries
+`branch_at` over. Guard: deepseek_v41 proof "a branch snapshot at an armed cut serves a sibling bit for bit".
+
 ### MLX's own sdpa was the wrong truth for GQA-12 verify rows
 Defect: the M5 tensor-unit attention (`kv_mpp`) failed its parity test at 3-4 rows and 128+ keys, while 1-2 rows
 matched. Cause: the kernel was right against a CPU f64 reference; one MLX sdpa call with q_len x GQA past 32 at 128+

@@ -454,7 +454,7 @@ pub fn initWithOptions(
 
         // Fusion's shared-prefix cut, relative to this prefill; only where the loop checkpoints (inside it).
         const branch_rel: ?usize = if (options.branch_cut) |c|
-            if (want_ssm_cp and options.branch_hook != null and c > ssm_cp_offset and c - ssm_cp_offset < loop_end) c - ssm_cp_offset else null
+            if ((want_ssm_cp or options.branch_by_plugin) and options.branch_hook != null and c > ssm_cp_offset and c - ssm_cp_offset < loop_end) c - ssm_cp_offset else null
         else
             null;
 

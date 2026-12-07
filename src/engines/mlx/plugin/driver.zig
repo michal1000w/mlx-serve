@@ -2219,6 +2219,36 @@ pub fn auxSettingsKey(xfm: *const Transformer) ?u64 {
     return f(b.model);
 }
 
+/// Fusion's branch hooks (`AuxHooks.branch_arm` / `branch_take`), when the plugin's table reaches them.
+fn auxBranchHooks(xfm: *const Transformer) ?struct { b: AuxBinding, arm: *const fn (*anyopaque, u32, u64) callconv(.c) abi.Verdict, take: *const fn (*anyopaque, u32, *abi.Handle) callconv(.c) abi.Verdict } {
+    const b = auxBinding(xfm) orelse return null;
+    const end = @offsetOf(abi.AuxHooks, "branch_take") + @sizeOf(@FieldType(abi.AuxHooks, "branch_take"));
+    if (b.hooks.size < end or !b.hooks.enabled(b.model)) return null;
+    return .{ .b = b, .arm = b.hooks.branch_arm orelse return null, .take = b.hooks.branch_take orelse return null };
+}
+
+/// Whether this model hands over branch snapshots mid-prefill (Fusion's module arm).
+pub fn auxBranches(xfm: *const Transformer) bool {
+    return auxBranchHooks(xfm) != null;
+}
+
+/// Asks the plugin to keep `slot`'s state exact at absolute `pos`; false when it cannot.
+pub fn auxBranchArm(xfm: *const Transformer, slot: u32, pos: usize) bool {
+    const h = auxBranchHooks(xfm) orelse return false;
+    return h.arm(h.b.model, slot, pos).isOk();
+}
+
+/// The snapshot at the armed branch position, owned by the caller; null when the plugin holds none.
+pub fn auxBranchTake(xfm: *const Transformer, slot: u32) abi.Handle {
+    const h = auxBranchHooks(xfm) orelse return null;
+    var snap: abi.Handle = null;
+    if (!h.take(h.b.model, slot, &snap).isOk()) {
+        if (snap != null) h.b.hooks.free(h.b.model, snap);
+        return null;
+    }
+    return snap;
+}
+
 pub fn auxExportArrays(xfm: *const Transformer, snap: abi.Handle, out: *abi.AuxExport) abi.Verdict {
     const b = auxBinding(xfm) orelse return abi.Verdict.refuse(.unsupported, "model auxiliary hooks are unavailable or too short");
     if (out.size < @sizeOf(abi.AuxExport)) return abi.Verdict.refuse(.unsupported, "auxiliary export storage is too short");
@@ -2671,6 +2701,20 @@ const AuxFake = struct {
         out.* = .{ .peak = 7, .loaded = 11, .destination = 22 };
         return .ok;
     }
+    fn branchArm(m: *anyopaque, slot: u32, pos: u64) callconv(.c) abi.Verdict {
+        const f = get(m);
+        f.calls += 1;
+        f.slot = slot;
+        f.restored_at = pos;
+        return if (pos < f.ids.len) .ok else abi.Verdict.refuse(.unsupported, "past the armed prompt");
+    }
+    fn branchTake(m: *anyopaque, slot: u32, out: *abi.Handle) callconv(.c) abi.Verdict {
+        const f = get(m);
+        f.calls += 1;
+        f.slot = slot;
+        out.* = if (f.captured) m else null;
+        return .ok;
+    }
     const hooks: abi.AuxHooks = .{
         .reserve = undefined,
         .commit = undefined,
@@ -2694,6 +2738,37 @@ const AuxFake = struct {
         return .{ .name = .of("aux_fixture"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = cache, .weights = &weights };
     }
 };
+
+// Bar: Fusion's branch hooks are reached only through a table long enough to hold both, on an enabled instance.
+test "branch snapshot hooks: arm and take through a table that holds them, none through a shorter one" {
+    const t = std.testing;
+    var fake: AuxFake = .{};
+    var hooks = AuxFake.hooks;
+    const cache: abi.CacheHooks = .{ .aux = &hooks };
+    const table = AuxFake.table(&cache);
+    var bound: Bound = .{ .table = &table, .model = &fake };
+    var x: Transformer = undefined;
+    x.plugin = &bound;
+    // The fixture's table names neither hook.
+    try t.expect(!auxBranches(&x));
+    try t.expect(!auxBranchArm(&x, 3, 2));
+    try t.expectEqual(@as(abi.Handle, null), auxBranchTake(&x, 3));
+    hooks.branch_arm = &AuxFake.branchArm;
+    hooks.branch_take = &AuxFake.branchTake;
+    try t.expect(auxBranches(&x));
+    try t.expect(auxBranchArm(&x, 3, 2));
+    try t.expectEqual(@as(u64, 2), fake.restored_at);
+    try t.expect(!auxBranchArm(&x, 3, 3));
+    try t.expectEqual(@as(abi.Handle, &fake), auxBranchTake(&x, 3));
+    try t.expectEqual(@as(u32, 3), fake.slot);
+    // A table that ends before `branch_take`, or a disabled instance, offers no branch snapshots.
+    hooks.size = @offsetOf(abi.AuxHooks, "branch_take");
+    try t.expect(!auxBranches(&x));
+    hooks.size = @sizeOf(abi.AuxHooks);
+    fake.on = false;
+    try t.expect(!auxBranches(&x));
+    try t.expectEqual(@as(abi.Handle, null), auxBranchTake(&x, 3));
+}
 
 test "absent and short auxiliary tables refuse without calling hooks" {
     const t = std.testing;

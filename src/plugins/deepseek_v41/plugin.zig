@@ -759,7 +759,35 @@ const aux_hooks = abi.AuxHooks{
     .free = &auxFree,
     .bytes = &auxBytes,
     .settings_key = &auxSettingsKey,
+    .branch_arm = &auxBranchArm,
+    .branch_take = &auxBranchTake,
 };
+
+fn auxBranchArm(mp: *anyopaque, slot: u32, pos: u64) callconv(.c) Verdict {
+    if (!auxEnabled(mp)) return Verdict.refuse(.unsupported, "deepseek_v41: auxiliary cache requires an unpaired instance");
+    const m: *Model = @ptrCast(@alignCast(mp));
+    if (m.mdl.tp != null) return Verdict.refuse(.unsupported, "deepseek_v41: no branch snapshots under a tensor pair");
+    const live = stateOf(m, slot) orelse return Verdict.refuse(.failed, "deepseek_v41: no live slot to arm");
+    dsv41.armBranch(m.mdl, live.st, @intCast(pos)) catch |e| return Verdict.named(.unsupported, @errorName(e));
+    return .ok;
+}
+
+fn auxBranchTake(mp: *anyopaque, slot: u32, out: *abi.Handle) callconv(.c) Verdict {
+    out.* = null;
+    if (!auxEnabled(mp)) return Verdict.refuse(.unsupported, "deepseek_v41: auxiliary cache requires an unpaired instance");
+    const m: *Model = @ptrCast(@alignCast(mp));
+    if (m.mdl.tp != null) return .ok;
+    const live = stateOf(m, slot) orelse return .ok;
+    const sn = (dsv41.branchSnapshot(m.mdl, live.st, live.gen) catch |e| return Verdict.named(.failed, @errorName(e))) orelse return .ok;
+    const owned = gpa.create(dsv41.Snap) catch |e| {
+        var doomed = sn;
+        doomed.deinit(live.st.gpa);
+        return Verdict.named(.failed, @errorName(e));
+    };
+    owned.* = sn;
+    out.* = owned;
+    return .ok;
+}
 
 fn auxSettingsKey(mp: *anyopaque) callconv(.c) u64 {
     const m: *Model = @ptrCast(@alignCast(mp));

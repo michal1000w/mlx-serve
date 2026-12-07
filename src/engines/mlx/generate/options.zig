@@ -241,6 +241,8 @@ pub const InitOptions = struct {
     /// ends. The chunk loop ends a chunk there, checkpoints it and hands it to `branch_hook`.
     branch_cut: ?usize = null,
     branch_hook: ?BranchHook = null,
+    /// The model's plugin snapshots its own state at `branch_cut` (a module-owned state): the cut needs no SSM checkpoint.
+    branch_by_plugin: bool = false,
     /// The per-chunk prefill width, asked at every chunk boundary after that chunk's
     /// `mlx_clear_cache` and before the interleave tick. Null keeps the admitted width.
     /// Presence is NOT the arch gate (`serve` installs it process-wide); read `adaptive_chunk_width`.

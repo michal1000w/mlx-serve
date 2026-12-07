@@ -170,7 +170,10 @@ pub fn negotiate(m: *const Manifest, host_mlx: []const u8) Verdict {
                 return Verdict.refuse(.unsupported, "a model hook table is older than this host's");
             if (t.spec) |s| if (!sized(model_abi.HeadHooks, s.head) or !sized(model_abi.NativeDrafter, s.native_drafter))
                 return Verdict.refuse(.unsupported, "a model hook table is older than this host's");
-            if (!sized(model_abi.AuxHooks, t.cache.aux)) return Verdict.refuse(.unsupported, "model auxiliary hook table is older than this host's");
+            // The aux table's optional tails (`AuxHooks.min_size` onward) are read field by field: a table that ends
+            // before them is a complete older one.
+            if (t.cache.aux) |a| if (a.size < model_abi.AuxHooks.min_size)
+                return Verdict.refuse(.unsupported, "model auxiliary hook table is older than this host's");
         },
         .media => {
             if (head.version != media_abi.version) return Verdict.refuse(.unsupported, "media table version is not this host's");
@@ -365,7 +368,7 @@ test "abi dylib: plugin names are lower-case words, never paths" {
     for ([_][]const u8{ "", "Toy", "a/b", "a.b", "a-b", &long }) |n| try testing.expect(!validName(n));
 }
 
-test "abi dylib: auxiliary tables require the complete tail" {
+test "abi dylib: auxiliary tables require every hook before the optional tails" {
     var aux: model_abi.AuxHooks = .{
         .enabled = undefined,
         .describe = undefined,
@@ -397,13 +400,16 @@ test "abi dylib: auxiliary tables require the complete tail" {
         @offsetOf(model_abi.AuxHooks, "import_plan"),
         @offsetOf(model_abi.AuxHooks, "export_arrays"),
         @offsetOf(model_abi.AuxHooks, "import_arrays"),
-        @sizeOf(model_abi.AuxHooks) - 1,
+        model_abi.AuxHooks.min_size - 1,
     }) |size| {
         aux.size = size;
         const v = negotiate(&m, "p");
         try testing.expectEqual(Verdict.Code.unsupported, v.code);
         try testing.expectEqualStrings("model auxiliary hook table is older than this host's", v.why.slice());
     }
+    // A table built before the optional tails (`import_plan_details`, `settings_key`, Fusion's branch hooks).
+    aux.size = model_abi.AuxHooks.min_size;
+    try testing.expect(negotiate(&m, "p").isOk());
     aux.size = @sizeOf(model_abi.AuxHooks) + 8;
     try testing.expect(negotiate(&m, "p").isOk());
     var short: [@alignOf(model_abi.AuxHooks)]u8 align(@alignOf(model_abi.AuxHooks)) = @splat(0);

@@ -80,6 +80,8 @@ Prefix cache (RAM + SSD):
 - **Fusion's branch entry is a COPY, restored by copy, never replaced** (`commitBranch`, `Entry.branch`): a live-slot commit
   sharing the capacity buffer, a restore-by-move or a finish commit's replace would hand one sibling's state to all
   or drop it; `snap.step` is set to the cut (mid-prefill `cache.step` is 0). Detail: `docs/reference.md` "Fusion".
+- **A module branch entry is never a rung** (`commitModuleBranch`, `isModuleRung`): ladder thinning and export cancels
+  skip it, or the fleet's own finish commits evict the prefix every later sibling restores.
 - **A disk restore leaves the first grow's ROOM** (`DiskTier.restoreKvInto` + `KVCache.nextCapacity`): an exact-size restore made the re-forwarded token grow every layer (a grow COPIES), and the honest bill refused a restored 38k prompt on 16 GB.
 - **A restored cache shares its donor's buffer; a SHORT restore regrows from the prefix** (`KVCache.restoredOversized`, #492), never copies the donor's capacity.
 - **A share that does not fit is taken over, not refused** (PR #518, `checkoutRestored`): the admission pass checks out a full-entry hit on demand and credits its rows on every arch. A restore always leaves a token to forward (a 1-token full hit segfaulted).

@@ -2560,6 +2560,9 @@ pub const State = struct {
     snap_at: ?usize = null,
     snap_ids: []u32 = &.{},
     snap_vision_key: u64 = 0,
+    /// Fusion's branch position inside the armed prompt (`armBranch`): no encode-only chunk ends there, so the state
+    /// at it is exact and `branchSnapshot` can hand it over while the prefill goes on.
+    branch_at: ?usize = null,
     /// True after a `Want.encode` chunk: encoder layers `[0..ced_split)` and compressed caches are up to date at `n`,
     /// while decoder layers `[ced_split..n_layers)` window rings, `ds` and `mh` are stale until a `cedTail` pass runs.
     decoder_stale: bool = false,
@@ -6608,6 +6611,7 @@ pub fn reset(m: *Dsv41Model, gpa: std.mem.Allocator) !void {
         fresh.snap_at = st.snap_at;
         fresh.snap_ids = st.snap_ids;
         fresh.snap_vision_key = st.snap_vision_key;
+        fresh.branch_at = st.branch_at;
         st.snap_ids = &.{};
         st.deinit();
         tpFree(m, m.state_gen);
@@ -7018,6 +7022,7 @@ pub fn armPrompt(m: *Dsv41Model, prompt: []const u32, vision_rows: ?A, capture: 
     st.snap_ids = &.{};
     st.snap_at = null;
     st.snap_vision_key = 0;
+    st.branch_at = null;
     if (!capture or prompt.len < 2) return;
     const key = try visionKey(vision_rows, m.imageRows(prompt[0 .. prompt.len - 1]));
     const ids = try st.gpa.dupe(u32, prompt[0 .. prompt.len - 1]);
@@ -7169,12 +7174,75 @@ pub fn snapshotStateAtChunk(m: *const Dsv41Model, st: *State, gen: u64) !void {
     try snapshotStateIfDue(st, gen);
 }
 
+/// Fusion: keep the state exact at `pos`, strictly inside the armed prompt capture and past where the state stands,
+/// with no image of the prompt after it (a snapshot there would key on rows it does not hold).
+pub fn armBranch(m: *const Dsv41Model, st: *State, pos: usize) error{ Dsv41BranchOutsidePrompt, Dsv41BranchBeforeImage }!void {
+    try branchInPrompt(st, pos);
+    if (m.imageRows(st.snap_ids[0..pos]) != m.imageRows(st.snap_ids)) return error.Dsv41BranchBeforeImage;
+    st.branch_at = pos;
+}
+
+fn branchInPrompt(st: *const State, pos: usize) error{Dsv41BranchOutsidePrompt}!void {
+    const at = st.snap_at orelse return error.Dsv41BranchOutsidePrompt;
+    if (pos <= st.n or pos >= at or at > st.snap_ids.len) return error.Dsv41BranchOutsidePrompt;
+}
+
+/// Whether the state stands exact at its armed branch: there, with current decoder rows and no open verify.
+fn branchReady(st: *const State) bool {
+    const at = st.branch_at orelse return false;
+    return st.n == at and !st.decoder_stale and st.verify == null and st.snap_at != null and at < st.snap_ids.len;
+}
+
+/// A snapshot of the state where it stands, at its armed branch position, leaving the state, its armed prompt capture
+/// and that capture's ids untouched (the snapshot shares the state's buffers; the state's next writes copy them).
+/// Null when the state stands elsewhere, its decoder rows are stale, or an image of the prompt lies past it.
+pub fn branchSnapshot(m: *const Dsv41Model, st: *const State, gen: u64) !?Snap {
+    if (!branchReady(st)) return null;
+    const at = st.branch_at.?;
+    if (m.imageRows(st.snap_ids[0..at]) != m.imageRows(st.snap_ids)) return null;
+    const ids = try st.gpa.dupe(u32, st.snap_ids[0..at]);
+    errdefer st.gpa.free(ids);
+    const hist = try st.gpa.dupe(u32, st.hist.items);
+    errdefer st.gpa.free(hist);
+    const layers = try st.gpa.alloc(Snap.LSnap, st.layers.len);
+    errdefer st.gpa.free(layers);
+    const ds = try st.gpa.alloc(A, st.ds.len);
+    for (layers, st.layers) |*o, *l| o.* = .{
+        .win = ref(l.win.buf),
+        .comp = refRows(l.comp),
+        .idx_k = refRows(l.idx_k),
+        .pend_kv = ref(l.pend_kv),
+        .pend_gate = ref(l.pend_gate),
+    };
+    for (ds, st.ds) |*o, r| o.* = ref(r.buf);
+    return .{
+        .gen = gen,
+        .vision_key = st.snap_vision_key,
+        .n = at,
+        .ids = ids,
+        .layers = layers,
+        .ds = ds,
+        .mh = ref(st.mh),
+        .hist = hist,
+        .ablation = abl.retain(st.ablation),
+        .variant = st.variant,
+    };
+}
+
+/// A chunk of `rows` from where the state stands may not run encode-only when it ends at the armed branch or leaves
+/// too few rows before it for the chunk that must end there (`min_chunk`, as the prompt capture's rule).
+fn branchBlocksEncode(st: *const State, rows: usize, min_chunk: usize) bool {
+    const b = st.branch_at orelse return false;
+    return st.n < b and b < st.n + rows + min_chunk;
+}
+
 fn canEncodeChunk(m: *const Dsv41Model, st: *const State, ids: []const u32, vision: ?VisionRows, rem_hint: ?usize) bool {
     if (m.ced_split == null or m.pair != null or m.tp != null) return false;
     if (st.verify != null or m.trace != null or vision != null or !cedEnabled()) return false;
     const min_chunk = m.cfg.sliding_window + m.ced_min_skip;
     if (ids.len < min_chunk) return false;
     if (st.snap_at) |at| if (at < st.n + ids.len + min_chunk) return false;
+    if (branchBlocksEncode(st, ids.len, min_chunk)) return false;
     if (m.prompt.len >= st.n + ids.len and std.mem.eql(u32, ids, m.prompt[st.n..][0..ids.len])) {
         const rem = m.prompt.len - (st.n + ids.len);
         return rem > min_chunk;
@@ -11332,4 +11400,32 @@ test "dsv41 pair: a layer split refuses an MLX pack's streamed experts by name b
     var w = Weights.init(std.testing.allocator);
     defer w.deinit();
     try std.testing.expectError(error.Dsv41PairStreamedExperts, init(std.testing.allocator, &cfg, &w, mlx.gpuStream(), .{ .pair = .{ .lo = 4, .hi = 8, .worker = false }, .streamed_experts = true }));
+}
+
+// Bar: a Fusion branch lies strictly inside the armed prompt and past the state; the state hands over nothing until
+// it stands there with its decoder rows current, and arming touches neither the capture nor its ids.
+test "dsv41 branch: armed inside the prompt only, taken only where the state stands exact" {
+    var ids = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    var st: State = .{ .gpa = testing.allocator, .layers = &.{}, .n = 2, .snap_at = 7, .snap_ids = ids[0..7] };
+    try testing.expectError(error.Dsv41BranchOutsidePrompt, branchInPrompt(&st, 2)); // at the state
+    try testing.expectError(error.Dsv41BranchOutsidePrompt, branchInPrompt(&st, 7)); // at the capture
+    try branchInPrompt(&st, 5);
+    st.branch_at = 5;
+    try testing.expect(!branchReady(&st)); // stands before the branch
+    st.n = 5;
+    try testing.expect(branchReady(&st));
+    st.decoder_stale = true;
+    try testing.expect(!branchReady(&st)); // an encode-only chunk ended there
+    const bare: State = .{ .gpa = testing.allocator, .layers = &.{} };
+    try testing.expectError(error.Dsv41BranchOutsidePrompt, branchInPrompt(&bare, 3)); // no prompt armed
+}
+
+// Bar: no encode-only chunk ends at or just short of an armed branch (its decoder rows would be stale there).
+test "dsv41 branch: the chunk that ends at the branch keeps its decoder layers" {
+    var st: State = .{ .gpa = testing.allocator, .layers = &.{}, .n = 0, .branch_at = 4096 };
+    try testing.expect(branchBlocksEncode(&st, 4096, 16));
+    try testing.expect(branchBlocksEncode(&st, 4090, 16));
+    try testing.expect(!branchBlocksEncode(&st, 2048, 16));
+    st.n = 4096;
+    try testing.expect(!branchBlocksEncode(&st, 4096, 16)); // past it
 }

@@ -1,6 +1,7 @@
 #!/bin/bash
 # test_fusion_fanout.sh — the Fusion engine computes an agent fleet's shared prefix once. Two arms of one binary on a
-# Qwen4 pack, `engine: mlx` and `engine: fusion` (a scratch HOME's model-settings.json), each sent N requests at once
+# pack Fusion serves (Qwen4, GLM-5.3-Flash, DeepSeek-V4.1), `engine: mlx` and `engine: fusion` (a scratch HOME's
+# model-settings.json), each sent N requests at once
 # that share a ~4k-token prefix, end in their own question and write agent-length replies (the first still decodes
 # while the rest prefill). [1] both arms answer every request with text;
 # [2] only the fusion arm logs one shared-prefix commit, and at least N-2 requests restore it; [3] the fusion arm

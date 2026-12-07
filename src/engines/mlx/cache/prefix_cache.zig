@@ -2635,6 +2635,25 @@ pub const HotPrefixCache = struct {
         tail_from: usize,
         boundary_seq: u64,
     ) !ModuleCommitStatus {
+        return self.commitModuleAs(binding, snapshot, ids, prefix_key, media, has_tools, quant_config, cache_key, session, tail_from, boundary_seq, false);
+    }
+
+    /// A `branch` is no conversation's tip: it thins no ladder, supersedes no tail and is never owed to the SSD.
+    fn commitModuleAs(
+        self: *HotPrefixCache,
+        binding: ModuleBinding,
+        snapshot: plugin_abi.Handle,
+        ids: []const u32,
+        prefix_key: u64,
+        media: []const MediaSpan,
+        has_tools: bool,
+        quant_config: kv_quant.KVQuantConfig,
+        cache_key: u64,
+        session: u64,
+        tail_from: usize,
+        boundary_seq: u64,
+        branch: bool,
+    ) !ModuleCommitStatus {
         var retained = false;
         defer if (!retained) plugin_driver.auxFree(binding.xfm, snapshot);
         if (!self.ram_enabled or self.max_entries == 0) return .declined;
@@ -2659,8 +2678,8 @@ pub const HotPrefixCache = struct {
         };
         // Allocate before removing any donor; OOM leaves the resident history intact.
         try self.entries.ensureUnusedCapacity(self.allocator, 1);
-        self.supersedeModuleRungs(binding, ids, eff_media, has_tools, quant_config, tail_from == 0, session);
-        self.dropSupersededTails(binding, ids, has_tools, quant_config);
+        self.supersedeModuleRungs(binding, ids, eff_media, has_tools, quant_config, tail_from == 0 and !branch, session);
+        if (!branch) self.dropSupersededTails(binding, ids, has_tools, quant_config);
         const room = blk: {
             self.incoming_tip = .{ .binding = binding, .ids = ids, .media = eff_media, .has_tools = has_tools, .quant_config = quant_config };
             defer self.incoming_tip = null;
@@ -2686,11 +2705,12 @@ pub const HotPrefixCache = struct {
             .snapshot = .{ .entries = &.{}, .step = 0, .allocator = self.allocator, .config = quant_config },
             .module = .{ .binding = binding, .snapshot = snapshot, .n = ids.len, .prefix_key = variantKey(prefix_key, binding.variant), .aux_bytes = aux_bytes, .tail_from = tail_from, .session = if (tail_from > 0) session else 0, .boundary_seq = if (tail_from > 0) boundary_seq else 0 },
             .kv_bytes = aux_bytes,
+            .branch = branch,
         });
         retained = true;
         self.current_kv_bytes += aux_bytes;
         const last = self.entries.items.len - 1;
-        if (tail_from == 0) self.registerModuleEntry(&self.entries.items[last]);
+        if (tail_from == 0 and !branch) self.registerModuleEntry(&self.entries.items[last]);
         if (over) {
             // Held for the writer only: a state the tier did not take would overshoot for good.
             if (!self.entries.items[last].disk_dirty) {
@@ -2705,9 +2725,38 @@ pub const HotPrefixCache = struct {
             });
         }
         const entry = &self.entries.items[last];
-        const seq = if (tail_from == 0) self.publishSessionBoundary(session, entry) else 0;
+        const seq = if (tail_from == 0 and !branch) self.publishSessionBoundary(session, entry) else 0;
         self.logResident();
         return .{ .ok = .{ .n = ids.len, .entry_id = entry.id, .seq = seq } };
+    }
+
+    /// Fusion's module arm: commit `snapshot` (a live prefill's state at the cut, `ids` its prefix) as a branch entry
+    /// its siblings restore from, kept out of every conversation's rung ladder. Declined, freeing the snapshot, when a
+    /// resident module entry already restores the prefix to within `fusion.CUT_ALIGN` tokens.
+    pub fn commitModuleBranch(
+        self: *HotPrefixCache,
+        binding: ModuleBinding,
+        snapshot: plugin_abi.Handle,
+        ids: []const u32,
+        prefix_key: u64,
+        media: []const MediaSpan,
+        has_tools: bool,
+        quant_config: kv_quant.KVQuantConfig,
+        cache_key: u64,
+    ) !ModuleCommitStatus {
+        const eff_media = spansBelow(media, ids.len);
+        const restored = for (self.entries.items) |*e| {
+            const m = e.module orelse continue;
+            if (m.tail_from != 0 or e.tokens.len + fusion.CUT_ALIGN <= ids.len) continue;
+            if (moduleRungOf(e, binding, ids, eff_media, has_tools, quant_config)) break true;
+        } else false;
+        // Made mid-prefill, outside the slot's admission bill: never held past the budget as a finish commit may be.
+        const bytes = plugin_driver.auxBytes(binding.xfm, snapshot);
+        if (restored or !self.ram_enabled or (self.max_kv_bytes > 0 and bytes > self.max_kv_bytes)) {
+            plugin_driver.auxFree(binding.xfm, snapshot);
+            return .declined;
+        }
+        return self.commitModuleAs(binding, snapshot, ids, prefix_key, media, has_tools, quant_config, cache_key, 0, 0, 0, true);
     }
 
     /// Whether the SSD tier writes a module state of `tokens` tokens.
@@ -2761,7 +2810,8 @@ pub const HotPrefixCache = struct {
     /// failed restore, the stale or idle passes) turns its rungs back into ordinary entries.
     fn isModuleRung(self: *const HotPrefixCache, i: usize) bool {
         const e = &self.entries.items[i];
-        if (e.module == null) return false;
+        // A Fusion branch serves its fleet's queued siblings: never the first to go because one of them extended it.
+        if (e.module == null or e.branch) return false;
         if (self.incoming_tip) |t| {
             if (t.ids.len > e.tokens.len and moduleRungOf(e, t.binding, t.ids, t.media, t.has_tools, t.quant_config)) return true;
         }
@@ -2796,7 +2846,7 @@ pub const HotPrefixCache = struct {
         // Only a conversation's latest state is owed to the SSD: what this commit extends or replaces is not written.
         if (owed) for (self.entries.items) |*e| {
             const m = e.module orelse continue;
-            if (!moduleRungOf(e, binding, ids, media, has_tools, quant_config) or !self.moduleExportOwed(m)) continue;
+            if (e.branch or !moduleRungOf(e, binding, ids, media, has_tools, quant_config) or !self.moduleExportOwed(m)) continue;
             if (e.tokens.len < ids.len and self.heldByOtherSession(e, session)) continue;
             self.cancelModule(m, .superseded);
             e.disk_dirty = false;
@@ -2815,7 +2865,8 @@ pub const HotPrefixCache = struct {
             var idxs: [MODULE_RUNGS_KEPT + 2]usize = undefined;
             var n: usize = 0;
             for (self.entries.items, 0..) |*e, j| {
-                if (e.checked_out_by != null or self.heldByOtherSession(e, session)) continue;
+                // A Fusion branch is its fleet's shared prefix, not a rung of one conversation's ladder.
+                if (e.checked_out_by != null or e.branch or self.heldByOtherSession(e, session)) continue;
                 if (!moduleRungOf(e, binding, ids, media, has_tools, quant_config)) continue;
                 if (n == lens.len) break;
                 lens[n] = e.tokens.len;
@@ -13149,6 +13200,57 @@ test "HotPrefixCache module: longest exact checkpoint wins and KV lookup cannot 
     try testing.expectEqual(@as(u32, 17), fake.slot);
 }
 
+// Bar: a module-owned fleet's branch entry is committed once, flagged, held within the budget, and outlives the
+// commits of the conversations that extend it (no rung thinning, no rung-first eviction).
+test "HotPrefixCache module: a fusion branch entry is committed once, within budget, and outlives its fleet's commits" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 16);
+    defer cache.deinit();
+    const dense = kv_quant.KVQuantConfig.dense;
+    var ids: [400]u32 = undefined;
+    for (&ids, 0..) |*x, i| x.* = @intCast(i % 251 + 1);
+    // The fake's prefix key: the sum of the ids.
+    const keyOf = struct {
+        fn f(xs: []const u32) u64 {
+            var k: u64 = 0;
+            for (xs) |x| k += x;
+            return k;
+        }
+    }.f;
+
+    // Over the budget: declined and freed, nothing resident.
+    cache.max_kv_bytes = 30;
+    var big: ModuleFake.Snap = .{ .owner = &fake, .ids = ids[0..128], .key = keyOf(ids[0..128]) };
+    try testing.expectEqual(ModuleCommitStatus.declined, try cache.commitModuleBranch(binding, &big, big.ids, big.key, &.{}, false, dense, 0));
+    try testing.expectEqual(@as(usize, 1), big.frees);
+    try testing.expectEqual(@as(usize, 0), cache.entries.items.len);
+    cache.max_kv_bytes = 0;
+
+    var branch: ModuleFake.Snap = .{ .owner = &fake, .ids = ids[0..128], .key = keyOf(ids[0..128]) };
+    const st = try cache.commitModuleBranch(binding, &branch, branch.ids, branch.key, &.{}, false, dense, 0);
+    try testing.expectEqual(@as(usize, 128), st.ok.n);
+    try testing.expect(cache.entries.items[0].branch);
+    // A second cut the branch already restores to within the grid: declined, its snapshot freed.
+    var near: ModuleFake.Snap = .{ .owner = &fake, .ids = ids[0..176], .key = keyOf(ids[0..176]) };
+    try testing.expectEqual(ModuleCommitStatus.declined, try cache.commitModuleBranch(binding, &near, near.ids, near.key, &.{}, false, dense, 0));
+    try testing.expectEqual(@as(usize, 1), near.frees);
+    try testing.expectEqual(@as(usize, 0), branch.frees);
+
+    // One agent's conversation grows past MODULE_RUNGS_KEPT rungs over the branch; the branch stays, never a rung.
+    var turns: [5]ModuleFake.Snap = undefined;
+    for (&turns, 0..) |*t, k| {
+        t.* = .{ .owner = &fake, .ids = ids[0 .. 192 + 32 * k], .key = keyOf(ids[0 .. 192 + 32 * k]) };
+        _ = try t.put(&cache, binding, &.{});
+        try testing.expect(!cache.isModuleRung(0));
+    }
+    try testing.expect(cache.entries.items[0].branch and cache.entries.items[0].tokens.len == 128);
+    try testing.expectEqual(@as(usize, 0), branch.frees);
+    try testing.expectEqual(@as(usize, 128), cache.findModuleMatch(binding, ids[0..140], false, &.{}, null, dense).?.n);
+}
+
 test "HotPrefixCache module: an entry that outruns the prompt or leaves it is restored at what the plugin cuts it to" {
     var fake: ModuleFake = .{};
     var bound: plugin_driver.Bound = undefined;
@@ -15037,6 +15139,22 @@ test "HotPrefixCache module: a commit that extends another session's tip keeps t
     defer _ = mlx.mlx_stream_free(cpu);
     try ModuleDiskTest.finish(&hc, cpu);
     try testing.expect(hc.disk.?.entryWholeOnDisk(held_disk_id));
+}
+
+test "HotPrefixCache module: a fusion branch entry is never written to the SSD tier" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var hc = try ModuleDiskTest.init(&tmp, 4);
+    defer hc.deinit();
+    const ids = ModuleDiskTest.ids(7);
+    var branch = ModuleDiskTest.snap(&fake, ids[0..512]);
+    _ = try hc.commitModuleBranch(binding, &branch, branch.ids, branch.key, &.{}, false, kv_quant.KVQuantConfig.dense, 0);
+    try testing.expect(hc.entries.items[0].branch);
+    try testing.expect(hc.entries.items[0].module.?.disk_id == null and !hc.entries.items[0].disk_dirty);
 }
 
 test "HotPrefixCache module: a session's tip survives a restart, and a commit after it outranks the persisted record" {

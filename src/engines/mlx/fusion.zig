@@ -6,11 +6,16 @@
 //! Pure: no MLX, so the host's `/v1/models` rows and the scheduler read the same rules.
 
 const std = @import("std");
-const qwen4_types = @import("../../plugins/qwen4_exp/config.zig").model_types;
+/// The model types Fusion serves: Qwen4 and GLM-5.3-Flash (hybrids, cut at an SSM checkpoint) and DeepSeek-V4.1
+/// (module-owned state, snapshotted by its plugin at the cut).
+const served_types = [_][]const []const u8{
+    &@import("../../plugins/qwen4_exp/config.zig").model_types,
+    &@import("../../plugins/glm5_next/config.zig").model_types,
+    &@import("../../plugins/deepseek_v41/config.zig").model_types,
+};
 
-/// The model types Fusion serves: the hybrid trunks whose prefix reuse it was measured on.
 pub fn supportsModelType(model_type: []const u8) bool {
-    for (qwen4_types) |t| if (std.mem.eql(u8, t, model_type)) return true;
+    for (served_types) |types| for (types) |t| if (std.mem.eql(u8, t, model_type)) return true;
     return false;
 }
 
@@ -60,10 +65,10 @@ pub fn chunkEndAtCut(pos: usize, end: usize, cut: ?usize) usize {
 
 const testing = std.testing;
 
-test "fusion: serves the qwen4 family only" {
-    for ([_][]const u8{ "qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4", "qwen4_text", "qwen4_exp_text" }) |t|
+test "fusion: serves the qwen4 family, GLM-5.3-Flash and DeepSeek-V4.1" {
+    for ([_][]const u8{ "qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4", "qwen4_text", "qwen4_exp_text", "glm5_next", "glm5_next_text", "deepseek_v41" }) |t|
         try testing.expect(supportsModelType(t));
-    for ([_][]const u8{ "qwen3_5_moe", "gemma4", "", "qwen4_moe_x" }) |t| try testing.expect(!supportsModelType(t));
+    for ([_][]const u8{ "qwen3_5_moe", "gemma4", "", "qwen4_moe_x", "deepseek_v4", "glm_moe_dsa" }) |t| try testing.expect(!supportsModelType(t));
 }
 
 fn seq(comptime n: usize, base: u32) [n]u32 {
