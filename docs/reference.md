@@ -346,6 +346,39 @@ Settings that follow the MODEL instead of the process. The server reads the file
 - **Report**: `/v1/models` `meta.kv_quant` beside `context_length` / `mtp_loaded`, and `meta.yarn` (a plugin's `Parsed.scaling`: `overrides` + `window`) on a ready row whose plugin offers a rope scaling — absent for a stub, which runs no plugin parse.
 - **App**: `ModelSettingsFile`/`ModelOverride` (unknown keys survive a save), `ModelSettingsSheet` from the My Models row (context menu "Model Settings…", a `slider.horizontal.3` button when overrides exist) and from the context-overflow card when the model has an override (`ContextIncreaseTarget`). `AgentEngine.effectiveContextLength` prefers the SERVER's advertised context over the slider. `ConfigOverrides.edit`/`rejection` is the box's whole decision (empty or `{}` clears, half-typed text keeps and blocks); the section's one-click button renders the recipe the SERVING PLUGIN advertises (`meta.yarn`: the document + the window it resolves to), so which arch scales and how far stays the plugin's knowledge.
 - **Guards**: `host/registry/model_settings.zig` unit tests, `engines/mlx/plugin/config.zig` (the per-model read, the merge order, the launch flag winning a shared key), `tests/test_model_settings.sh` (boot + second model keeps globals + edit/unload/load + malformed file + a `config_overrides` rope block), Swift `ModelSettingsFileTests` + `ConfigOverridesFieldTests`.
+## Fusion engine (`engine: "fusion"`, experimental; `engines/mlx/fusion.zig`, `fusion_branch.zig`)
+
+A per-model engine choice for agent fleets: many requests that share a long prefix (a system prompt, tool schemas, a
+document) and end in their own turn. It is the MLX engine (same kernels, MTP, batched decode, memory bills) plus one
+scheduling rule: a lone user runs the same kernels, MTP and memory, with at most one extra chunk boundary (and
+checkpoint) where the prompt shares 512+ tokens with a cached entry past what it restored.
+
+- **Who**: the `qwen4_exp` plugin's model types (`fusion.supportsModelType`). `/v1/models` lists `"fusion"` in a
+  row's `engines` for them only and reports `meta.engine: "fusion"` when it serves; the setting on any other type
+  logs `[fusion] engine "fusion" does not serve model type …` and the model serves as MLX (`model_settings_apply`).
+- **Rule** (`fusion_branch.cutFor` at each prefill start, after the slot's own restore at R; `fusion.pickCut`): X =
+  the longest prefix the prompt shares with a sibling (another pending, prefilling or decoding slot of the same model,
+  tool template, KV layout and cache variant, clamped at differing media), floored to 64 (`CUT_ALIGN`) and capped below
+  the last checkpointable position, when X ≥ R + 512 (`MIN_SHARED`); otherwise the same over hot-cache entries. The
+  chunk loop ends a chunk at X and checkpoints there. When an in-flight sibling shares X by then (counted at the
+  cut, so agents that arrived during this prefill count) it also commits `prompt[0..X]` at once
+  (`HotPrefixCache.commitBranch`), and every sibling prefilled after it restores X through the unchanged lookup:
+  inferd's fan-out leader. With only a cached entry sharing X, nothing is copied: the checkpoint rides this slot's
+  finish commit, inferd's branch-point snapshot. Log: `[fusion] cut at X of N prompt tokens (K in-flight requests
+  share it)`, `[fusion] committed the shared prefix: X tokens`. Off on an SSD-only cache.
+- **Branch entries** (`Entry.branch`): a trimmed real copy of the live KV, clones of the checkpoints ≤ X and a copy of
+  the QSA history on the newest one, so the live slot keeps sole ownership of its buffers. Never checked out (every
+  sibling restores by copy), never the target of a finish commit's replace, committed once (a second cut that an
+  entry already restores within 64 tokens declines). Carries an owned copy of the MTP head's history up to X, so
+  followers draft from the shared prefix. Priced and room made BEFORE the copy (it is made mid-prefill, outside the
+  slot's admission bill; the entry the prefill restored from is spared); billed and evicted like any entry.
+- **What it does not change**: which tokens a request decodes from a given state. Restoring a hybrid checkpoint is
+  not bit-identical to prefilling the same tokens (as with any hot-cache hit), so replies may differ in late tokens.
+- **Neural Engine / NAX**: the ANE prefill route serves `qwen3_5_moe` only and NAX kernels need M5; neither applies
+  to Qwen4 on earlier Macs, so Fusion uses neither there.
+- **Guards**: `fusion.zig` (the cut rules), `prefix_cache.zig` "a fusion branch entry …", model-settings and
+  `/v1/models` unit tests, `tests/test_fusion_fanout.sh` (mlx vs fusion arms on a real Qwen4 pack).
+
 ## Observability (`--metrics`) + optional API key (`--api-key`)
 
 Opt-in, performance-safe. Design contract: **zero cost when off** (a single `?*Metrics` null-check per REQUEST at `finishSlot`, never per token), negligible when on (per-request relaxed atomic adds off the decode path + a 2 s gauge sampler thread).

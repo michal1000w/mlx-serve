@@ -48,6 +48,7 @@ test {
     _ = @import("host/engines/refusal.zig");
     _ = @import("host/engines/mlx.zig");
     _ = @import("engines/mlx/api.zig");
+    _ = @import("engines/mlx/fusion.zig");
     _ = @import("engines/mlx/configure.zig");
     _ = @import("engines/mlx/request_policy.zig");
     _ = @import("engines/mlx/runtime/model_state.zig");

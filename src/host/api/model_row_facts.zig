@@ -12,6 +12,7 @@ const gen = @import("../media_jobs/gen.zig");
 const served = @import("../engines/served.zig");
 const ane_rt = @import("../../engines/ane/rt.zig");
 const outside = @import("../plugins/loader.zig");
+const fusion = @import("../../engines/mlx/fusion.zig");
 
 pub const Engine = @import("../registry/model_settings.zig").Engine;
 pub const Engines = std.EnumSet(Engine);
@@ -42,6 +43,7 @@ pub fn enginesFor(io: std.Io, allocator: std.mem.Allocator, path: []const u8, mo
         return set;
     }
     set.insert(.mlx);
+    if (fusion.supportsModelType(model_type)) set.insert(.fusion);
     if (modality.fromType(model_type) == null and ane_rt.available() and
         accepts(served.table(.ane).?.probe, path)) set.insert(.ane);
     return set;
@@ -128,6 +130,10 @@ test "enginesFor: a safetensors pack runs on MLX; an unreadable GGUF path is cla
     const dir = buf[0..try tmp.dir.realPath(io, &buf)];
     // A media pack never probes the Neural Engine.
     try t.expect(enginesFor(io, t.allocator, dir, "flux2", false).eql(Engines.initOne(.mlx)));
+    // The Fusion engine is offered on the types it serves.
+    const q4 = enginesFor(io, t.allocator, dir, "qwen4_moe", false);
+    try t.expect(q4.contains(.mlx) and q4.contains(.fusion));
+    try t.expect(!enginesFor(io, t.allocator, dir, "gemma4", false).contains(.fusion));
     try tmp.dir.writeFile(io, .{ .sub_path = "m.gguf", .data = "not a gguf" });
     const gguf = try std.fs.path.join(t.allocator, &.{ dir, "m.gguf" });
     defer t.allocator.free(gguf);

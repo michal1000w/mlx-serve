@@ -4,6 +4,8 @@ const std = @import("std");
 const model_mod = @import("../../sdk/config/model.zig");
 const chat_mod = @import("../chat/chat.zig");
 const model_settings = @import("model_settings.zig");
+const fusion = @import("../../engines/mlx/fusion.zig");
+const log = @import("../../sdk/util/log.zig");
 const ModelConfig = model_mod.ModelConfig;
 const ChatConfig = chat_mod.ChatConfig;
 const testing = std.testing;
@@ -22,6 +24,8 @@ pub fn applyModelSettings(config: *ModelConfig, chat_config: *ChatConfig, o: *mo
     config.int8_prefill_override = o.int8_prefill;
     config.lm_head_mxfp8_override = o.lm_head_mxfp8;
     config.ane_override = o.aneChoice();
+    config.fusion = o.fusionChoice() and fusion.supportsModelType(config.model_type);
+    if (o.fusionChoice() and !config.fusion) log.warn("[fusion] engine \"fusion\" does not serve model type {s}; serving it on MLX\n", .{config.model_type});
     config.stream_experts_override = o.stream_experts;
     config.drafter_override = o.drafter;
     o.drafter = null;
@@ -37,6 +41,22 @@ pub fn settingsKey(o: model_settings.Override) u64 {
 }
 
 // ── tests ──
+
+test "applyModelSettings: engine fusion turns Fusion on for a supported type only" {
+    var cc = ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = testing.allocator };
+    for ([_]struct { mt: []const u8, engine: ?model_settings.Engine, want: bool }{
+        .{ .mt = "qwen4_exp", .engine = .fusion, .want = true },
+        .{ .mt = "qwen4_exp", .engine = .mlx, .want = false },
+        .{ .mt = "qwen4_exp", .engine = null, .want = false },
+        .{ .mt = "gemma4", .engine = .fusion, .want = false },
+    }) |c| {
+        var cfg = ModelConfig{ .model_type = c.mt };
+        var o = model_settings.Override{ .engine = c.engine };
+        applyModelSettings(&cfg, &cc, &o, true);
+        try testing.expectEqual(c.want, cfg.fusion);
+        try testing.expectEqual(false, cfg.ane_override orelse false);
+    }
+}
 
 test "applyModelSettings: model MTP setting outranks the launch default" {
     var cc = ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = testing.allocator };

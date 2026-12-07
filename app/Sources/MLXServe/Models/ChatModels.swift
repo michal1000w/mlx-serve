@@ -553,7 +553,7 @@ struct ModelInfo {
     /// `modality`: a media row's create pane ("image", "speech", "music", "sound",
     /// "video", "3d", "decisions", "diarization"); nil for a language model.
     var modality: String? = nil
-    /// `engines`: what can serve this pack ("mlx", "ane", "ds4", "llama") — the
+    /// `engines`: what can serve this pack ("mlx", "ane", "fusion", "ds4", "llama") — the
     /// Model Settings engine picker's choices. Empty on older servers.
     var engines: [String] = []
 
@@ -597,7 +597,7 @@ struct ModelInfo {
     /// `meta.engine`, and the two report the SAME architecture string).
     var engine: ServerEngine {
         switch engineName {
-        case "mlx": return .mlx
+        case "mlx", "fusion": return .mlx
         case "mlx-gguf": return .mlxGguf
         case "ds4": return .dsv4
         case "llama", "gguf": return .llama
@@ -625,6 +625,7 @@ struct ModelInfo {
     var engineBadge: String {
         switch engineName {
         case "ane": return "ANE"
+        case "fusion": return "Fusion"
         case "plugin": return "Plugin"
         default: break
         }

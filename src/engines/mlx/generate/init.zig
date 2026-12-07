@@ -49,6 +49,7 @@ const mtpDepthCapFree = @import("../spec/mtp/ev_plan.zig").mtpDepthCapFree;
 const mtpDraftGreedyFor = @import("../spec/mtp/depth.zig").mtpDraftGreedyFor;
 const mtpEvCosts = @import("../spec/mtp/ev_costs.zig").mtpEvCosts;
 const nextChunkEnd = @import("prefill_chunk.zig").nextChunkEnd;
+const chunkEndAtCut = @import("../fusion.zig").chunkEndAtCut;
 const pickLookupPromptSource = @import("../spec/pld.zig").pickLookupPromptSource;
 const promptLogprobs = @import("../sampling/logprobs.zig").promptLogprobs;
 const reservedPrefillTokens = @import("prefill_chunk.zig").reservedPrefillTokens;
@@ -451,8 +452,14 @@ pub fn initWithOptions(
             @intCast(reserved_tokens),
         );
 
+        // Fusion's shared-prefix cut, relative to this prefill; only where the loop checkpoints (inside it).
+        const branch_rel: ?usize = if (options.branch_cut) |c|
+            if (want_ssm_cp and options.branch_hook != null and c > ssm_cp_offset and c - ssm_cp_offset < loop_end) c - ssm_cp_offset else null
+        else
+            null;
+
         // A one-chunk prompt joins the batched prefill: its forwards and snapshot come back as rows.
-        if (options.prefill_rows) |group| if (options.write_through_hook == null and
+        if (options.prefill_rows) |group| if (options.write_through_hook == null and branch_rel == null and
             (loop_end == 0 or nextChunkEnd(0, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid) == loop_end))
             try group.arrive(xfm, allocator, &ctx, ids_i32[0..loop_end], ids_i32[loop_end..], if (want_ssm_cp and loop_end > 0) ssm_cp_offset + loop_end else null);
 
@@ -501,7 +508,7 @@ pub fn initWithOptions(
             // chunk-locally. Boundary alignment is in ABSOLUTE position
             // (pos + offset), so the saved snapshot list is correct for
             // the full prompt, not the truncated tail.
-            const end = nextChunkEnd(pos, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid);
+            const end = chunkEndAtCut(pos, nextChunkEnd(pos, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid), branch_rel);
             if (fold_tail and end == loop_end) {
                 folded_at = loop_end;
                 break;
@@ -653,7 +660,8 @@ pub fn initWithOptions(
             // are realized; the snapshot is just a refcount-share of the
             // already-resident state.
             const abs_end_for_cp2 = end + ssm_cp_offset;
-            if (want_ssm_cp and ssmCapturePos(ssm_cp_stride, abs_end_for_cp2, dense_low_grid)) {
+            const at_branch = branch_rel != null and end == branch_rel.?;
+            if (want_ssm_cp and (at_branch or ssmCapturePos(ssm_cp_stride, abs_end_for_cp2, dense_low_grid))) {
                 const cp = try snapshotAt(allocator, &ctx, abs_end_for_cp2, xfm.s);
                 fileCheckpoint(allocator, &ssm_checkpoints, cp, options.ssm_checkpoint_max, cp_thin, options.ssm_low_anchors) catch |e| {
                     var doomed = cp;
@@ -669,6 +677,14 @@ pub fn initWithOptions(
                     log.debug("[qwen4] MTP head leftover mark failed: {s}\n", .{@errorName(e)});
                 };
             }
+
+            if (at_branch) options.branch_hook.?.call(options.branch_hook.?.ctx, .{
+                .abs_pos = abs_end_for_cp2,
+                .cps = ssm_checkpoints.items,
+                .live = ctx.ssm_entries,
+                .mtp = if (mtp_cache) |*mc| mc else null,
+                .mtp_base = mtp_position_base,
+            });
 
             if (has_vision) {
                 vision_rows_consumed += countSpliceRows(

@@ -53,6 +53,11 @@ final class ModelSettingsEngineRowTests: XCTestCase {
                        "a stored choice the server no longer lists stays visible, so it can be reset")
     }
 
+    func testFusionIsLabelledExperimental() {
+        XCTAssertEqual(ModelSettingsApply.engineChoices(engines: ["mlx", "fusion"], stored: nil), ["", "mlx", "fusion"])
+        XCTAssertEqual(ModelSettingsApply.engineLabel("fusion"), "Fusion (experimental)")
+    }
+
     func testTheRowOfAModelIsTheOneItsPathEndsIn() {
         let rows = [ModelInfo(name: "org/a", quantBits: 4, layers: 1, hiddenSize: 1, vocabSize: 1,
                               contextLength: 1, modelMaxTokens: 1, engines: ["mlx", "ane"])]

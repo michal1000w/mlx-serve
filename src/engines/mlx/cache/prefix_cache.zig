@@ -18,6 +18,7 @@ const std = @import("std");
 const Qwen4Trunk = @import("../../../plugins/qwen4_exp/trunk.zig").Trunk;
 const qsaTestAppendPool = @import("../../../plugins/qwen4_exp/qsa/history.zig").qsaTestAppendPool;
 const env = @import("../../../env.zig");
+const fusion = @import("../fusion.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const system = @import("../../../sdk/util/system.zig");
 const transformer_mod = @import("../transformer.zig");
@@ -506,6 +507,9 @@ const Entry = struct {
     checkout_donated: bool = false,
     /// A module state larger than the byte budget, resident only until the SSD tier has it (`dropWrittenOverBudget`).
     over_budget: bool = false,
+    /// A shared prefix committed mid-prefill (`commitBranch`, Fusion): every sibling restores from it, so it is
+    /// shared, never checked out, and no longer commit replaces it.
+    branch: bool = false,
 };
 
 /// What a spec-snap adoption may do, decided before any mlx call.
@@ -2527,6 +2531,7 @@ pub const HotPrefixCache = struct {
     /// admission bill's input).
     fn checkoutIfEligible(self: *HotPrefixCache, idx: usize, shared: usize, prompt_len: usize, slot_id: ?usize) bool {
         const e = &self.entries.items[idx];
+        if (e.branch) return false;
         if (!checkoutEligible(
             self.ssd_first,
             restoreMoveEnabled(),
@@ -2548,8 +2553,8 @@ pub const HotPrefixCache = struct {
         const used = self.last_restored_used orelse return false;
         for (self.entries.items) |*e| {
             if (e.last_used != used) continue;
-            // A module snapshot has no KV handles to donate.
-            if (e.checked_out_by != null or e.module != null) return false;
+            // A module snapshot has no KV handles to donate; a branch serves every sibling.
+            if (e.checked_out_by != null or e.module != null or e.branch) return false;
             if (!checkoutEligible(true, restoreMoveEnabled(), self.pending_disk != null or self.finishing_disk != null, e.tokens.len, self.last_restored_shared, prompt_len, true)) return false;
             e.checked_out_by = slot_id;
             log.info("  [hot-cache] checked out {d}-token entry to the slot (the share does not fit; the append donates in place)\n", .{e.tokens.len});
@@ -3118,6 +3123,7 @@ pub const HotPrefixCache = struct {
         var replace_idx: ?usize = null;
         for (self.entries.items, 0..) |*e, i| {
             if (e.module != null) continue;
+            if (e.branch) continue;
             if (e.has_tools != has_tools) continue;
             if (mediaSharedBound(e.media, eff_media) < e.tokens.len) continue;
             if (!std.meta.eql(e.quant_config, quant_config)) continue;
@@ -4359,6 +4365,157 @@ pub const HotPrefixCache = struct {
         }
         if (best_idx) |idx| return .{ .idx = idx, .shared = best_shared };
         return null;
+    }
+
+    /// The longest prefix of `prompt` any key-compatible entry shares as state (Fusion's cached siblings).
+    pub fn longestSharedPrefix(self: *const HotPrefixCache, prompt: []const u32, has_tools: bool, media: []const MediaSpan, quant_config: kv_quant.KVQuantConfig) usize {
+        var best: usize = 0;
+        for (self.entries.items) |*e| {
+            if (e.module != null or e.checked_out_by != null) continue;
+            if (e.has_tools != has_tools or !std.meta.eql(e.quant_config, quant_config)) continue;
+            best = @max(best, fusion.sharedTokens(prompt, e.tokens, mediaSharedBound(e.media, media)));
+        }
+        return best;
+    }
+
+    /// Fusion: commit `tokens` (a prefix a live prefill has just evaluated, `source` holding exactly its rows at
+    /// the cut) as a branch entry its siblings restore from. The entry owns a trimmed copy of the KV and clones of
+    /// the checkpoints at or below the cut, the newest carrying a copy of the QSA history, so the live slot stays
+    /// the sole owner of its buffers. Committed to RAM (it reaches the SSD tier like any entry); declined when an
+    /// entry already restores the prefix, when the budget cannot hold it, or without a checkpoint at the cut.
+    pub fn commitBranch(
+        self: *HotPrefixCache,
+        source: *const KVCache,
+        tokens: []const u32,
+        has_tools: bool,
+        media: []const MediaSpan,
+        cache_key: u64,
+        restored_entry: u64,
+        live_cps: []const SSMCheckpoint,
+        live_ssm: ?[]const SSMCacheEntry,
+        mtp: ?DflashCommit,
+        s: mlx.mlx_stream,
+    ) !CommitStatus {
+        if (!self.ram_enabled or tokens.len == 0) return .declined;
+        const quant_config = source.config;
+        const eff_media = spansBelow(media, tokens.len);
+        if (self.findBestRestorableMatch(tokens, has_tools, eff_media, quant_config, live_ssm != null, null)) |m| {
+            const restorable = if (live_ssm == null) m.shared else if (self.entries.items[m.idx].ssm_checkpoints) |list|
+                if (highestCheckpointAtOrBelow(list, m.shared)) |cp| cp.pos else 0
+            else
+                0;
+            if (restorable + fusion.CUT_ALIGN > tokens.len) return .declined;
+        }
+        if (live_ssm != null and (live_cps.len == 0 or live_cps[live_cps.len - 1].pos != tokens.len)) return .declined;
+
+        // Room first: the copy is made mid-prefill, outside the slot's admission bill, so it never sits beside an
+        // entry it would evict.
+        var shared_snap = try source.snapshot();
+        defer shared_snap.deinit();
+        const priced = trimmedEntryBytes(tokens.len, snapshotRowBytes(&shared_snap), if (live_ssm != null) live_cps else null);
+        if (!self.roomForBranch(priced, cache_key, restored_entry)) return .declined;
+
+        var owned = true; // until the entry holds them
+        var cps: ?[]SSMCheckpoint = if (live_ssm != null) try cloneCheckpointsUpTo(self.allocator, live_cps, tokens.len, null) else null;
+        defer if (owned) if (cps) |list| {
+            for (list) |*cp| cp.deinit(self.allocator);
+            self.allocator.free(list);
+        };
+        if (cps) |list| if (live_ssm) |live| try transformer_mod.attachQsaHistoryToLatest(list, live, s);
+        if (cps) |list| {
+            cps = self.takeCpsIfQsaBank(list);
+            if (cps == null) return .declined;
+        }
+        var snap = try shared_snap.trimmedCopy(tokens.len, s);
+        defer if (owned) snap.deinit();
+        snap.step = tokens.len;
+        // Best-effort, as at a finish commit: a follower without it drafts blind, never wrong.
+        var mtp_snap: ?DflashSnap = if (mtp) |m| ownedSpecSnap(m, s) catch |err| blk: {
+            log.warn("  [hot-cache] branch mtp history copy failed: {s}\n", .{@errorName(err)});
+            break :blk null;
+        } else null;
+        defer if (owned) if (mtp_snap) |*m| m.deinit();
+        const mtp_bytes: u64 = if (mtp_snap) |*m| specSnapBytes(m) else 0;
+
+        var ssm_bytes: u64 = 0;
+        if (cps) |list| for (list) |*cp| {
+            ssm_bytes += ssmCheckpointBytes(cp);
+        };
+        // Exact now (the QSA history and MTP copies were not priced): what is still over the budget evicts or declines.
+        const bytes = snapshotBytes(&snap) + ssm_bytes + mtp_bytes;
+        if (!self.roomForBranch(bytes, cache_key, restored_entry)) return .declined;
+
+        const tokens_owned = try self.allocator.dupe(u32, tokens);
+        errdefer self.allocator.free(tokens_owned);
+        const media_owned = try self.allocator.dupe(MediaSpan, eff_media);
+        errdefer self.allocator.free(media_owned);
+        try self.entries.append(self.allocator, .{
+            .tokens = tokens_owned,
+            .has_tools = has_tools,
+            .media = media_owned,
+            .cache_key = cache_key,
+            .snapshot = snap,
+            .id = self.bumpCounter(),
+            .last_used = self.bumpCounter(),
+            .touched_ms = crt.monotonicMs(),
+            .quant_config = quant_config,
+            .kv_bytes = bytes,
+            .ssm_checkpoints = cps,
+            .ssm_bytes = ssm_bytes,
+            .disk_dirty = self.disk != null,
+            .branch = true,
+            .mtp = mtp_snap,
+            .mtp_bytes = mtp_bytes,
+        });
+        owned = false;
+        self.current_kv_bytes += bytes;
+        if (self.disk != null) self.disk_dirty = true;
+        self.logResident();
+        return .{ .ok = tokens.len };
+    }
+
+    /// A spec-side snap the entry owns outright: the history rows copied, the head's state materialized, so the
+    /// live prefill that keeps appending to both never writes into it.
+    fn ownedSpecSnap(m: DflashCommit, s: mlx.mlx_stream) !DflashSnap {
+        var shared = try m.cache.snapshot();
+        defer shared.deinit();
+        var out: DflashSnap = .{ .snapshot = try shared.trimmedCopy(m.cache.step, s), .base_pos = m.base_pos };
+        errdefer out.deinit();
+        out.snapshot.step = m.cache.step;
+        if (m.head) |h| {
+            out.head_aux = transformer_mod.ssmSnapshot(h);
+            const aux = &out.head_aux.?;
+            const vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(vec);
+            inline for (.{ &aux.conv_state, &aux.ssm_state, &aux.aux_state, &aux.qsa_pooled }) |arr| if (arr.ctx != null) {
+                const copy = try transformer_mod.materializedOwnedCopy(s, arr.*);
+                _ = mlx.mlx_array_free(arr.*);
+                arr.* = copy;
+                _ = mlx.mlx_vector_array_append_value(vec, copy);
+            };
+            // The copies are lazy; evaluated now they stop pinning the live ring and capacity buffers.
+            try mlx.check(mlx.mlx_eval(vec));
+            out.head_pos_base = m.head_pos_base;
+            out.head_marks = transformer_mod.QsaHeadMarkSet.share(m.head_marks);
+        }
+        return out;
+    }
+
+    /// Evicts least-recently-used entries until one more entry of `bytes` fits both caps; false when it cannot. The
+    /// entry the prefill restored from (`restored_entry`, its id; 0 = none) is spared: evicting it frees nothing the
+    /// slot still holds. By id, as another restore of it moves its `last_used`.
+    fn roomForBranch(self: *HotPrefixCache, bytes: u64, cache_key: u64, restored_entry: u64) bool {
+        if (self.max_kv_bytes > 0 and bytes > self.max_kv_bytes) return false;
+        while (self.entries.items.len >= self.max_entries or
+            (self.max_kv_bytes > 0 and self.current_kv_bytes + bytes > self.max_kv_bytes))
+        {
+            const protect: ?u64 = for (self.entries.items) |e| {
+                if (restored_entry != 0 and e.id == restored_entry) break e.last_used;
+            } else null;
+            const idx = self.lruIndexExcluding(protect, cache_key) orelse return false;
+            self.evictAt(idx, "room for a shared prefix");
+        }
+        return true;
     }
 
     /// Refcount-share `src`'s checkpoints with `pos <= limit` into a fresh
@@ -6937,6 +7094,65 @@ test "HotPrefixCache: hybrid RAM match at least as good as disk skips the SSD re
     try testing.expectEqual(@as(f32, 300.0), pcSsmVal(ssm2[0].conv_state, 0, s));
 }
 
+// Bar: a branch entry serves every sibling by copy, outlives a longer finish commit, and is committed once.
+test "HotPrefixCache: a fusion branch entry is restored by copy, never replaced, and committed once" {
+    const s = mlx.gpuStream();
+    var tokens: [1200]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 3);
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+
+    // The live prefill: rows past the cut are already written, as a chunk that ran on would leave them.
+    var live = try KVCache.init(testing.allocator, 3);
+    defer live.deinit();
+    try testFillCache(&live, s, 3, 1100);
+    var at_512 = pcBuildHybrid(s, 100.0, 500.0);
+    defer pcFreeHybrid(&at_512);
+    var at_cut = pcBuildHybrid(s, 300.0, 700.0);
+    defer pcFreeHybrid(&at_cut);
+    var live_cps = [_]SSMCheckpoint{
+        try transformer_mod.captureSsmCheckpoint(testing.allocator, &at_512, 512, s),
+        try transformer_mod.captureSsmCheckpoint(testing.allocator, &at_cut, 1024, s),
+    };
+    defer for (&live_cps) |*cp| cp.deinit(testing.allocator);
+
+    const st = try hc.commitBranch(&live, tokens[0..1024], false, &.{}, 0, 0, &live_cps, &at_cut, null, s);
+    try testing.expectEqual(@as(usize, 1024), st.ok);
+    const e = &hc.entries.items[0];
+    try testing.expect(e.branch);
+    try testing.expectEqual(@as(usize, 1024), e.snapshot.step);
+    try testing.expectEqual(@as(usize, 2), e.ssm_checkpoints.?.len);
+    // A second sibling cutting at the same place finds it cached.
+    try testing.expect((try hc.commitBranch(&live, tokens[0..1024], false, &.{}, 0, 0, &live_cps, &at_cut, null, s)) != .ok);
+
+    // Two followers restore the cut by copy: the entry stays for the next one.
+    for (0..2) |_| {
+        var target = try KVCache.init(testing.allocator, 3);
+        defer target.deinit();
+        var target_ssm = pcEmptySsm();
+        defer pcFreeHybrid(&target_ssm);
+        var moe_off: usize = 0;
+        const r = try hc.lookupAndRestore(&target, &moe_off, &target_ssm, s, &tokens, false, &.{}, null, null);
+        try testing.expectEqual(@as(usize, 1024), r.matched);
+        try testing.expectEqual(@as(f32, 300.0), pcSsmVal(target_ssm[0].conv_state, 0, s));
+        try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
+        try testing.expect(hc.entries.items[0].checked_out_by == null);
+    }
+
+    // The leader's finish commit of its whole prompt adds its own entry beside the branch.
+    var done = try KVCache.init(testing.allocator, 3);
+    defer done.deinit();
+    try testFillCache(&done, s, 3, 1200);
+    var at_end = pcBuildHybrid(s, 900.0, 990.0);
+    defer pcFreeHybrid(&at_end);
+    const end_cps = try testing.allocator.alloc(SSMCheckpoint, 1);
+    end_cps[0] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &at_end, 1150, s);
+    _ = try hc.commitWithSsm(&done, &tokens, false, end_cps, null, null);
+    try testing.expectEqual(@as(usize, 2), hc.entries.items.len);
+    try testing.expect(hc.entries.items[0].branch and hc.entries.items[0].tokens.len == 1024);
+}
+
 // Regression: an entry that is EXTENDED in place must not accumulate SSM
 // checkpoints without bound, and bounding them must not collapse the survivors
 // onto the end of the prompt. `generate.zig` caps what a single prefill
@@ -8366,6 +8582,193 @@ fn pcQsaSweep(hc: *HotPrefixCache, toks: []const u32, keys: mlx.mlx_array, lo: u
             log.warn("qsa value sweep mismatch r={d} restored={d} full_match={}\n", .{ r, got.matched, got.full_match });
             return error.TestExpectedEqual;
         };
+    }
+}
+
+fn pcKeyAt(cache: *const KVCache, layer: usize, row: c_int, s: mlx.mlx_stream) f32 {
+    var out = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out);
+    _ = mlx.mlx_slice(&out, cache.entries[layer].keys, &[_]c_int{ 0, 0, row, 0 }, 4, &[_]c_int{ 1, 1, row + 1, 1 }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s);
+    var f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(f);
+    _ = mlx.mlx_astype(&f, out, .float32, s);
+    _ = mlx.mlx_array_eval(f);
+    return mlx.mlx_array_data_float32(f).?[0];
+}
+
+/// A qwen4 live state at `pos`: QSA history fed from `keys`, plus a checkpoint list ending at `pos`.
+fn pcQsaLiveAt(xfm: *Qwen4Trunk, live: *[3]SSMCacheEntry, keys: mlx.mlx_array, positions: []const usize, s: mlx.mlx_stream) ![]SSMCheckpoint {
+    const cps = try testing.allocator.alloc(SSMCheckpoint, positions.len);
+    for (positions, 0..) |pos, i| {
+        transformer_mod.ssmFreeQsaState(&live[0]);
+        live[0] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .qsa_ratio = 4 };
+        try pcQsaFeed(xfm, &live[0], keys, @intCast(pos), s);
+        cps[i] = try transformer_mod.captureSsmCheckpoint(testing.allocator, live, pos, s);
+    }
+    return cps;
+}
+
+fn pcQsaFreeCps(cps: []SSMCheckpoint) void {
+    for (cps) |*cp| cp.deinit(testing.allocator);
+    testing.allocator.free(cps);
+}
+
+// Bar: a branch entry carries an owned copy of the live MTP history up to the cut, which a follower adopts there.
+test "HotPrefixCache: a fusion branch entry carries the MTP history to the cut" {
+    const s = mlx.gpuStream();
+    var toks: [96]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 5);
+    var trunk = try KVCache.init(testing.allocator, 2);
+    defer trunk.deinit();
+    try testFillCache(&trunk, s, 2, 64);
+    var hist = try KVCache.init(testing.allocator, 1);
+    defer hist.deinit();
+    try testFillCache(&hist, s, 1, 64);
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+    try testing.expectEqual(@as(usize, 64), (try hc.commitBranch(&trunk, toks[0..64], false, &.{}, 0, 0, &.{}, null, .{ .cache = &hist, .base_pos = 0 }, s)).ok);
+    const e = &hc.entries.items[0];
+    try testing.expect(e.mtp_bytes > 0);
+    try testing.expect(e.mtp.?.snapshot.entries[0].keys.ctx != hist.entries[0].keys.ctx);
+
+    var dst = try KVCache.init(testing.allocator, 2);
+    defer dst.deinit();
+    var mtp_dst = try KVCache.init(testing.allocator, 1);
+    defer mtp_dst.deinit();
+    var moe_off: usize = 0;
+    var base: usize = 99;
+    const res = try hc.lookupAndRestore(&dst, &moe_off, null, s, &toks, false, &.{}, null, .{ .cache = &mtp_dst, .base_pos = &base });
+    try testing.expectEqual(@as(usize, 64), res.matched);
+    try testing.expectEqual(@as(?usize, 0), res.mtp_base);
+    try testing.expectEqual(@as(usize, 64), mtp_dst.step);
+    try testing.expectEqual(pcKeyAt(&hist, 0, 63, s), pcKeyAt(&mtp_dst, 0, 63, s));
+}
+
+// Bar: on the qwen4 head (the only one Fusion serves) the branch entry owns its QSA half and the marks, and a
+// follower at the cut adopts the head.
+test "HotPrefixCache: a fusion branch entry carries the qwen4 MTP head's own state to the cut" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var toks: [64]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 5);
+    var trunk = try KVCache.init(testing.allocator, 2);
+    defer trunk.deinit();
+    try testFillCache(&trunk, s, 2, 64);
+    const head_layer: u32 = 3;
+    var kv = try KVCache.init(testing.allocator, head_layer + 1);
+    defer kv.deinit();
+    var head_rows: usize = 0;
+    try testFillHeadCache(&kv, s, head_layer, 64, &head_rows);
+
+    var head: SSMCacheEntry = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = true };
+    defer transformer_mod.ssmFreeQsaState(&head);
+    defer _ = mlx.mlx_array_free(head.conv_state);
+    defer _ = mlx.mlx_array_free(head.ssm_state);
+    head.aux_state = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_ones(&head.aux_state, &[_]c_int{ 1, 16, 128 }, 3, .bfloat16, s));
+    head.qsa_ratio = 4;
+    var mark_rows = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mark_rows);
+    try mlx.check(mlx.mlx_zeros(&mark_rows, &[_]c_int{ 1, 4, 128 }, 3, .bfloat16, s));
+    const marks = [_]transformer_mod.QsaHeadMark{.{ .pos = 64, .rows = mark_rows }};
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+    const mtp: DflashCommit = .{ .cache = &kv, .base_pos = 0, .head = &head, .head_pos_base = 0, .head_marks = &marks };
+    try testing.expectEqual(@as(usize, 64), (try hc.commitBranch(&trunk, &toks, false, &.{}, 0, 0, &.{}, null, mtp, s)).ok);
+    const snap = &hc.entries.items[0].mtp.?;
+    const aux = snap.head_aux.?.aux_state;
+    try testing.expect(aux.ctx != null and aux.ctx != head.aux_state.ctx);
+    try testing.expectEqual(@as(f32, 1.0), pcSsmVal(aux, 0, s));
+    try testing.expectEqual(@as(usize, 1), snap.head_marks.len);
+    try testing.expectEqual(head_rows, snap.snapshot.step);
+    try testing.expectEqual(SpecAdopt{ .head = 64 }, specAdoptPlan(snap.base_pos, snap.snapshot.step, 64, true, true));
+}
+
+// Bar: a sibling restored from a fusion branch entry holds the source's KV rows and the QSA history a cold feed of
+// the shared prefix builds; the live slot keeps its own history.
+test "HotPrefixCache: a fusion branch entry restores the live prefill's exact rows and QSA history" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const cut: usize = 64;
+    const keys = try pcQsaArangeKeys(s, 96, 8);
+    defer _ = mlx.mlx_array_free(keys);
+    var toks: [96]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 1);
+    var xfm: Qwen4Trunk = undefined;
+    xfm.outside = null;
+    xfm.s = s;
+    xfm.allocator = testing.allocator;
+
+    var live = pcEmptySsm();
+    defer pcFreeQsaHybrid(&live);
+    const cps = try pcQsaLiveAt(&xfm, &live, keys, &.{ 32, cut }, s);
+    defer pcQsaFreeCps(cps);
+    var source = try KVCache.init(testing.allocator, 3);
+    defer source.deinit();
+    try testFillCache(&source, s, 3, 80); // the chunk ran past the cut
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+    hc.qsa_history_required = true;
+    try testing.expectEqual(@as(usize, cut), (try hc.commitBranch(&source, toks[0..cut], false, &.{}, 0, 0, cps, &live, null, s)).ok);
+    try testing.expect(live[0].qsa_pooled.ctx != null);
+
+    var target = try KVCache.init(testing.allocator, 3);
+    defer target.deinit();
+    var target_ssm = pcEmptySsm();
+    defer pcFreeQsaHybrid(&target_ssm);
+    var moe_off: usize = 0;
+    const got = try hc.lookupAndRestore(&target, &moe_off, &target_ssm, s, &toks, false, &.{}, null, null);
+    try testing.expectEqual(cut, got.matched);
+    for ([_]usize{ 0, 2 }) |layer| for ([_]c_int{ 0, 31, 63 }) |row|
+        try testing.expectEqual(pcKeyAt(&source, layer, row, s), pcKeyAt(&target, layer, row, s));
+    var cold = pcEmptySsm();
+    defer pcFreeQsaHybrid(&cold);
+    cold[0].qsa_ratio = 4;
+    try pcQsaFeed(&xfm, &cold[0], keys, @intCast(cut), s);
+    try pcQsaExpectViewEqual(s, &target_ssm[0], &cold[0], @intCast(cut));
+}
+
+// Bar: a branch commit the budget cannot hold, before or after its copy, frees everything it made.
+test "HotPrefixCache: a declined fusion branch commit leaks nothing" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const cut: usize = 64;
+    const keys = try pcQsaArangeKeys(s, 64, 8);
+    defer _ = mlx.mlx_array_free(keys);
+    var toks: [64]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 1);
+    var xfm: Qwen4Trunk = undefined;
+    xfm.outside = null;
+    xfm.s = s;
+    xfm.allocator = testing.allocator;
+    var live = pcEmptySsm();
+    defer pcFreeQsaHybrid(&live);
+    const cps = try pcQsaLiveAt(&xfm, &live, keys, &.{ 32, cut }, s);
+    defer pcQsaFreeCps(cps);
+    var source = try KVCache.init(testing.allocator, 3);
+    defer source.deinit();
+    try testFillCache(&source, s, 3, cut);
+    var probe = try source.snapshot();
+    const priced = HotPrefixCache.trimmedEntryBytes(cut, HotPrefixCache.snapshotRowBytes(&probe), cps);
+    probe.deinit();
+
+    // Under the price: declined before the copy. At the price: the copied QSA history tips it over after the copy.
+    // Twice each: the first pass warms what MLX keeps for itself, the second must hold no more GPU memory after.
+    for ([_]u64{ priced - 1, priced, priced - 1, priced }, 0..) |budget, i| {
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 4, budget);
+        defer hc.deinit();
+        hc.qsa_history_required = true;
+        var before: usize = 0;
+        _ = mlx.mlx_get_active_memory(&before);
+        try testing.expect((try hc.commitBranch(&source, toks[0..cut], false, &.{}, 0, 0, cps, &live, null, s)) == .declined);
+        var after: usize = 0;
+        _ = mlx.mlx_get_active_memory(&after);
+        if (i >= 2) try testing.expectEqual(before, after);
+        try testing.expectEqual(@as(usize, 0), hc.entries.items.len);
+        try testing.expectEqual(@as(u64, 0), hc.current_kv_bytes);
     }
 }
 
@@ -11638,6 +12041,57 @@ test "a one-token prompt that hits its own entry prefills cold: a restore leaves
     try testing.expectEqual(@as(usize, 0), res.matched);
     try testing.expectEqual(@as(usize, 0), moe_off);
     try testing.expect(hc.last_restored_used == null);
+}
+
+// Bar: a branch entry serves every sibling, so neither restore by move (SSD-first) nor the on-demand takeover
+// checks it out.
+test "restore by move: a fusion branch entry is never checked out" {
+    const s = mlx.gpuStream();
+    restore_move_override = true;
+    defer restore_move_override = null;
+    var prompt: [608]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast(i + 7);
+    var source = try KVCache.init(testing.allocator, 1);
+    defer source.deinit();
+    try testFillCache(&source, s, 1, 600);
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+    hc.ssd_first = true;
+    try testing.expectEqual(@as(usize, 600), (try hc.commitBranch(&source, prompt[0..600], false, &.{}, 0, 0, &.{}, null, null, s)).ok);
+    var slot = try KVCache.init(testing.allocator, 1);
+    defer slot.deinit();
+    var moe_off: usize = 0;
+    const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, &.{}, null, null, 7);
+    try testing.expectEqual(@as(usize, 600), res.matched);
+    try testing.expect(!res.checked_out);
+    try testing.expect(!hc.checkoutRestored(7, prompt.len));
+    try testing.expectEqual(@as(?usize, null), hc.entries.items[0].checked_out_by);
+}
+
+// Bar: making room for a branch entry spares the entry its slot restored from, named by id, even after another
+// restore of it moved its `last_used`.
+test "fusion branch commit evicts around the entry its slot restored from" {
+    const s = mlx.gpuStream();
+    var source = try KVCache.init(testing.allocator, 1);
+    defer source.deinit();
+    try testFillCache(&source, s, 1, 600);
+    var prompts: [3][600]u32 = undefined;
+    for (&prompts, 0..) |*p, k| for (p, 0..) |*t, i| {
+        t.* = @intCast(k * 10_000 + i + 7);
+    };
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 2, 0);
+    defer hc.deinit();
+    for (prompts[0..2]) |*p| _ = (try hc.commitBranch(&source, p, false, &.{}, 0, 0, &.{}, null, null, s)).ok;
+    const restored = hc.entries.items[0].id;
+    hc.entries.items[0].last_used = 0;
+    try testing.expectEqual(@as(usize, 600), (try hc.commitBranch(&source, &prompts[2], false, &.{}, 0, restored, &.{}, null, null, s)).ok);
+    try testing.expectEqual(@as(usize, 2), hc.entries.items.len);
+    for (hc.entries.items) |e| try testing.expect(e.tokens[0] != prompts[1][0]);
+    try testing.expect(for (hc.entries.items) |e| {
+        if (e.id == restored) break true;
+    } else false);
 }
 
 test "restore by move ON DEMAND: a share that does not fit is taken over, off SSD-first" {

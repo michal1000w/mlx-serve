@@ -2602,7 +2602,7 @@
 "Int8 prefill (lossy)" = "Int8 预填充（有损）";
 "Faster prompt processing by quantizing activations to int8. Changes numerics; needs an M5-class GPU (Qwen3.5/3.8: with a DFlash drafter)." = "通过将激活量化为 int8 加快提示词处理速度。会改变数值精度；需要 M5 系列 GPU（Qwen3.5/3.8 需配合 DFlash 草稿模型）。";
 "Pushes the final loop pass away from an earlier one. Changes output; Logits and Adaptive run the final layers twice, so decode is slower." = "使最终循环轮次远离较早轮次。会改变输出；Logits 和自适应模式会运行两次最后几层，因此解码较慢。";
-"What serves this model; Automatic leaves it to the server. The Neural Engine leaves the GPU free (text only; the first load on this Mac compiles it for minutes)." = "运行此模型的后端；“自动”由服务器决定。神经网络引擎可释放 GPU（仅限文本；首次在这台 Mac 上加载需编译数分钟）。";
+"What serves this model; Automatic leaves it to the server. The Neural Engine leaves the GPU free (text only; the first load on this Mac compiles it for minutes). Fusion (experimental, Qwen4 family) is the MLX engine for agent fleets: requests sharing a long prefix compute it once." = "运行此模型的后端；“自动”由服务器决定。神经网络引擎可释放 GPU（仅限文本；首次在这台 Mac 上加载需编译数分钟）。Fusion（实验性，Qwen4 系列）是面向多智能体的 MLX 引擎：共享长前缀的请求只计算一次该前缀。";
 "Config overrides" = "配置覆盖";
 "A JSON object the server deep-merges into this model's config.json at load — the per-model form of --config-overrides. A rope the model was not trained with reads as one-token answers: state it here as rope_parameters (rope_type yarn, its factor and original_max_position_embeddings) and raise max_position_embeddings with it. A launch --config-overrides wins a key both name." = "加载时由服务器深度合并到模型 config.json 中的 JSON 对象 —— 即 --config-overrides 的单模型形式。若使用了模型未训练过的 RoPE 导致只输出单个词元，请在此通过 rope_parameters 指定（rope_type 为 yarn、factor 及 original_max_position_embeddings）并同步提高 max_position_embeddings。若启动参数 --config-overrides 指定了相同键，则以启动参数为准。";
 "Fills the box with the rope document this model's plugin advertises, and sets the context size to what it resolves to." = "用此模型插件声明的 RoPE 配置填充输入框，并将上下文长度设为解析后的值。";
@@ -3104,3 +3104,17 @@
 "Intelligence: %lld" = "智能：%lld";
 "Speed: %lld" = "速度：%lld";
 "A decision model an outside plugin serves. It is not a chat model: it answers typed questions about the state with calibrated probabilities." = "由外部插件提供的决策模型。它不是聊天模型：它针对状态回答带类型的问题，并给出校准后的概率。";
+"Total" = "总计";
+"Total decode" = "总解码";
+"Prompt, all agents" = "提示词（全部智能体）";
+"Per agent" = "每个智能体";
+"Slowest" = "最慢";
+"Agents: %lld · Engine: %@" = "智能体：%lld · 引擎：%@";
+"Streams sent at once per context size. More than one measures total throughput; those runs stay on this Mac." = "每个上下文长度同时发送的流数。多于一个时测量总吞吐量；这些结果只保留在这台 Mac 上。";
+"Saved to the model's settings; the model reloads when the run starts." = "保存到该模型的设置中；运行开始时模型会重新加载。";
+"Could not write model-settings.json: %@" = "无法写入 model-settings.json：%@";
+"Fusion (experimental)" = "Fusion（实验性）";
+"Shared prefix" = "共享前缀";
+"All agents read one long shared context, then each adds its own turn. Off: every agent's prompt is unique from its first token." = "所有智能体读取同一段很长的共享上下文，然后各自追加自己的轮次。关闭时：每个智能体的提示词从第一个 Token 起就各不相同。";
+"Agents: %lld · Engine: %@ · shared prefix" = "智能体：%lld · 引擎：%@ · 共享前缀";
+"%lld, shared prefix" = "%lld，共享前缀";

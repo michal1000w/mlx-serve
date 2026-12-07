@@ -1,0 +1,108 @@
+//! Fusion: the MLX engine with agent-fleet prefix scheduling, a per-model engine choice (`engine: "fusion"`).
+//! Agents that share a long prefix (a system prompt, tool schemas, a document) compute it once: a prefill that
+//! shares a prefix with another request (queued, prefilling or decoding) or a cached entry ends a chunk where the
+//! shared part ends, checkpoints it and commits that prefix to the hot cache at once, so every sibling prefilled
+//! after it restores the shared part instead of computing it (inferd's fan-out and branch-point snapshots).
+//! Pure: no MLX, so the host's `/v1/models` rows and the scheduler read the same rules.
+
+const std = @import("std");
+const qwen4_types = @import("../../plugins/qwen4_exp/config.zig").model_types;
+
+/// The model types Fusion serves: the hybrid trunks whose prefix reuse it was measured on.
+pub fn supportsModelType(model_type: []const u8) bool {
+    for (qwen4_types) |t| if (std.mem.eql(u8, t, model_type)) return true;
+    return false;
+}
+
+/// Shared tokens worth a cut, a commit or a wait: below this a prefill of the shared part costs less than the
+/// commit's KV copy and a follower's extra admission tick.
+pub const MIN_SHARED: usize = 512;
+
+/// Cuts land on this grid, so siblings whose shared prefixes differ by a few tokens converge on one entry.
+pub const CUT_ALIGN: usize = 64;
+
+/// Length of the common prefix of `a` and `b`.
+pub fn lcp(a: []const u32, b: []const u32) usize {
+    const n = @min(a.len, b.len);
+    var i: usize = 0;
+    while (i < n and a[i] == b[i]) i += 1;
+    return i;
+}
+
+/// Tokens two prompts share as cache state: their common prefix, clamped where their media differ (state at and
+/// after a media item is keyed on its pixels, `mediaSharedBound`'s answer `media_bound`).
+pub fn sharedTokens(a: []const u32, b: []const u32, media_bound: usize) usize {
+    return @min(lcp(a, b), media_bound);
+}
+
+/// Where a prefill that restored `restored` tokens should cut and commit the prefix it shares with its siblings
+/// (`best_shared`: the longest `sharedTokens` over other requests' prompts and cached entries' tokens): that length
+/// floored to `CUT_ALIGN`, when it lies at least `MIN_SHARED` past `restored` and no later than `limit` (the last
+/// position the prefill checkpoints: the prompt end less its snapshot backoff). Null: nothing worth sharing.
+pub fn sharedCut(best_shared: usize, restored: usize, limit: usize) ?usize {
+    const cut = @min(best_shared, limit) / CUT_ALIGN * CUT_ALIGN;
+    if (cut < restored + MIN_SHARED) return null;
+    return cut;
+}
+
+/// Which share a prefill cuts at: the one its in-flight siblings hold (`live_best`) when that is worth a cut, so the
+/// fleet's prefix is committed even when a cached entry shares more; else the cached entries' (`cached_best`).
+pub fn pickCut(live_best: usize, cached_best: usize, restored: usize, limit: usize) ?usize {
+    return sharedCut(live_best, restored, limit) orelse sharedCut(cached_best, restored, limit);
+}
+
+/// A prefill chunk `[pos, end)` that would run past `cut` (positions relative to this prefill) ends at the cut, so
+/// the state there can be checkpointed; a chunk that starts at or past it is unchanged.
+pub fn chunkEndAtCut(pos: usize, end: usize, cut: ?usize) usize {
+    const c = cut orelse return end;
+    return if (pos < c and c < end) c else end;
+}
+
+const testing = std.testing;
+
+test "fusion: serves the qwen4 family only" {
+    for ([_][]const u8{ "qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4", "qwen4_text", "qwen4_exp_text" }) |t|
+        try testing.expect(supportsModelType(t));
+    for ([_][]const u8{ "qwen3_5_moe", "gemma4", "", "qwen4_moe_x" }) |t| try testing.expect(!supportsModelType(t));
+}
+
+fn seq(comptime n: usize, base: u32) [n]u32 {
+    var a: [n]u32 = undefined;
+    for (&a, 0..) |*v, i| v.* = base + @as(u32, @intCast(i));
+    return a;
+}
+
+test "fusion: shared tokens stop where media differ" {
+    const a = [_]u32{ 1, 2, 3, 4, 5 };
+    const b = [_]u32{ 1, 2, 3, 9, 5 };
+    try testing.expectEqual(@as(usize, 3), sharedTokens(&a, &b, std.math.maxInt(usize)));
+    try testing.expectEqual(@as(usize, 2), sharedTokens(&a, &b, 2));
+    try testing.expectEqual(@as(usize, 5), sharedTokens(&a, &a, std.math.maxInt(usize)));
+    try testing.expectEqual(@as(usize, 0), sharedTokens(&a, &.{}, std.math.maxInt(usize)));
+}
+
+test "fusion: the cut is the shared length on the grid, past the restore by MIN_SHARED, within the checkpoint range" {
+    try testing.expectEqual(@as(?usize, 1280), sharedCut(1300, 0, 1990));
+    try testing.expectEqual(@as(?usize, 1280), sharedCut(1300, 768, 1990));
+    try testing.expectEqual(@as(?usize, null), sharedCut(1300, 769, 1990)); // under MIN_SHARED past the restore
+    try testing.expectEqual(@as(?usize, 1088), sharedCut(1300, 0, 1100)); // capped by the checkpoint limit
+    try testing.expectEqual(@as(?usize, null), sharedCut(0, 0, 1990)); // no sibling
+    try testing.expectEqual(@as(?usize, 1984), sharedCut(5000, 0, 1990)); // an identical prompt: up to the limit
+    try testing.expectEqual(@as(?usize, null), sharedCut(511, 0, 4000));
+    try testing.expectEqual(@as(?usize, 512), sharedCut(512, 0, 4000));
+}
+
+test "fusion: a live sibling's share wins over a longer cached one; the cache alone still cuts" {
+    // An agent's older entry shares 6000 tokens, its fleet a 4000-token system prompt: the fleet's prefix is cut.
+    try testing.expectEqual(@as(?usize, 3968), pickCut(4000, 6000, 3000, 8000));
+    try testing.expectEqual(@as(?usize, 5952), pickCut(3200, 6000, 3000, 8000));
+    try testing.expectEqual(@as(?usize, null), pickCut(0, 0, 0, 8000));
+}
+
+test "fusion: a chunk that crosses the cut ends at it; others are unchanged" {
+    try testing.expectEqual(@as(usize, 4096), chunkEndAtCut(0, 4096, null));
+    try testing.expectEqual(@as(usize, 1280), chunkEndAtCut(0, 4096, 1280));
+    try testing.expectEqual(@as(usize, 4096), chunkEndAtCut(1280, 4096, 1280)); // starts at the cut
+    try testing.expectEqual(@as(usize, 4096), chunkEndAtCut(0, 4096, 4096)); // the chunk already ends there
+    try testing.expectEqual(@as(usize, 6000), chunkEndAtCut(4096, 6000, 1280)); // past it
+}

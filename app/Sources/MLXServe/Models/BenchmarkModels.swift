@@ -127,6 +127,20 @@ struct BenchmarkResult: Codable, Identifiable, Hashable {
     /// Absent on rows shared by older apps.
     var installId: String?
 
+    // Local only (`communityRow` strips them): the board's rules refuse unknown keys.
+    /// Concurrent streams per rung; nil = 1. With more, `decodeTps` and `ttftMs`
+    /// are per-stream medians and the aggregates below are the box's throughput.
+    var agents: Int?
+    /// What served the run: the `/v1/models` row's engine ("mlx", "fusion", …).
+    var engine: String?
+    var aggregateDecodeTps: Double?
+    var aggregatePrefillTps: Double?
+    var maxTtftMs: Double?
+    /// The agents shared one long prefix, each adding its own turn; reuse was kept.
+    var sharedPrefix: Bool?
+    /// Median prompt tokens a stream got from the prefix cache.
+    var cachedPromptTokens: Int?
+
     static let maxNoteLength = 120
 
     // Flattened accessors — the grids and the website read these names.
@@ -236,6 +250,13 @@ struct BenchmarkResult: Codable, Identifiable, Hashable {
         driftDecodeTps = try c.decodeIfPresent(Double.self, forKey: .driftDecodeTps)
         driftPercent = try c.decodeIfPresent(Double.self, forKey: .driftPercent)
         installId = try c.decodeIfPresent(String.self, forKey: .installId)
+        agents = try c.decodeIfPresent(Int.self, forKey: .agents)
+        engine = try c.decodeIfPresent(String.self, forKey: .engine)
+        aggregateDecodeTps = try c.decodeIfPresent(Double.self, forKey: .aggregateDecodeTps)
+        aggregatePrefillTps = try c.decodeIfPresent(Double.self, forKey: .aggregatePrefillTps)
+        maxTtftMs = try c.decodeIfPresent(Double.self, forKey: .maxTtftMs)
+        sharedPrefix = try c.decodeIfPresent(Bool.self, forKey: .sharedPrefix)
+        cachedPromptTokens = try c.decodeIfPresent(Int.self, forKey: .cachedPromptTokens)
         isLossy = try c.decodeIfPresent(Bool.self, forKey: .isLossy) ?? BenchmarkSettings.isLossy(settings ?? [:])
     }
 
@@ -257,6 +278,25 @@ extension BenchmarkResult {
     /// no comparison axis, and Firebase stores `{}` as absent, which the
     /// board rejects.
     var isPublishable: Bool { runs > 0 && decodeTps > 0 && !(settings ?? [:]).isEmpty }
+
+    var agentCount: Int { agents ?? 1 }
+
+    /// The board is single-stream: a concurrent figure has no column there,
+    /// nor an engine it cannot tell from MLX.
+    var isShareable: Bool { isPublishable && agentCount == 1 && BenchmarkEngine.boardShows(engine) }
+
+    /// The row as POSTed: without the local-only fields.
+    var communityRow: BenchmarkResult {
+        var row = self
+        row.agents = nil
+        row.engine = nil
+        row.aggregateDecodeTps = nil
+        row.aggregatePrefillTps = nil
+        row.maxTtftMs = nil
+        row.sharedPrefix = nil
+        row.cachedPromptTokens = nil
+        return row
+    }
 }
 
 // MARK: - Suite
@@ -477,6 +517,9 @@ struct BenchmarkSession: Identifiable, Hashable {
     var driftDecodeTps: Double? { rungs.compactMap(\.driftDecodeTps).first }
     /// The decode the drift is measured against: the smallest rung's.
     var driftBaselineTps: Double? { driftPercent == nil ? nil : rungs.first?.decodeTps }
+    var agents: Int { first.agentCount }
+    var sharedPrefix: Bool { first.sharedPrefix == true }
+    var engine: String? { rungs.compactMap(\.engine).first }
 
     func rung(at target: Int) -> BenchmarkResult? {
         rungs.first { $0.effectiveTargetTokens == target }
