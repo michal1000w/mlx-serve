@@ -6,7 +6,7 @@
 # while the rest prefill). [1] both arms answer every request with text;
 # [2] only the fusion arm logs one shared-prefix commit, and at least N-2 requests restore it; [3] the fusion arm
 # prefills at most a third of the tokens the mlx arm does; [4] /v1/models reports `engine: fusion` and lists it;
-# [5] greedy replies open the same on both arms (all but one agent).
+# [5] greedy replies open with the same first line on both arms (all but one agent).
 #
 #   FUSION_TEST_MODEL=<dir> BINARY=./zig-out/bin/mlx-serve ./tests/test_fusion_fanout.sh [port]
 #
@@ -91,8 +91,9 @@ run_arm fusion
 python3 - "$WORK" "$N" <<'PYEOF' || FAIL=1
 import json, re, sys
 work, n = sys.argv[1], int(sys.argv[2])
-# Greedy on both arms; a restored hybrid checkpoint is not bit-identical to a prefill, so only the opening is held.
-AGREE_CHARS = 48
+# Greedy on both arms; a restored hybrid checkpoint is not bit-identical to a prefill and batched GLM moves its own
+# near-ties run to run (two mlx arms part inside the opening), so only each reply's first line is held.
+def opening(text): return text.strip().split("\n")[0]
 ok = True
 def check(cond, msg):
     global ok
@@ -103,18 +104,20 @@ for arm in ("mlx", "fusion"):
     data = json.load(open(f"{work}/{arm}.json"))
     log = open(f"{work}/{arm}.log").read()
     check(all(r and r["text"].strip() for r in data["results"]), f"[1] {arm}: all {n} requests answered with text")
-    reused = sum(int(m) for m in re.findall(r"\[hot-cache\] reused (\d+)/", log))
+    # A module-owned state (DeepSeek-V4.1) logs its restores by position.
+    hits = re.findall(r"\[hot-cache\] (?:reused (\d+)/|module restored source=\w+ id=\d+ position=(\d+))", log)
+    reused = sum(int(a or b) for a, b in hits)
     prefilled[arm] = sum(r["prompt_tokens"] for r in data["results"]) - reused
     data["commits"] = len(re.findall(r"\[fusion\] committed the shared prefix", log))
-    data["restores"] = len(re.findall(r"\[hot-cache\] reused", log))
+    data["restores"] = len(hits)
     globals()[arm] = data
 check(mlx["commits"] == 0, "[2] mlx: no shared-prefix commit")
 check(fusion["commits"] == 1, f"[2] fusion: one shared-prefix commit (got {fusion['commits']})")
 check(fusion["restores"] >= n - 2, f"[2] fusion: {fusion['restores']} of {n} requests restored the shared prefix")
 check(prefilled["fusion"] * 3 <= prefilled["mlx"],
       f"[3] fusion prefilled {prefilled['fusion']} tokens, mlx {prefilled['mlx']}")
-same = sum(a["text"][:AGREE_CHARS] == b["text"][:AGREE_CHARS] for a, b in zip(mlx["results"], fusion["results"]))
-check(same >= n - 1, f"[5] {same} of {n} replies open with the same {AGREE_CHARS} characters on both engines")
+same = sum(opening(a["text"]) == opening(b["text"]) for a, b in zip(mlx["results"], fusion["results"]))
+check(same >= n - 1, f"[5] {same} of {n} replies open with the same first line on both engines")
 check(fusion["engine"] == "fusion" and "fusion" in (fusion["engines"] or []),
       f"[4] /v1/models: engine {fusion['engine']}, engines {fusion['engines']}")
 sys.exit(0 if ok else 1)
