@@ -49,7 +49,8 @@ pub const KvEffect = enum {
 
 /// Every `kill` lever, classified; a new one fails the test below until it is. A `diag` lever never changes what is
 /// served (`env.Kind`), except the three the engine hashes itself (`LAYER_CAP`, `DSV4_SKIP_MOE`,
-/// `FORCE_GPU_FAMILY_FALLBACK`); of the `public` ones only `MLX_SERVE_KERNEL_DIR` does, and it refuses transfers.
+/// `FORCE_GPU_FAMILY_FALLBACK`); of the `public` ones only `MLX_SERVE_KERNEL_DIR` (it refuses transfers) and
+/// `MLX_DISABLE_NAX` (the engine hashes it) do.
 pub const kill_levers = [_]struct { []const u8, KvEffect }{
     .{ "DSV41_TP_SUM", .key },
     .{ "DSV41_COPY_SIZE", .same },
@@ -64,6 +65,7 @@ pub const kill_levers = [_]struct { []const u8, KvEffect }{
     .{ "MLX_SERVE_PREFIX_CACHE_PRESSURE", .same },
     .{ "MLX_SERVE_F16_PREFILL", .other_model },
     .{ "MLX_SERVE_KV_ATTN_MMA", .other_model },
+    .{ "MLX_SERVE_NAX_ATTN", .other_model },
     .{ "MLX_SERVE_GDN_STATE_F32", .other_model },
     .{ "MLX_SERVE_CUDA_QMV_TC", .other_model },
     .{ "MINIMAX_H3_GLUE_FUSED", .other_model },

@@ -272,6 +272,7 @@ pub fn init(
         .ssm_checkpoint_stride = params.ssm_checkpoint_stride,
         .ssm_checkpoint_max = params.ssm_checkpoint_max,
         .mtp_enabled = params.mtp_enabled,
+        .fusion = params.fusion,
         .mtp_head_kv_quant = params.mtp_head_kv_quant,
         .mtp_depth = params.mtp_depth,
         .llama = params.llama,
@@ -868,7 +869,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     var owned = cpu_state;
     var owned_active: bool = true;
     defer if (owned_active) freeCpuState(self.allocator, &owned);
-    applyModelSettings(owned.config, owned.chat_config, &settings, self.mtp_enabled);
+    applyModelSettings(owned.config, owned.chat_config, &settings, .{ .mtp = self.mtp_enabled, .fusion = self.fusion });
     // The resolved .gguf path (when this is a GGUF entry) is borrowed by
     // the LoadRequest until `done`; the engines dupe what they keep, so
     // it's released here on success AND failure.

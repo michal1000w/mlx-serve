@@ -1925,3 +1925,11 @@ it up at its own prefill start, so every sibling in flight prefilled the whole s
 chunk, so its only checkpoint sat at the prompt end and later agents missed it too ("hybrid miss"). Fix: the Fusion
 engine cuts the first sibling's prefill where the shared part ends and commits that prefix at once as a branch entry
 the others restore (`fusion_branch.zig`, `commitBranch`). Guard: `tests/test_fusion_fanout.sh`, the `fusion` unit tests.
+
+### MLX's own sdpa was the wrong truth for GQA-12 verify rows
+Defect: the M5 tensor-unit attention (`kv_mpp`) failed its parity test at 3-4 rows and 128+ keys, while 1-2 rows
+matched. Cause: the kernel was right against a CPU f64 reference; one MLX sdpa call with q_len x GQA past 32 at 128+
+keys is itself off f64, in bf16 and f32 alike, so the "truth" was wrong. At hd 256 production never makes that call
+(`splitCausalSdpa` cuts GQA-12 rows into pairs). Fix: the test's truth is a CPU f64 attention and its baseline the
+production arm. Guard: `nax attention dense: GQA-12 causal rows over a
+cache view meet f64 truth` (kv 127 and 128 both in the sweep).

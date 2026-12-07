@@ -4,8 +4,9 @@
 
 ### Highlights
 
-- **Fusion engine (experimental) for agent fleets on Qwen4.** Pick "Fusion" as a Qwen4 model's engine in Model Settings and agents that share a long system prompt compute it once instead of once each, so their first tokens come many times sooner; a single user runs on the same kernels and memory as on MLX.
+- **Fusion engine (experimental) for agent fleets on Qwen4.** Switch it on in Settings › Engines (`--fusion`; Model Settings says which models it serves) and agents that share a long system prompt compute it once instead of once each, so their first tokens come many times sooner; a single user runs on the same kernels and memory as on MLX.
 - **The Benchmark panel runs several agents at once and picks the engine**, reporting aggregate tokens per second and first-token times.
+- **On M5, Qwen4 Flash-Next checks drafts and decodes long chats on the GPU's neural accelerators**, as inferd does; Model Settings shows whether the server's accelerators are on and whether the loaded model uses them, and Settings › Engines turns them off (`--no-nax`) to run as on earlier Macs.
 
 ---
 

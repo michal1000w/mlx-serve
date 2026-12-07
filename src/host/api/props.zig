@@ -1,6 +1,8 @@
 //! /props, batching, settings, ANE stats, status page
 
 const std = @import("std");
+const fusion = @import("../../engines/mlx/fusion.zig");
+const hardware = @import("hardware.zig");
 const env = @import("../../env.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const decode_attn_quant_mod = @import("../../sdk/blocks/attention/decode_attn_quant.zig");
@@ -167,6 +169,20 @@ fn propsSettingsFor(lm: *LoadedModel) PropsSettings {
     return out;
 }
 
+/// The model-level half of the M5 attention verdict: qwen4_exp on MLX calls the arms (`kv_mpp`).
+fn naxModelFor(lm: *LoadedModel) hardware.NaxModel {
+    const config = lm.config.?;
+    const mlx_served = (if (lm.engine) |e| e.kind else .mlx) == .mlx;
+    const kv_heads = @max(config.num_key_value_heads, 1);
+    return .{
+        // Fusion's model types are the qwen4_exp plugin's, the one plugin that calls the arms.
+        .wired = mlx_served and fusion.supportsModelType(config.model_type),
+        .gqa = @intCast(@divTrunc(config.num_attention_heads, kv_heads)),
+        .head_dim = @intCast(config.head_dim),
+        .packed_kv = configuredKvQuantFor(config).isQuant(),
+    };
+}
+
 fn engineIs(lm: *const LoadedModel, kind: PropsEngine) bool {
     const e = lm.engine orelse return false;
     return e.kind == kind;
@@ -326,7 +342,11 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     const ct_enabled = http_server.g_cache_transfer.enabled();
     const cache_transfer_json = try cacheTransferPropsJson(allocator, ct_enabled, ct_enabled and cache_rdma.isAvailable());
     defer allocator.free(cache_transfer_json);
-    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s},\"server_version\":\"{s}\",\"plugins\":{s},\"registry_generation\":{d}", .{ engine_json, batching_json, settings_json, cluster_json, cache_transfer_json, build_options.version, plugins_json, registryGeneration() });
+    const hardware_json = try hardware.propsJson(allocator, hardware.current());
+    defer allocator.free(hardware_json);
+    const nax_json = try hardware.naxAttentionJson(allocator, hardware.naxAttentionFor(hardware.current(), naxModelFor(lm), hardware.naxAttentionKilled()));
+    defer allocator.free(nax_json);
+    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s}{s}{s},\"server_version\":\"{s}\",\"plugins\":{s},\"registry_generation\":{d}", .{ engine_json, batching_json, settings_json, cluster_json, cache_transfer_json, hardware_json, nax_json, build_options.version, plugins_json, registryGeneration() });
     defer allocator.free(extra_json);
 
     const kv_cache_mem: u64 = if (http_server.launch().global_scheduler) |sch|
@@ -372,9 +392,11 @@ pub fn handlePropsNoModel(allocator: std.mem.Allocator, stream: *Conn) !void {
     const ct_enabled = http_server.g_cache_transfer.enabled();
     const cache_transfer_json = try cacheTransferPropsJson(allocator, ct_enabled, ct_enabled and cache_rdma.isAvailable());
     defer allocator.free(cache_transfer_json);
+    const hardware_json = try hardware.propsJson(allocator, hardware.current());
+    defer allocator.free(hardware_json);
     const body = try std.fmt.allocPrint(allocator,
-        \\{{"total_slots":1,"memory":{{"active_bytes":{d},"peak_bytes":{d},"available_bytes":{d},"max_safe_context":0,"weights_bytes":{d}}},"batching":{{"supported":false,"reason":"no_model","max_group":{d}}}{s}{s},"server_version":"{s}","plugins":{s},"registry_generation":{d}}}
-    , .{ active_mem, peak_mem, available_mem, residentWeightsBytes(stream.io), scheduler_mod.MAX_BATCH_GROUP, cluster_json, cache_transfer_json, build_options.version, plugins_json, registryGeneration() });
+        \\{{"total_slots":1,"memory":{{"active_bytes":{d},"peak_bytes":{d},"available_bytes":{d},"max_safe_context":0,"weights_bytes":{d}}},"batching":{{"supported":false,"reason":"no_model","max_group":{d}}}{s}{s}{s},"server_version":"{s}","plugins":{s},"registry_generation":{d}}}
+    , .{ active_mem, peak_mem, available_mem, residentWeightsBytes(stream.io), scheduler_mod.MAX_BATCH_GROUP, cluster_json, cache_transfer_json, hardware_json, build_options.version, plugins_json, registryGeneration() });
     defer allocator.free(body);
     try sendResponse(stream, "200 OK", "application/json", body);
 }

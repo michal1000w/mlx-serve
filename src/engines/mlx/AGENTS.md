@@ -131,6 +131,10 @@ Attention + KV:
 - **Hot-cache restore ALWAYS clamps** (`truncate(final_len)`); a failed restore hands back an EMPTY cache (`errdefer`); every eviction loop needs a no-progress exit (`evictOneLruProgress`). The hybrid DISK arm adopts the spec sidecar of the entry it RESTORED, honours `poisoned`.
 - **kv-quant contract**: attention reads `KVCache.denseView` on EVERY path; schemes extend via enum + two switch arms; `HotEntry` records its scheme; quant snapshots carry 6 handles.
 - **kv8/kv4 attention at hd 256 rides `matmul2d` over a threadgroup tile** (`qkvAttnMppKernel`, window `qkvMppWins`: t_q>=4 from 2K KV, 2-3 from 8K, 1 from 16K).
+- **bf16 KV at GQA 12 rides the same page loop on NAX** (`kv_mpp`: verify rows 2..4, a QSA decode row read in place): inferd's measured
+  rows only, `MLX_SERVE_NAX_ATTN=0` is the A/B; GQA 8 (Qwen4-35B) and every non-NAX GPU keep the SIMD arms.
+- **One MLX sdpa call past the width wall is WRONG, not only slow** (GQA 12, 3+ causal rows, 128+ keys):
+  `splitCausalSdpa` is a correctness guard, and no test takes that call as its truth.
 - **Quantized-KV packed reads are kernel-or-DENSE, per WIDTH** (`kvAttnFusedEligible` t_q==1; `kvAttnVerifyEligible` t_q 2..8 only while gqa x t_q <= 12 rows, `qkvVerifyRowsPay`); verify kernel OFF on G17; floor 2048. Guard: `tests/test_kv_quant_fused_equivalence.sh`.
 - **A parity loop asserts FINITENESS before it diffs**; additive masks via `mlx_where`. Threadgroup memory is an OCCUPANCY decision (≤ ~10 KiB, `qkvDecBlockFor`).
 - **Every KV buffer is sized from the OPERAND it stores** (K/V widths differ on MLA; an MLA cache is billed per ATTENTION head); a scheme with a shape constraint refuses at LOAD.

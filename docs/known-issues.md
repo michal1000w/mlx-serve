@@ -96,6 +96,11 @@ classes the composed chain treats differently):
   hc_prefill sigmoid table are cached per dtype only: a CPU caller's table would reach GPU kernels (the SwiGLU table
   was fixed per device).
 - Kernel-contract gates 1-4 have no CUDA rig, and gate 5 no nvcc register records.
+- MLX's single causal sdpa call past its vector width (q_len x GQA > 32, q_len <= 8) is off f64 at GQA 12, hd 256;
+  hd 64/96/128 verify rows still make that call (`causalSplitGroupRows` declines them) and are unchecked.
+- The M5 tensor-unit attention (`msv_kv_mpp`, `msv_kv_mpp_qsa`) is verified for correctness off NAX but its speed is
+  inferd's measurement, not ours: A/B it on an M5 with `MLX_SERVE_NAX_ATTN=0` through `tests/bench.sh` before the
+  gate widens or narrows.
 
 ## Memory and loading
 

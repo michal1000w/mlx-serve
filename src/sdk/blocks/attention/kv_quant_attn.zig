@@ -799,6 +799,8 @@ const QKV_MPP_PAGES_PER_SPLIT: c_int = 8;
 /// The QSA score sheet's matmul2d header, shared by the quantized-KV MPP kernel.
 pub const QSA_SCORE_KERNEL_HEADER = kernelSource("kernels/attention/qsa_score_header.metal");
 pub const QKV_MPP_KERNEL_SOURCE = kernelSource("kernels/attention/qkv_mpp.metal");
+/// The page loop every matmul2d few-row attention arm runs (`qkv_mpp_pages`), after the tensor-op includes.
+pub const QKV_MPP_HEADER = QSA_SCORE_KERNEL_HEADER ++ kernelSource("kernels/attention/qkv_mpp_core.metal");
 
 var qkv_mpp_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 const QkvMppCfgKey = struct { hq: c_int, dk: c_int, bits: u8, gs: u32, gqa: c_int, tq: c_int, nsplit: c_int, dtype: mlx.mlx_dtype };
@@ -856,7 +858,7 @@ pub fn qkvAttnMppKernel(s: mlx.mlx_stream, q_in: mlx.mlx_array, view: *const Den
         defer _ = mlx.mlx_vector_string_free(in_vec);
         const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
         defer _ = mlx.mlx_vector_string_free(out_vec);
-        const kk = mlx.mlx_fast_metal_kernel_new("msv_qkv_mpp", in_vec, out_vec, QKV_MPP_KERNEL_SOURCE, QSA_SCORE_KERNEL_HEADER, false, false);
+        const kk = mlx.mlx_fast_metal_kernel_new("msv_qkv_mpp", in_vec, out_vec, QKV_MPP_KERNEL_SOURCE, QKV_MPP_HEADER, false, false);
         if (kk.ctx == null) return null;
         qkv_mpp_kernel_cached = kk;
     }
@@ -886,7 +888,34 @@ pub fn qkvAttnMppKernel(s: mlx.mlx_stream, q_in: mlx.mlx_array, view: *const Den
         qkv_mpp_cfg_keys[slot] = key;
     }
 
-    // [1, Hq, TQ, D] is already (kv head, group head, row)-major: [Hkv, real_rows, D], zero-padded.
+    const q = try mppPackQ(s, q_in, h_kv, real_rows, m_rows, dk);
+    defer _ = mlx.mlx_array_free(q);
+    const one = [_]c_int{1};
+    const scl_data = [_]f32{scale};
+    const scl = mlx.mlx_array_new_data(&scl_data, &one, 1, .float32);
+    defer _ = mlx.mlx_array_free(scl);
+    const tk_data = [_]i32{t_k};
+    const tk = mlx.mlx_array_new_data(&tk_data, &one, 1, .int32);
+    defer _ = mlx.mlx_array_free(tk);
+    const inputs_arr = [_]mlx.mlx_array{ q, view.k_triple_q, view.k_triple_scales, view.k_triple_biases, view.v_triple_q, view.v_triple_scales, view.v_triple_biases, scl, tk };
+    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var outputs_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, qkv_mpp_kernel_cached.?, inputs_vec, qkv_mpp_cfgs[slot].?, s));
+
+    const out = try mppFinish(s, outputs_vec, h_kv, h_q, t_q, real_rows, nsplit, dk, qdt);
+    errdefer _ = mlx.mlx_array_free(out);
+    if (!qkv_mpp_engaged) {
+        qkv_mpp_engaged = true;
+        log.info("[kv-attn] matmul2d packed attention engaged: bits={d} gs={d} Hq={d} Hkv={d}\n", .{ view.bits, view.group_size, h_q, h_kv });
+    }
+    return out;
+}
+
+/// The matmul2d arms' Q: `[1, Hq, TQ, D]` is already (kv head, group head, row)-major, so `[Hkv, real_rows, D]`
+/// zero-padded to `m_rows` rows. Caller frees.
+pub fn mppPackQ(s: mlx.mlx_stream, q_in: mlx.mlx_array, h_kv: c_int, real_rows: c_int, m_rows: c_int, dk: c_int) !mlx.mlx_array {
     var q3 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(q3);
     const q3_shape = [_]c_int{ h_kv, real_rows, dk };
@@ -902,22 +931,13 @@ pub fn qkvAttnMppKernel(s: mlx.mlx_stream, q_in: mlx.mlx_array, view: *const Den
         try mlx.check(mlx.mlx_pad(&qp, q3, &axes, 1, &lo, 1, &hi, 1, zero, "constant", s));
     }
     var q = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(q);
+    errdefer _ = mlx.mlx_array_free(q);
     try mlx.check(mlx.mlx_contiguous(&q, qp, false, s));
-    const one = [_]c_int{1};
-    const scl_data = [_]f32{scale};
-    const scl = mlx.mlx_array_new_data(&scl_data, &one, 1, .float32);
-    defer _ = mlx.mlx_array_free(scl);
-    const tk_data = [_]i32{t_k};
-    const tk = mlx.mlx_array_new_data(&tk_data, &one, 1, .int32);
-    defer _ = mlx.mlx_array_free(tk);
-    const inputs_arr = [_]mlx.mlx_array{ q, view.k_triple_q, view.k_triple_scales, view.k_triple_biases, view.v_triple_q, view.v_triple_scales, view.v_triple_biases, scl, tk };
-    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
-    defer _ = mlx.mlx_vector_array_free(inputs_vec);
-    var outputs_vec = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(outputs_vec);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, qkv_mpp_kernel_cached.?, inputs_vec, qkv_mpp_cfgs[slot].?, s));
+    return q;
+}
 
+/// The matmul2d arms' (m, l, O) partials `[Hkv, NS, M(, D)]` merged to `[1, Hq, TQ, D]`. Caller frees.
+pub fn mppFinish(s: mlx.mlx_stream, outputs_vec: mlx.mlx_vector_array, h_kv: c_int, h_q: c_int, t_q: c_int, real_rows: c_int, nsplit: c_int, dk: c_int, qdt: mlx.mlx_dtype) !mlx.mlx_array {
     // [Hkv, NS, M(, D)] -> [Hkv*M, NS(, D)] for the shared merge.
     var parts: [3]mlx.mlx_array = undefined;
     var n_parts: usize = 0;
@@ -952,10 +972,6 @@ pub fn qkvAttnMppKernel(s: mlx.mlx_stream, q_in: mlx.mlx_array, view: *const Den
     errdefer _ = mlx.mlx_array_free(out);
     const out_shape = [_]c_int{ 1, h_q, t_q, dk };
     try mlx.check(mlx.mlx_reshape(&out, o_t, &out_shape, 4, s));
-    if (!qkv_mpp_engaged) {
-        qkv_mpp_engaged = true;
-        log.info("[kv-attn] matmul2d packed attention engaged: bits={d} gs={d} Hq={d} Hkv={d}\n", .{ view.bits, view.group_size, h_q, h_kv });
-    }
     return out;
 }
 

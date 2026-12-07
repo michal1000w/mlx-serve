@@ -140,6 +140,8 @@ struct BenchmarkResult: Codable, Identifiable, Hashable {
     var sharedPrefix: Bool?
     /// Median prompt tokens a stream got from the prefix cache.
     var cachedPromptTokens: Int?
+    /// `/props` "hardware" at the start of the run; nil from servers that predate it.
+    var serverHardware: ServerHardwareInfo?
 
     static let maxNoteLength = 120
 
@@ -257,6 +259,7 @@ struct BenchmarkResult: Codable, Identifiable, Hashable {
         maxTtftMs = try c.decodeIfPresent(Double.self, forKey: .maxTtftMs)
         sharedPrefix = try c.decodeIfPresent(Bool.self, forKey: .sharedPrefix)
         cachedPromptTokens = try c.decodeIfPresent(Int.self, forKey: .cachedPromptTokens)
+        serverHardware = try c.decodeIfPresent(ServerHardwareInfo.self, forKey: .serverHardware)
         isLossy = try c.decodeIfPresent(Bool.self, forKey: .isLossy) ?? BenchmarkSettings.isLossy(settings ?? [:])
     }
 
@@ -295,6 +298,7 @@ extension BenchmarkResult {
         row.maxTtftMs = nil
         row.sharedPrefix = nil
         row.cachedPromptTokens = nil
+        row.serverHardware = nil
         return row
     }
 }
@@ -520,6 +524,7 @@ struct BenchmarkSession: Identifiable, Hashable {
     var agents: Int { first.agentCount }
     var sharedPrefix: Bool { first.sharedPrefix == true }
     var engine: String? { rungs.compactMap(\.engine).first }
+    var serverHardware: ServerHardwareInfo? { rungs.compactMap(\.serverHardware).first }
 
     func rung(at target: Int) -> BenchmarkResult? {
         rungs.first { $0.effectiveTargetTokens == target }

@@ -195,6 +195,9 @@ struct BenchmarkSessionSheet: View {
             GridRow { Text("macOS").foregroundStyle(.secondary); Text(hardware.osVersion.isEmpty ? "—" : hardware.osVersion) }
             GridRow { Text("On battery").foregroundStyle(.secondary); Text(hardware.onBattery ? "yes" : "no") }
             GridRow { Text("Server").foregroundStyle(.secondary); Text(engineVersion) }
+            if case .session(let s) = source, let hw = s.serverHardware {
+                GridRow { Text(hw.acceleratorLabel).foregroundStyle(.secondary).gridCellColumns(2) }
+            }
             if case .session(let s) = source {
                 GridRow {
                     Text("Agents").foregroundStyle(.secondary)

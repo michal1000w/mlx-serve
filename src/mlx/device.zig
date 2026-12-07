@@ -137,8 +137,24 @@ pub fn forceGpuFamilyFallback() bool {
     return v.len > 0 and v[0] == '1';
 }
 
+/// `--no-nax`: the env MLX's own gate reads too (patches/mlx-disable-nax-env.patch), read as MLX reads it (a
+/// leading '1') so both sides agree.
+pub fn naxTurnedOff() bool {
+    const v = env.span(.MLX_DISABLE_NAX) orelse return forceGpuFamilyFallback();
+    return forceGpuFamilyFallback() or (v.len > 0 and v[0] == '1');
+}
+
+/// `--no-nax` in `args`: sets the env before anything asks MLX or mlx-serve whether NAX is there (both cache it).
+pub fn applyNoNaxFlag(args: []const []const u8) bool {
+    for (args) |a| if (std.mem.eql(u8, a, "--no-nax")) {
+        env.set(.MLX_DISABLE_NAX, "1");
+        return true;
+    };
+    return false;
+}
+
 pub fn computeNaxAvailable() bool {
-    const force = forceGpuFamilyFallback();
+    const force = naxTurnedOff();
     var arch_buf: [128]u8 = undefined;
     const arch = gpuArchitecture(&arch_buf) orelse "";
     var ver_buf: [64]u8 = undefined;
@@ -241,7 +257,8 @@ var device_cache: ?Device = null;
 /// Test seam: pretend to be another machine (null = this one).
 pub var device_override: ?Device = null;
 
-/// The first call reads MLX device info: make it from the inference thread (the sole MLX caller).
+/// The first call reads MLX device info: make it from the inference thread (the sole MLX caller), or from main
+/// before that thread starts (`hardware.capture`).
 pub fn device() Device {
     if (device_override) |d| return d;
     if (device_cache) |d| return d;
@@ -376,4 +393,19 @@ test "device(): the real probe agrees with the existing readers, and the overrid
     defer device_override = saved;
     device_override = deviceFrom(.{ .arch = "applegpu_g17d", .os_ver = "26.2" });
     try testing.expectEqual(@as(u8, 2), device().dies);
+}
+
+test "--no-nax: the flag turns NAX off for MLX and mlx-serve through one env" {
+    const saved = env.override(.MLX_DISABLE_NAX, null);
+    defer saved.restore();
+    const saved_fallback = env.override(.FORCE_GPU_FAMILY_FALLBACK, null);
+    defer saved_fallback.restore();
+    try std.testing.expect(!applyNoNaxFlag(&.{ "mlx-serve", "--model", "/m" }));
+    try std.testing.expect(env.span(.MLX_DISABLE_NAX) == null);
+    try std.testing.expect(applyNoNaxFlag(&.{ "mlx-serve", "--no-nax" }));
+    try std.testing.expect(naxTurnedOff());
+    try std.testing.expect(!naxAvailableFrom(naxTurnedOff(), "applegpu_g17s", "26.3"));
+    // MLX reads only a leading '1'; so does mlx-serve.
+    env.set(.MLX_DISABLE_NAX, "true");
+    try std.testing.expect(!naxTurnedOff());
 }

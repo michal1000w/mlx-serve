@@ -18,7 +18,7 @@ const lora_stack = @import("../../../sdk/weights/lora.zig");
 const prefill_mod = @import("../prefill.zig");
 const pack_identity_mod = @import("pack_identity.zig");
 const env_vars = @import("../../../env.zig");
-const forceGpuFamilyFallback = @import("../../../mlx/device.zig").forceGpuFamilyFallback;
+const naxTurnedOff = @import("../../../mlx/device.zig").naxTurnedOff;
 const publishHotCacheResidency = @import("budget.zig").publishHotCacheResidency;
 const stagedHostBytes = @import("budget.zig").stagedHostBytes;
 const prefillHeadroomNow = @import("../admission/prefill_chunk.zig").prefillHeadroomNow;
@@ -103,7 +103,7 @@ pub fn modelSettingsKey(lm: *const LoadedModel, cfg: *const ModelConfig, xfm: *c
         h.update("\x01");
         h.update(ns);
     }
-    std.hash.autoHash(&h, .{ env_vars.int(.LAYER_CAP, usize, 0), env_vars.on(.DSV4_SKIP_MOE), forceGpuFamilyFallback() });
+    std.hash.autoHash(&h, .{ env_vars.int(.LAYER_CAP, usize, 0), env_vars.on(.DSV4_SKIP_MOE), naxTurnedOff() });
     if (model_mod.getConfigOverrides()) |raw| {
         h.update("\x00");
         h.update(raw);

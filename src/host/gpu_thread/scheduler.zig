@@ -190,6 +190,8 @@ pub const Scheduler = struct {
     /// cold-load `LoadRequest` used its struct defaults, silently ignoring
     /// these flags on every on-demand load and model switch.
     mtp_enabled: bool,
+    /// `--fusion`, retained for cold loads like `mtp_enabled`.
+    fusion: bool,
     mtp_head_kv_quant: bool,
     mtp_depth: u32,
     llama: LlamaSettings,

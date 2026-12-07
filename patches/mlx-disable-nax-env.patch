@@ -1,0 +1,15 @@
+diff --git a/mlx/backend/metal/device.cpp b/mlx/backend/metal/device.cpp
+index 100b74ae4..568230664 100644
+--- a/mlx/backend/metal/device.cpp
++++ b/mlx/backend/metal/device.cpp
+@@ -1054,6 +1054,10 @@ bool is_nax_available() {
+   return false;
+ #else
+   auto _check_nax = []() {
++    // mlx-serve --no-nax: dispatch as on a GPU without the tensor units.
++    if (const char* off = std::getenv("MLX_DISABLE_NAX"); off && off[0] == '1') {
++      return false;
++    }
+     bool can_use_nax = false;
+     if (__builtin_available(
+             macOS 26.2, iOS 26.2, tvOS 26.2, visionOS 26.2, *)) {

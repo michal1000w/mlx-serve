@@ -27,6 +27,8 @@ const qsaMaskFromBlocks = @import("../../../sdk/blocks/attention/sparse_block/ma
 const qsaAttnCacheFixture = @import("sparse_attn.zig").qsaAttnCacheFixture;
 const qsaSlotAttn = @import("sparse_attn.zig").qsaSlotAttn;
 const qsaWantsBlocks = @import("sparse_attn.zig").qsaWantsBlocks;
+const kv_mpp = @import("../../../sdk/blocks/attention/kv_mpp.zig");
+const qsa_decode = @import("../../../sdk/blocks/attention/sparse_block/decode.zig");
 
 
 /// Verify-width QSA gather (2 <= S < FUSED256_MIN_Q_LEN — an MTP/DFlash
@@ -879,6 +881,55 @@ test "qsa route: dense bf16 verify at kv 20000 takes the fused kernel through th
         try std.testing.expect(old_ops - new_ops >= 3 * 12);
         try std.testing.expect((try attn256Cosine(fused_out, mask_out, s)) > 0.99999);
     }
+}
+
+// Bar: on an M5 (seam) a bf16 GQA-12 decode row takes the tensor-unit arm, byte for byte; off it, the SIMD kernel,
+// unchanged (their parity with f32 truth: kv_mpp's tests).
+test "qsa route: a decode row takes the M5 tensor-unit arm where it serves, the SIMD kernel elsewhere" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const ta = std.testing.allocator;
+    const ratio: c_int = 4;
+    const kv: c_int = 4099;
+    const kb: c_int = 512;
+    const scale: f32 = 1.0 / 16.0;
+    var prng = std.Random.DefaultPrng.init(0x5A_A7);
+    const rnd = prng.random();
+    defer kv_mpp.nax_attn_override = null;
+    const kd = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kv, 256 }, s);
+    defer _ = mlx.mlx_array_free(kd);
+    const vd = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kv, 256 }, s);
+    defer _ = mlx.mlx_array_free(vd);
+    var cache = try KVCache.init(ta, 1);
+    defer cache.deinit();
+    var view = try qsaAttnCacheFixture(ta, s, kd, vd, kv, @divTrunc(kv, 2), kv_quant.KVQuantConfig.dense, &cache);
+    defer view.deinit();
+    const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 24, 1, 256 }, s);
+    defer _ = mlx.mlx_array_free(q);
+    const bh = try qsaVerifyBlocksHost(ta, rnd, 1, kv, kb, ratio);
+    defer ta.free(bh);
+    const blocks = mlx.mlx_array_new_data(bh.ptr, &[_]c_int{ 1, 1, kb }, 3, .int32);
+    defer _ = mlx.mlx_array_free(blocks);
+    var outs: [2]mlx.mlx_array = undefined;
+    for ([_]bool{ true, false }, 0..) |on, i| {
+        kv_mpp.nax_attn_override = on;
+        var mask = mlx.mlx_array{ .ctx = null };
+        var arms_n = QsaArmCounts{};
+        const r = try qsaSlotAttn(s, q, &view, blocks, &mask, &arms_n, 1, ratio, scale);
+        try std.testing.expectEqual(@as(u8, 2), r.cost_bit);
+        try std.testing.expect(mask.ctx == null);
+        outs[i] = r.out;
+    }
+    defer for (outs) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    kv_mpp.nax_attn_override = true;
+    const direct_nax = (try kv_mpp.qsaDecodeAttn(s, q, view.k, view.v, blocks, ratio, scale)).?;
+    defer _ = mlx.mlx_array_free(direct_nax);
+    const direct_simd = (try qsa_decode.attend(s, q, view.k, view.v, blocks, ratio, scale)).?;
+    defer _ = mlx.mlx_array_free(direct_simd);
+    try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(outs[0], direct_nax, s));
+    try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(outs[1], direct_simd, s));
 }
 
 test "qsa route: qsaWantsBlocks admits verify widths wherever the fused kernel serves" {

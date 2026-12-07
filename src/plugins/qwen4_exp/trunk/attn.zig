@@ -43,6 +43,7 @@ const DenseKVView = @import("../../../sdk/blocks/attention/kv_view.zig").DenseKV
 const BATCHED_PER_SLOT_ATTN_MIN_KV = @import("../../../sdk/blocks/attention/batched.zig").BATCHED_PER_SLOT_ATTN_MIN_KV;
 const sdpaForceFused = @import("../../../sdk/blocks/attention/sdpa.zig").sdpaForceFused;
 const splitCausalSdpa = @import("../../../sdk/blocks/attention/sdpa.zig").splitCausalSdpa;
+const kv_mpp = @import("../../../sdk/blocks/attention/kv_mpp.zig");
 
 pub fn gatedFullAttnWith(
     self: *Trunk,
@@ -381,17 +382,9 @@ pub fn gatedFullAttnProjected(
     if (kv_fused_done) {
         // packed kernel handled this layer
     } else if (is_prefill) {
-        if (try fusedSdpa256Prefill(self.s, q_rope, full_k, full_v, attn_scale, 0)) |fused| {
-            _ = mlx.mlx_array_free(attn_out);
-            attn_out = fused;
-        } else if (try splitCausalSdpa(self.s, q_rope, full_k, full_v, attn_scale)) |split_out| {
-            // Verify widths past the vector wall (qL*gqa > 32): vector-path
-            // row groups beat MLX's unfused fallback.
-            _ = mlx.mlx_array_free(attn_out);
-            attn_out = split_out;
-        } else {
-            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, full_k, full_v, attn_scale, "causal", none_mask, .{ .ctx = null }, sdpaForceFused(q_rope, full_k), self.s));
-        }
+        const rows = try causalRowsAttn(self.s, q_rope, &kv_view, attn_scale);
+        _ = mlx.mlx_array_free(attn_out);
+        attn_out = rows;
     } else {
         try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, full_k, full_v, attn_scale, "", none_mask, .{ .ctx = null }, false, self.s));
     }
@@ -899,6 +892,21 @@ pub fn padAndStackBatchedKV(
     return stacked;
 }
 
+/// Causal rows over one dense view, for the solo layer and each per-slot slot alike: the M5 tensor units (verify 2..4
+/// at GQA 12 over bf16/f16; a packed cache keeps its own kernels), the fused hd-256 kernel, then row groups past the
+/// vector wall (qL*gqa > 32), which beat MLX's unfused fallback.
+fn causalRowsAttn(s: mlx.mlx_stream, q: mlx.mlx_array, view: *const DenseKVView, attn_scale: f32) !mlx.mlx_array {
+    if (!view.has_quant_triple) if (try kv_mpp.denseAttn(s, q, view.k, view.v, attn_scale)) |o| return o;
+    if (try fusedSdpa256Prefill(s, q, view.k, view.v, attn_scale, 0)) |o| return o;
+    if (try splitCausalSdpa(s, q, view.k, view.v, attn_scale)) |o| return o;
+    const none_mask = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(none_mask);
+    var o = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(o);
+    try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&o, q, view.k, view.v, attn_scale, "causal", none_mask, .{ .ctx = null }, sdpaForceFused(q, view.k), s));
+    return o;
+}
+
 /// The per-slot batched read: each slot's query rows attend its OWN view, so nothing is
 /// padded, copied or masked, and the causal and quantized-KV kernels serve it as they
 /// serve a solo slot. `fused[i]` is slot i's `ForwardCtx.kv_attn_fused`.
@@ -932,14 +940,11 @@ pub fn perSlotBatchedAttn(
         } else if (fused[i] and kvAttnVerifyEligible(dv, seq_len)) {
             out = try qkvAttnVerifyKernel(self.s, q_i, dv, attn_scale, mode);
         }
-        if (out == null and seq_len > 1) {
-            out = try fusedSdpa256Prefill(self.s, q_i, dv.k, dv.v, attn_scale, 0);
-            if (out == null) out = try splitCausalSdpa(self.s, q_i, dv.k, dv.v, attn_scale);
-        }
+        if (out == null and seq_len > 1) out = try causalRowsAttn(self.s, q_i, dv, attn_scale);
         if (out == null) {
             var o = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(o);
-            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&o, q_i, dv.k, dv.v, attn_scale, mode.ptr, none_mask, .{ .ctx = null }, seq_len > 1 and sdpaForceFused(q_i, dv.k), self.s));
+            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&o, q_i, dv.k, dv.v, attn_scale, "", none_mask, .{ .ctx = null }, false, self.s));
             out = o;
         }
         outs[n] = out.?;
@@ -961,4 +966,37 @@ pub fn ropeAtPositions(self: *Trunk, x: mlx.mlx_array, rope_dims: c_int, theta: 
     defer _ = mlx.mlx_array_free(cs.cos);
     defer _ = mlx.mlx_array_free(cs.sin);
     return self.ropeApplyCosSin(x, rope_dims, cs.cos, cs.sin);
+}
+
+// Bar: the causal chain both the solo layer and per-slot slots read takes the tensor-unit arm on an M5 (seam), byte
+// for byte; off it, or over a packed view, the stock arms serve.
+test "qwen4 attention: M5 verify rows take the tensor-unit arm over bf16 KV, never over a packed view" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const randBf16 = @import("../../../sdk/blocks/attention/attn256.zig").attn256RandBf16;
+    const maxDiff = @import("../../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x4A_11);
+    const r = prng.random();
+    defer kv_mpp.nax_attn_override = null;
+    const k = try randBf16(r, &.{ 1, 2, 900, 256 }, s);
+    defer _ = mlx.mlx_array_free(k);
+    const v = try randBf16(r, &.{ 1, 2, 900, 256 }, s);
+    defer _ = mlx.mlx_array_free(v);
+    const q = try randBf16(r, &.{ 1, 24, 3, 256 }, s);
+    defer _ = mlx.mlx_array_free(q);
+    const dense = DenseKVView{ .k = k, .v = v, .owned = false };
+    const packed_view = DenseKVView{ .k = k, .v = v, .owned = false, .has_quant_triple = true };
+    kv_mpp.nax_attn_override = true;
+    const direct = (try kv_mpp.denseAttn(s, q, k, v, 0.0625)).?;
+    defer _ = mlx.mlx_array_free(direct);
+    const on = try causalRowsAttn(s, q, &dense, 0.0625);
+    defer _ = mlx.mlx_array_free(on);
+    try std.testing.expectEqual(@as(f32, 0), try maxDiff(on, direct, s));
+    const on_packed = try causalRowsAttn(s, q, &packed_view, 0.0625);
+    defer _ = mlx.mlx_array_free(on_packed);
+    kv_mpp.nax_attn_override = false;
+    const off = try causalRowsAttn(s, q, &dense, 0.0625);
+    defer _ = mlx.mlx_array_free(off);
+    try std.testing.expect(try maxDiff(off, direct, s) > 0);
+    try std.testing.expectEqual(@as(f32, 0), try maxDiff(on_packed, off, s));
 }

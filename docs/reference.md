@@ -348,7 +348,8 @@ Settings that follow the MODEL instead of the process. The server reads the file
 - **Guards**: `host/registry/model_settings.zig` unit tests, `engines/mlx/plugin/config.zig` (the per-model read, the merge order, the launch flag winning a shared key), `tests/test_model_settings.sh` (boot + second model keeps globals + edit/unload/load + malformed file + a `config_overrides` rope block), Swift `ModelSettingsFileTests` + `ConfigOverridesFieldTests`.
 ## Fusion engine (`engine: "fusion"`, experimental; `engines/mlx/fusion.zig`, `fusion_branch.zig`)
 
-A per-model engine choice for agent fleets: many requests that share a long prefix (a system prompt, tool schemas, a
+An engine for agent fleets, switched on for every supported model by `--fusion` (the app's Settings › Engines) or
+per model by `engine: "fusion"`, which outranks the flag both ways (`LaunchDefaults.fusion`): many requests that share a long prefix (a system prompt, tool schemas, a
 document) and end in their own turn. It is the MLX engine (same kernels, MTP, batched decode, memory bills) plus one
 scheduling rule: a lone user runs the same kernels, MTP and memory, with at most one extra chunk boundary (and
 checkpoint) where the prompt shares 512+ tokens with a cached entry past what it restored.
@@ -374,10 +375,34 @@ checkpoint) where the prompt shares 512+ tokens with a cached entry past what it
   slot's admission bill; the entry the prefill restored from is spared); billed and evicted like any entry.
 - **What it does not change**: which tokens a request decodes from a given state. Restoring a hybrid checkpoint is
   not bit-identical to prefilling the same tokens (as with any hot-cache hit), so replies may differ in late tokens.
-- **Neural Engine / NAX**: the ANE prefill route serves `qwen3_5_moe` only and NAX kernels need M5; neither applies
-  to Qwen4 on earlier Macs, so Fusion uses neither there.
+- **Neural Engine / NAX**: the ANE prefill route serves `qwen3_5_moe` only and NAX kernels need M5; on earlier Macs
+  Fusion uses neither. On an M5 it takes every NAX arm the MLX engine takes, the tensor-unit attention below included;
+  `--no-nax` (`MLX_DISABLE_NAX=1`, MLX patched to honour it) turns every one off, MLX's own included, as on an M4.
 - **Guards**: `fusion.zig` (the cut rules), `prefix_cache.zig` "a fusion branch entry …", model-settings and
   `/v1/models` unit tests, `tests/test_fusion_fanout.sh` (mlx vs fusion arms on a real Qwen4 pack).
+
+## M5 tensor-unit attention (`sdk/blocks/attention/kv_mpp.zig`, after inferd's `attn_fn`)
+
+Few-row attention over bf16/f16 KV on the M5 matmul2d units, in the page loop `msv_qkv_mpp` already runs for packed
+KV (`kernels/attention/qkv_mpp_core.metal`: one threadgroup per kv head and key split, 32-key pages, f32 scores and
+probabilities, a split-K merge). Two loaders: `msv_kv_mpp` reads a cache view through its strides (causal,
+end-aligned verify rows); `msv_kv_mpp_qsa` reads a QSA decode row's keys in place (the first min(nb, kb) selected
+blocks, then the tail, as `msv_qsa_dec_parts` does).
+
+- **Gate** (`kv_mpp.serves`): NAX, GQA 12, head dim 256, 1..4 rows: the rows inferd measured its tensor-unit
+  attention winning on Qwen4 Flash-Next. Dense decode (one row) stays on MLX's vector kernel; a packed cache keeps
+  its own kernels; batched QSA slots are unchanged. Kill switch `MLX_SERVE_NAX_ATTN=0`; test seam `nax_attn_override`.
+- **Call sites** (qwen4_exp): solo and per-slot verify rows before `fusedSdpa256Prefill`/`splitCausalSdpa`
+  (`trunk/attn.zig` `naxDenseAttn`), and the first decode arm in `qsaSlotAttn` before `qsa_decode.attend`.
+- **Splits**: about 8 threadgroups a GPU core over the key pages (`splitsFor`), capped at 128 and at the page count.
+- **Not ported**: inferd's GQA-8 paged NAX kernel (MLX NAXTile, unverifiable off an M5): Qwen4-35B-A3B (GQA 8) runs
+  as before.
+- **Visibility**: `/props` `hardware` (GPU, cores, `neural_accelerators`, status from the same `nax` flag the
+  kernels read) and per model `nax_attention {serves, reason}` (`model`, `shape`, `packed_kv`,
+  `no_neural_accelerators`, `disabled`, `on`); the app's Model Settings shows both.
+- **Guards**: kv_mpp's tests (f64 truth, strided views, f16), the kernel contract (`msv_kv_mpp`, `msv_kv_mpp_qsa`,
+  gates 1-4 run on any Mac since matmul2d compiles as shader code off NAX), the routing tests in `trunk/attn.zig` and
+  `qsa/verify_gather.zig`.
 
 ## Observability (`--metrics`) + optional API key (`--api-key`)
 

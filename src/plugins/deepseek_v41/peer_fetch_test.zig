@@ -96,6 +96,7 @@ const PeerHarness = struct {
             .ssm_checkpoint_stride = 0,
             .ssm_checkpoint_max = 16,
             .mtp_enabled = false,
+            .fusion = false,
             .mtp_head_kv_quant = false,
             .mtp_depth = 0,
             .llama = .{},
@@ -1661,6 +1662,10 @@ test "dsv41 peer fetch: DSV4_SKIP_MOE refuses an import as settings" {
 
 test "dsv41 peer fetch: FORCE_GPU_FAMILY_FALLBACK refuses an import as settings" {
     try expectLeverRefusesImport(.MLX_SERVE_DIAG, "force-gpu-family-fallback");
+}
+
+test "dsv41 peer fetch: --no-nax (MLX_DISABLE_NAX) refuses an import as settings" {
+    try expectLeverRefusesImport(.MLX_DISABLE_NAX, "1");
 }
 
 test "dsv41 peer fetch: MLX_SERVE_KERNEL_DIR set answers transfer_unsupported on export and import" {

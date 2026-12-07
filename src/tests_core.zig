@@ -123,6 +123,7 @@ test {
     _ = @import("engines/mlx/cache/boundary.zig");
     _ = @import("engines/mlx/cache/ssd/session_index.zig");
     _ = @import("host/api/cache_rdma.zig");
+    _ = @import("host/api/hardware.zig");
     _ = @import("engines/mlx/cache/restore_dump.zig");
     _ = @import("host/metrics/metrics.zig");
     _ = @import("sdk/util/system.zig");

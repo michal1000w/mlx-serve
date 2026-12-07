@@ -277,6 +277,12 @@ fn printUsage(io: std.Io) void {
         \\                        plugins.json has "enabled": true.
         \\  --no-drafter        Never load a speculative-decoding drafter, including
         \\                      one shipped inside the checkpoint (drafter/ subdir)
+        \\  --fusion            Serve every model Fusion supports (Qwen4) as Fusion:
+        \\                        agents sharing a long prompt compute it once. A
+        \\                        model's own engine setting outranks it.
+        \\  --no-nax            Run no M5 Neural Accelerator kernel (MLX's and
+        \\                        mlx-serve's): every model, Fusion included, runs
+        \\                        as on an M1-M4 GPU. Does nothing off an M5.
         \\  --no-mtp            Disable the Qwen native MTP head (auto-loaded
         \\                        when the model dir ships mtp/weights.safetensors;
         \\                        priority: MTP > drafter > PLD).
@@ -692,6 +698,21 @@ pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
 
+    // Materialize CLI args from the iterator API into a flat slice
+    var args_iter = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
+    defer args_iter.deinit();
+    var args_list: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (args_list.items) |a| allocator.free(a);
+        args_list.deinit(allocator);
+    }
+    while (args_iter.next()) |arg| {
+        try args_list.append(allocator, try allocator.dupe(u8, arg));
+    }
+    const args = args_list.items;
+    // Before anything asks MLX or mlx-serve whether NAX is there: both cache the answer.
+    _ = @import("mlx/device.zig").applyNoNaxFlag(args);
+
     // Bound MLX's reclaimable buffer pool before anything can allocate. ONCE,
     // above every subcommand branch — a per-serve-path call is how
     // `runHeadlessServe` (the mode the app always launches) silently ate the
@@ -709,18 +730,6 @@ pub fn main(init: std.process.Init) !void {
     // default handler exits the process).
     _ = @import("host/plugin_host_impl.zig").processHost();
 
-    // Materialize CLI args from the iterator API into a flat slice
-    var args_iter = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
-    defer args_iter.deinit();
-    var args_list: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (args_list.items) |a| allocator.free(a);
-        args_list.deinit(allocator);
-    }
-    while (args_iter.next()) |arg| {
-        try args_list.append(allocator, try allocator.dupe(u8, arg));
-    }
-    const args = args_list.items;
 
     if (args.len == 1) {
         printUsage(io);
@@ -858,6 +867,7 @@ pub fn main(init: std.process.Init) !void {
     var draft_block_size: u32 = drafter_mod.DEFAULT_BLOCK_SIZE;
     var draft_block_size_explicit: bool = false; // user passed --draft-block-size?
     var enable_mtp = true; // Qwen native MTP head (auto when sidecar present; --no-mtp to disable)
+    var fusion_all = false; // --fusion: every model Fusion supports serves as Fusion
     var mtp_forced = false;
     var mtp_head_kv_quant = false;
     var mtp_typical_raw: ?[]const u8 = null;
@@ -882,6 +892,7 @@ pub fn main(init: std.process.Init) !void {
     var max_resident_mem_explicit: bool = false;
     var idle_evict_secs: ?u32 = null;
     var metrics_enabled = false;
+    @import("host/api/hardware.zig").capture();
     @import("sdk/blocks/dit/w8a8.zig").w8a8State().enabled = @import("sdk/blocks/dit/w8a8.zig").defaultOn(@import("mlx/device.zig").naxAvailable(), ane_mod.totalMemBytes());
     // GGUF engine routing override. null → auto (decided by gguf_meta on
     // file inspection); set explicitly via --engine to force ds4 or llama.
@@ -1115,6 +1126,10 @@ pub fn main(init: std.process.Init) !void {
             no_plugins = true;
         } else if (std.mem.eql(u8, args[i], "--no-mtp")) {
             enable_mtp = false;
+        } else if (std.mem.eql(u8, args[i], "--fusion")) {
+            fusion_all = true;
+        } else if (std.mem.eql(u8, args[i], "--no-nax")) {
+            // Applied before MLX started (`applyNoNaxFlag`).
         } else if (std.mem.eql(u8, args[i], "--mtp")) {
             // The default now; still accepted so existing launch lines work,
             // and the way to opt in on CUDA.
@@ -1735,6 +1750,7 @@ pub fn main(init: std.process.Init) !void {
     const spec_flags: SpecLoadFlags = .{
         .no_drafter = no_drafter,
         .mtp_enabled = enable_mtp,
+        .fusion = fusion_all,
         .mtp_depth = engine_flags.mtp_depth_max,
         .draft_block_size = draft_block_size,
         .draft_block_size_explicit = draft_block_size_explicit,
@@ -1914,7 +1930,7 @@ pub fn main(init: std.process.Init) !void {
     {
         var settings = model_settings_mod.overrideFor(allocator, io, model_dir);
         defer settings.deinit(allocator);
-        scheduler_mod.applyModelSettings(config, chat_config, &settings, enable_mtp);
+        scheduler_mod.applyModelSettings(config, chat_config, &settings, .{ .mtp = enable_mtp, .fusion = fusion_all });
     }
     config.applyTokenizer(tok, chat_config.eos_token);
     if (config.radio_vision) chat_config.video_placeholder = "<img>";
@@ -2158,6 +2174,7 @@ fn runGenServe(
 const SpecLoadFlags = struct {
     no_drafter: bool,
     mtp_enabled: bool,
+    fusion: bool,
     mtp_depth: u32,
     draft_block_size: u32,
     draft_block_size_explicit: bool,
@@ -2170,6 +2187,7 @@ fn withLaunchFlags(base: LoadParams, spec: SpecLoadFlags, kv: KVQuantConfig) Loa
     const l = server_mod.launch();
     p.no_drafter = spec.no_drafter;
     p.mtp_enabled = spec.mtp_enabled;
+    p.fusion = spec.fusion;
     p.mtp_depth = spec.mtp_depth;
     p.draft_block_size = spec.draft_block_size;
     p.draft_block_size_explicit = spec.draft_block_size_explicit;

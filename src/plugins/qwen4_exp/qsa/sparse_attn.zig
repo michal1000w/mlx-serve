@@ -6,6 +6,7 @@ const mlx = @import("../../../mlx/ffi.zig");
 const kv_quant = @import("../../../engines/mlx/cache/kv_quant.zig");
 const log = @import("../../../sdk/util/log.zig");
 const qsa_decode = @import("../../../sdk/blocks/attention/sparse_block/decode.zig");
+const kv_mpp = @import("../../../sdk/blocks/attention/kv_mpp.zig");
 const qsa_decode_cuda = @import("../../../sdk/blocks/attention/sparse_block/decode_cuda.zig");
 const arms_mod = @import("arms.zig");
 const transformer = @import("../../../engines/mlx/transformer.zig");
@@ -686,6 +687,8 @@ pub fn qsaSlotAttn(
         if (try qsaSparseAttn(s, q_rope, kv_view, blocks, ratio, attn_scale)) |g| return qsaSlotGathered(arms, seq_len, g, 1);
     }
     if (qsa_ok and seq_len == 1 and !kv_view.has_quant_triple) {
+        // M5 tensor units at GQA 12; elsewhere it declines to the SIMD decode kernel.
+        if (try kv_mpp.qsaDecodeAttn(s, q_rope, kv_view.k, kv_view.v, blocks, ratio, attn_scale)) |g| return qsaSlotGathered(arms, seq_len, g, 2);
         const dec = (try qsa_decode.attend(s, q_rope, kv_view.k, kv_view.v, blocks, ratio, attn_scale)) orelse
             try qsa_decode_cuda.attend(s, q_rope, kv_view.k, kv_view.v, blocks, ratio, attn_scale);
         if (dec) |g| {

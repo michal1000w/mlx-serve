@@ -50,9 +50,26 @@ enum ModelSettingsApply {
     /// serve the pack, plus a stored choice it no longer lists (so it can be reset).
     /// Empty when there is nothing to pick.
     static func engineChoices(engines: [String], stored: String?) -> [String] {
-        var out = engines
+        // Fusion is a server-wide switch (Settings › Engines), not a per-model engine.
+        var out = engines.filter { $0 != "fusion" }
         if let stored, !out.contains(stored) { out.append(stored) }
         return out.count > 1 || stored != nil ? [""] + out : []
+    }
+
+    /// The per-model Fusion line: whether the model supports it, and whether it serves as Fusion now.
+    /// A model's stored engine other than Fusion outranks the server-wide switch.
+    static func fusionInfo(engines: [String], servedEngine: String?, storedEngine: String?, fusionOn: Bool) -> String? {
+        guard engines.contains("fusion") else { return nil }
+        if servedEngine == "fusion" { return L10n.text("Fusion: in use for this model.") }
+        if let storedEngine, storedEngine != "fusion" {
+            let label = engineLabel(storedEngine)
+            return L10n.format("Fusion: supported, but this model's engine is set to %@.", L10n.text(label))
+        }
+        // Settings › Engines takes effect when the server restarts; a model's own choice at its next load.
+        if storedEngine == "fusion" { return L10n.text("Fusion: chosen for this model; it applies the next time this model loads.") }
+        return fusionOn
+            ? L10n.text("Fusion: supported and switched on; it applies once the server restarts with it and this model loads.")
+            : L10n.text("Fusion: supported. Turn it on in Settings › Engines.")
     }
 
     static func engineLabel(_ engine: String) -> String {
@@ -109,6 +126,10 @@ struct ModelSettingsSheet: View {
     @State private var modelGB: Double = 0
     /// The pack's own drafter folder, read once (`DrafterGems.packDrafterFolder`).
     @State private var packDrafter: String?
+    /// The running server's `/props` "hardware", read once; nil when stopped or from an older server.
+    @State private var serverHardware: ServerHardwareInfo?
+    /// The server's verdict for this model, when it is the one loaded; nil otherwise.
+    @State private var naxAttention: NaxAttentionInfo?
 
     private var live: ModelInfo? {
         ModelSettingsApply.row(for: request.path, in: server.allModels)
@@ -192,6 +213,7 @@ struct ModelSettingsSheet: View {
         if hasInt8PrefillRoute { n += 1 }
         if hasLoopCdRoute { n += 1 }
         if !engineChoices.isEmpty { n += 1 }
+        if serverHardware != nil { n += 1 }
         if !isGguf { n += 2 + (specLine == nil ? 0 : 1) }
         if rows.acceptance { n += 2 }
         if live?.loaded == true { n += 1 }
@@ -334,7 +356,21 @@ struct ModelSettingsSheet: View {
                         Text(ModelSettingsApply.engineLabel(e)).font(.app(.body)).tag(e)
                     }
                 }
-                .help("What serves this model; Automatic leaves it to the server. The Neural Engine leaves the GPU free (text only; the first load on this Mac compiles it for minutes). Fusion (experimental, Qwen4 family) is the MLX engine for agent fleets: requests sharing a long prefix compute it once.")
+                .help("What serves this model; Automatic leaves it to the server. The Neural Engine leaves the GPU free (text only; the first load on this Mac compiles it for minutes). Fusion, for agent fleets on Qwen4, is switched on for every model in Settings › Engines.")
+                }
+                if let note = ModelSettingsApply.fusionInfo(engines: live?.engines ?? [],
+                                                             servedEngine: live?.loaded == true ? live?.engineName : nil,
+                                                             storedEngine: override.engineChoice,
+                                                             fusionOn: appState.serverOptions.fusionEngine) {
+                    Text(note).font(.app(.caption2)).foregroundStyle(.secondary)
+                }
+                if let hw = serverHardware {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(hw.acceleratorLabel).font(.app(.body)).foregroundStyle(.secondary)
+                        if let note = naxAttention != nil ? naxAttention?.note : ServerHardwareInfo.qwen4FastPathHelp(engine: override.engineChoice, modelType: modelType, accelerators: hw.neuralAccelerators) {
+                            Text(note).font(.app(.caption2)).foregroundStyle(.secondary)
+                        }
+                    }
                 }
                 if !isGguf {
                     Section {
@@ -478,6 +514,13 @@ struct ModelSettingsSheet: View {
             modelGB = Self.weightsGB(in: request.path)
         }
         .task { await downloads.checkPackUpdate(repoId: repoId, dir: request.path, force: true) }
+        .task {
+            guard server.status == .running else { return }
+            let loaded = live?.loaded == true ? live?.name : nil
+            let props = (try? await server.api.fetchPropsRaw(port: server.port, model: loaded)) ?? [:]
+            serverHardware = ServerHardwareInfo.parse(props)
+            naxAttention = loaded == nil ? nil : NaxAttentionInfo.parse(props)
+        }
     }
 
     private func save() async {

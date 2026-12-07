@@ -705,6 +705,25 @@ extension ServerOptionsTests {
         XCTAssertTrue(opts.toCLIArgs().contains("--mlx-gguf"))
     }
 
+    func testFusionAndM5SwitchesMirrorTheServerDefaultsAndEmitOnlyWhenChanged() throws {
+        let d = ServerOptions()
+        XCTAssertFalse(d.fusionEngine, "main.zig fusion_all = false")
+        XCTAssertTrue(d.m5Accelerators, "the server runs NAX wherever it exists")
+        XCTAssertFalse(d.toCLIArgs().contains("--fusion"))
+        XCTAssertFalse(d.toCLIArgs().contains("--no-nax"))
+        var o = d
+        o.fusionEngine = true
+        o.m5Accelerators = false
+        XCTAssertTrue(o.toCLIArgs().contains("--fusion"))
+        XCTAssertTrue(o.toCLIArgs().contains("--no-nax"))
+        XCTAssertNotEqual(o, d, "both restart the server")
+        let back = try JSONDecoder().decode(ServerOptions.self, from: JSONEncoder().encode(o))
+        XCTAssertTrue(back.fusionEngine)
+        XCTAssertFalse(back.m5Accelerators)
+        XCTAssertNotNil(ServerOptions.serverFlagFields["fusionEngine"], "the Engines row would silently disappear")
+        XCTAssertNotNil(ServerOptions.serverFlagFields["m5Accelerators"])
+    }
+
     func testSsdStreamingDefaultsOff() {
         // Mirrors main.zig `var ds4_ssd_streaming: bool = false` — the Swift
         // default must equal the server default (see the defaults-mirror gotcha).

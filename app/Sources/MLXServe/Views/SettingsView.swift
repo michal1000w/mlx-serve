@@ -2991,6 +2991,19 @@ private struct EnginesSectionContent: View {
 
     var body: some View {
         let opts = $appState.serverOptions
+        EngineGroup(name: "Fusion", blurb: "The MLX engine for agent fleets on Qwen4. Model Settings shows which models support it.", boxed: grouped) {
+            ForEach(["fusionEngine", "m5Accelerators"], id: \.self) { key in
+                if let m = meta[key] {
+                    let isOn = key == "fusionEngine" ? opts.fusionEngine : opts.m5Accelerators
+                    SettingsRow(title: m.title, explainer: m.explainer,
+                                isDirty: key == "fusionEngine" ? dirty.dirty(\.fusionEngine) : dirty.dirty(\.m5Accelerators)) {
+                        Toggle("", isOn: isOn)
+                            .labelsHidden()
+                            .toggleStyle(.switch).font(.app(.body))
+                    }
+                }
+            }
+        }
         EngineGroup(name: "mlx-serve-gguf", blurb: "GGUF files on MLX itself. Experimental.", boxed: grouped) {
             if let m = meta["mlxGguf"] {
                 SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.mlxGguf)) {

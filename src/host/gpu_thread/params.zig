@@ -70,6 +70,8 @@ pub const LoadParams = struct {
     cache_transfer: bool = false,
     /// Auto-load the Qwen native MTP sidecar when the model dir ships one.
     mtp_enabled: bool = true,
+    /// `--fusion`: every model type Fusion supports serves as Fusion (a model's own engine setting outranks it).
+    fusion: bool = false,
     mtp_head_kv_quant: bool = false,
     /// Max MTP draft depth (CLI --mtp-max-depth; 0 = auto, resolved by
     /// the engine's depth cap at load/Generator init).

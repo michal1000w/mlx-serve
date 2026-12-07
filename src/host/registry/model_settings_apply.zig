@@ -13,18 +13,23 @@ const testing = std.testing;
 /// Both load construction sites (here and main.zig's startup load) stamp the
 /// per-model settings onto the config the bills and defaults read.
 /// The kwargs strings MOVE to the freshly loaded `chat_config` (same allocator).
-/// `mtp_flag` false (`--no-mtp`) stamps the head off unless the model overrides it.
-pub fn applyModelSettings(config: *ModelConfig, chat_config: *ChatConfig, o: *model_settings.Override, mtp_flag: bool) void {
+/// The launch flags a model's own setting outranks: `--no-mtp` stamps the head off, `--fusion` serves every type
+/// Fusion supports as Fusion.
+pub const LaunchDefaults = struct { mtp: bool = true, fusion: bool = false };
+
+pub fn applyModelSettings(config: *ModelConfig, chat_config: *ChatConfig, o: *model_settings.Override, launch: LaunchDefaults) void {
     config.settings_key = settingsKey(o.*);
     config.ctx_override = o.ctx_size orelse 0;
     config.kv_quant_override = o.kv_quant;
-    config.mtp_override = o.mtp orelse if (mtp_flag) null else false;
+    config.mtp_override = o.mtp orelse if (launch.mtp) null else false;
     config.mtp_acceptance_override = o.mtp_acceptance;
     config.mtp_greedy_tail_override = o.mtp_greedy_tail;
     config.int8_prefill_override = o.int8_prefill;
     config.lm_head_mxfp8_override = o.lm_head_mxfp8;
     config.ane_override = o.aneChoice();
-    config.fusion = o.fusionChoice() and fusion.supportsModelType(config.model_type);
+    // A legacy `ane: true` still picks the Neural Engine over the launch-wide Fusion.
+    const want_fusion = if (o.engine) |e| e == .fusion else launch.fusion and o.ane != true;
+    config.fusion = want_fusion and fusion.supportsModelType(config.model_type);
     if (o.fusionChoice() and !config.fusion) log.warn("[fusion] engine \"fusion\" does not serve model type {s}; serving it on MLX\n", .{config.model_type});
     config.stream_experts_override = o.stream_experts;
     config.drafter_override = o.drafter;
@@ -52,9 +57,27 @@ test "applyModelSettings: engine fusion turns Fusion on for a supported type onl
     }) |c| {
         var cfg = ModelConfig{ .model_type = c.mt };
         var o = model_settings.Override{ .engine = c.engine };
-        applyModelSettings(&cfg, &cc, &o, true);
+        applyModelSettings(&cfg, &cc, &o, .{});
         try testing.expectEqual(c.want, cfg.fusion);
         try testing.expectEqual(false, cfg.ane_override orelse false);
+    }
+}
+
+test "applyModelSettings: --fusion serves every supported type as Fusion unless the model names its engine" {
+    var cc = ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = testing.allocator };
+    for ([_]struct { mt: []const u8, engine: ?model_settings.Engine, ane: ?bool = null, want: bool }{
+        .{ .mt = "qwen4_exp", .engine = null, .want = true },
+        .{ .mt = "qwen4_exp", .engine = null, .ane = true, .want = false },
+        .{ .mt = "qwen4_moe", .engine = null, .want = true },
+        .{ .mt = "qwen4_exp", .engine = .mlx, .want = false },
+        .{ .mt = "qwen4_exp", .engine = .ane, .want = false },
+        .{ .mt = "gemma4", .engine = null, .want = false },
+    }) |c| {
+        var cfg = ModelConfig{ .model_type = c.mt };
+        var o = model_settings.Override{ .engine = c.engine, .ane = c.ane };
+        applyModelSettings(&cfg, &cc, &o, .{ .fusion = true });
+        errdefer std.debug.print("case {s} {any}\n", .{ c.mt, c.engine });
+        try testing.expectEqual(c.want, cfg.fusion);
     }
 }
 
@@ -70,7 +93,7 @@ test "applyModelSettings: model MTP setting outranks the launch default" {
     }) |c| {
         var cfg = ModelConfig{};
         var o = model_settings.Override{ .mtp = c.setting };
-        applyModelSettings(&cfg, &cc, &o, c.flag);
+        applyModelSettings(&cfg, &cc, &o, .{ .mtp = c.flag });
         try testing.expectEqual(c.want, cfg.mtp_override);
     }
 }

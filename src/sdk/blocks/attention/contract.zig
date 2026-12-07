@@ -15,6 +15,7 @@ const attn256 = @import("attn256.zig");
 const row_attn = @import("row_attn.zig");
 const lane_attn = @import("lane_attn.zig");
 const kvq = @import("kv_quant_attn.zig");
+const kv_mpp = @import("kv_mpp.zig");
 const nax = @import("nax_attention.zig");
 const batched = @import("batched.zig");
 const verify_projection = @import("../linear/verify_projection.zig");
@@ -1757,11 +1758,23 @@ const lane_registrations = .{
 
 // ── packed-KV attention (kv-quant 4 / 8): decode, verify widths, the matmul2d page kernel ──
 
-const QkvKind = enum { dec, mma, verify, mpp };
+/// `mpp_dense` / `mpp_qsa`: the matmul2d page loop over bf16/f16 K/V (a cache view; a QSA decode row's selection).
+const QkvKind = enum {
+    dec,
+    mma,
+    verify,
+    mpp,
+    mpp_dense,
+    mpp_qsa,
 
-/// One instantiation: the cache's bits and group, q/k head width, query heads per kv head; `mask` binds the
-/// additive mask row (decode only).
-const QkvCfg = struct { kind: QkvKind, dt: mlx.mlx_dtype = .bfloat16, bits: u32, gs: usize = 64, dk: usize, gqa: usize, mask: bool = false };
+    fn pages(k: QkvKind) bool {
+        return k == .mpp or k == .mpp_dense or k == .mpp_qsa;
+    }
+};
+
+/// One instantiation: the cache's bits and group (packed kinds), q/k head width, query heads per kv head; `mask`
+/// binds the additive mask row (decode only); `kb` / `ratio`: a QSA selection's blocks and tokens a block.
+const QkvCfg = struct { kind: QkvKind, dt: mlx.mlx_dtype = .bfloat16, bits: u32 = 0, gs: usize = 64, dk: usize, gqa: usize, mask: bool = false, kb: usize = 0, ratio: usize = 0 };
 
 const QKV_NT = 128;
 const MPP_PAGE = 32;
@@ -1823,11 +1836,22 @@ fn qkvLaunch(comptime kind: QkvKind, comptime tg: u32, comptime m: u32, comptime
             .inputs = &.{ "q", "kq", "ksc", "kbi", "vq", "vsc", "vbi", "scl", "tk" },
             .outputs = &.{ "m_out", "l_out", "o_out" },
             .source = kvq.QKV_MPP_KERNEL_SOURCE,
-            .header = qsa_score.QSA_SCORE_KERNEL_HEADER,
+            .header = kvq.QKV_MPP_HEADER,
             .contiguous = false,
             .tg_bytes = tg,
             .offline = false,
             .min_gen = 16,
+        },
+        .mpp_dense, .mpp_qsa => .{
+            .name = if (kind == .mpp_dense) "msv_kv_mpp" else "msv_kv_mpp_qsa",
+            .inputs = if (kind == .mpp_dense) &.{ "q", "k", "v", "scl" } else &.{ "q", "k", "v", "scl", "blocks" },
+            .outputs = &.{ "m_out", "l_out", "o_out" },
+            .source = if (kind == .mpp_dense) kv_mpp.KV_MPP_KERNEL_SOURCE else kv_mpp.KV_MPP_QSA_KERNEL_SOURCE,
+            .header = kvq.QKV_MPP_HEADER,
+            .contiguous = false,
+            .tg_bytes = tg,
+            .offline = false,
+            .min_gen = 17,
         },
     };
 }
@@ -1849,6 +1873,8 @@ const Qkv = struct {
     kv: [2][]f64 = undefined,
     ke: [2][]f64 = undefined,
     mask: []f64 = &.{},
+    /// mpp_qsa: the selected blocks (the first min(nb, kb) are read).
+    picks: []f64 = &.{},
     args: [10]mlx.mlx_array = undefined,
     owned: [6]mlx.mlx_array = @splat(.{ .ctx = null }),
 
@@ -1871,6 +1897,21 @@ const Qkv = struct {
 
     fn mpad(self: *const Qkv, tq: usize) usize {
         return (self.cfg.gqa * tq + 7) / 8 * 8;
+    }
+
+    /// Keys a row attends, in the order the kernel pages them: mpp_qsa's selection then tail, else the cache's.
+    fn poolLen(self: *const Qkv, tk: usize) usize {
+        if (self.cfg.kind != .mpp_qsa) return tk;
+        const nb = tk / self.cfg.ratio;
+        return @min(nb, self.cfg.kb) * self.cfg.ratio + (tk - nb * self.cfg.ratio);
+    }
+
+    fn poolRow(self: *const Qkv, j: usize) usize {
+        if (self.cfg.kind != .mpp_qsa) return j;
+        const ratio = self.cfg.ratio;
+        const nb = self.shape.k / ratio;
+        const sel = @min(nb, self.cfg.kb) * ratio;
+        return if (j < sel) @as(usize, @intFromFloat(self.picks[j / ratio])) * ratio + j % ratio else nb * ratio + (j - sel);
     }
 
     /// Output rows (dec / verify: q heads x rows; mpp: kv heads x padded rows) and blocks (or splits) at a shape.
@@ -1898,6 +1939,10 @@ const Qkv = struct {
                 if (self.mpad(tq) > 56) return null;
                 return .{ shape.rows * self.mpad(tq), mppSplits(tk) };
             },
+            .mpp_dense, .mpp_qsa => {
+                if (self.mpad(tq) > 56 or (c.kind == .mpp_qsa and tq != 1)) return null;
+                return .{ shape.rows * self.mpad(tq), @intCast(kv_mpp.splitsFor(device.device().gpu_cores, cInt(shape.rows), cInt(self.poolLen(tk)))) };
+            },
         }
     }
 
@@ -1910,7 +1955,7 @@ const Qkv = struct {
                 break :blk 4 * (((self.shape.k + ns * 4 - 1) / (ns * 4) + 7) / 8 * 8);
             },
             .verify => qkvVerifyBlock(self.cfg.gqa * tq).?,
-            .mpp => MPP_PAGE,
+            .mpp, .mpp_dense, .mpp_qsa => MPP_PAGE,
         };
     }
 
@@ -1920,8 +1965,9 @@ const Qkv = struct {
         const hkv = cInt(shape.rows);
         const nb = cInt(rb[1]);
         const dk = cInt(c.dk);
-        var g = metal.Geometry{ .grid = .{ if (c.kind == .mpp) 256 else QKV_NT, hkv, nb }, .tg = .{ if (c.kind == .mpp) 256 else QKV_NT, 1, 1 } };
-        if (c.kind == .mpp) {
+        const nt: c_int = if (c.kind.pages()) 256 else QKV_NT;
+        var g = metal.Geometry{ .grid = .{ nt, hkv, nb }, .tg = .{ nt, 1, 1 } };
+        if (c.kind.pages()) {
             const m = cInt(self.mpad(shape.n));
             g.out(&.{ hkv, nb, m }, .float32);
             g.out(&.{ hkv, nb, m }, .float32);
@@ -1933,10 +1979,12 @@ const Qkv = struct {
             g.out(&.{ rows, nb, dk }, .float32);
         }
         g.dtype("T", c.dt);
-        g.int("BITS", c.bits);
-        g.int("GS", c.gs);
+        if (c.kind != .mpp_dense and c.kind != .mpp_qsa) {
+            g.int("BITS", c.bits);
+            g.int("GS", c.gs);
+        }
         g.int("DK", c.dk);
-        if (c.kind != .mpp) g.int("DV", c.dk);
+        if (!c.kind.pages()) g.int("DV", c.dk);
         g.int("GQA", c.gqa);
         switch (c.kind) {
             .dec => {
@@ -1948,9 +1996,14 @@ const Qkv = struct {
                 g.int("TQ", shape.n);
                 g.int("BLOCK", self.block(shape.n));
             },
-            .mpp => {
+            .mpp, .mpp_dense => {
                 g.int("TQ", shape.n);
                 g.int("MPAD", self.mpad(shape.n));
+            },
+            .mpp_qsa => {
+                g.int("MPAD", self.mpad(shape.n));
+                g.int("KB", c.kb);
+                g.int("RATIO", c.ratio);
             },
         }
         return g;
@@ -1989,6 +2042,11 @@ const Qkv = struct {
             for (self.q, 0..) |*x, i| x.* = if (i % c.dk < c.dk / 2) 151 else -151;
         } else self.q = try host.uniform(a, rng, hkv * c.gqa * tq * c.dk, -2, 2, c.dt);
         if (fill == .nonfinite) host.plant(self.q, hkv * c.gqa * tq, c.dk);
+        if (c.kind == .mpp_dense or c.kind == .mpp_qsa) {
+            try self.prepareDense(a, rng, rows, fill);
+            try self.bind();
+            return true;
+        }
         for ([_]*host.Quant{ &self.kq, &self.vq }, 0..) |qt, i| {
             qt.* = try host.quantize(a, rng, rows, c.dk, c.bits, c.gs, c.dt);
             if (fill == .stress) {
@@ -2014,6 +2072,36 @@ const Qkv = struct {
         return true;
     }
 
+    /// bf16/f16 K/V as the kernel reads them (exact: no rounding past the input's own), and a QSA selection.
+    fn prepareDense(self: *Qkv, a: std.mem.Allocator, rng: std.Random, rows: usize, fill: spec.Fill) !void {
+        const c = self.cfg;
+        for (0..2) |i| {
+            if (fill == .stress and i == 0) {
+                // Gate 4's K (see `codes`): halves equal small integers, so q's +151 / -151 halves cancel in the dot.
+                const cs = try codes(a, rng, rows, c.dk, 4, true);
+                self.kv[i] = try a.alloc(f64, cs.len);
+                for (self.kv[i], cs) |*x, y| x.* = @floatFromInt(y);
+            } else self.kv[i] = try host.uniform(a, rng, rows * c.dk, -2, 2, c.dt);
+            self.ke[i] = try a.alloc(f64, self.kv[i].len);
+            @memset(self.ke[i], 0);
+        }
+        if (fill == .nonfinite) host.plant(self.kv[1], rows, c.dk);
+        if (c.kind == .mpp_qsa) {
+            // Ascending distinct picks of the complete blocks; past min(nb, kb) the kernel reads none, so they stay 0.
+            const nb = self.shape.k / c.ratio;
+            self.picks = try a.alloc(f64, c.kb);
+            @memset(self.picks, 0);
+            var at: usize = 0;
+            for (0..nb) |b| {
+                if (at == @min(nb, c.kb)) break;
+                if (nb - b <= @min(nb, c.kb) - at or rng.boolean()) {
+                    self.picks[at] = @floatFromInt(b);
+                    at += 1;
+                }
+            }
+        }
+    }
+
     fn bind(self: *Qkv) !void {
         const rig = &self.rig;
         rig.reset();
@@ -2022,7 +2110,7 @@ const Qkv = struct {
         const tq = self.shape.n;
         const st = rig.stream();
         const a = self.arena.allocator();
-        if (c.kind == .mpp) {
+        if (c.kind.pages()) {
             // [1, Hq, TQ, D] is [Hkv, GQA x TQ, D]: zero-padded to MPAD rows, as the wrapper pads it.
             const mp = self.mpad(tq);
             const mr = c.gqa * tq;
@@ -2033,6 +2121,19 @@ const Qkv = struct {
         } else self.args[0] = try rig.input(c.dt, &.{ 1, hkv * cInt(c.gqa), cInt(tq), cInt(c.dk) }, self.q);
         const cap = cInt(self.cap);
         const tk = cInt(self.shape.k);
+        if (c.kind == .mpp_dense or c.kind == .mpp_qsa) {
+            // K and V: the first Tk rows of the cache's longer buffers, as the engine hands its views.
+            for (0..2) |i| {
+                const full = try rig.input(c.dt, &.{ 1, hkv, cap, cInt(c.dk) }, self.kv[i]);
+                const o = &self.owned[i];
+                o.* = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_slice(o, full, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, tk, cInt(c.dk) }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, st));
+                self.args[1 + i] = o.*;
+            }
+            self.args[3] = try rig.input(.float32, &.{1}, &.{self.scale});
+            if (c.kind == .mpp_qsa) self.args[4] = try rig.input(.int32, &.{ 1, 1, cInt(c.kb) }, self.picks);
+            return;
+        }
         const wpr = cInt(c.dk * c.bits / 32);
         const gpr = cInt(c.dk / c.gs);
         for ([_]*const host.Quant{ &self.kq, &self.vq }, 0..) |qt, i| {
@@ -2051,7 +2152,13 @@ const Qkv = struct {
     }
 
     pub fn run(self: *Qkv) !void {
-        try self.rig.launch(self.launch, self.geometry(self.shape).?, self.args[0..if (self.cfg.kind == .dec or self.cfg.kind == .mma) 10 else 9]);
+        const n: usize = switch (self.cfg.kind) {
+            .dec, .mma => 10,
+            .verify, .mpp => 9,
+            .mpp_dense => 4,
+            .mpp_qsa => 5,
+        };
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, self.args[0..n]);
     }
 
     pub fn count(self: *const Qkv) usize {
@@ -2088,21 +2195,22 @@ const Qkv = struct {
                 return x[(hk * cap + t) * dd ..][0..dd];
             }
         }.f;
-        if (c.kind == .mpp) {
+        if (c.kind.pages()) {
             const mp = self.mpad(tq);
             const mr = c.gqa * tq;
             const ns = rb[1];
-            const pages = (tk + MPP_PAGE - 1) / MPP_PAGE;
+            const pool = self.poolLen(tk);
+            const pages = (pool + MPP_PAGE - 1) / MPP_PAGE;
             const per = (pages + ns - 1) / ns;
             for (0..self.shape.rows) |hk| for (0..ns) |split| for (0..mp) |m| {
                 const qrow = if (m < mr) self.q[(hk * mr + m) * d ..][0..d] else zeros;
-                const lim = if (m < mr) tk - tq + 1 + m % tq else tk;
+                const lim = if (m < mr) pool - tq + 1 + m % tq else pool;
                 var n: usize = 0;
                 var nb: usize = 0;
                 var page = split * per;
                 while (page < @min(pages, split * per + per)) : (page += 1) {
                     for (page * MPP_PAGE..page * MPP_PAGE + MPP_PAGE) |tok| {
-                        const r = @min(tok, tk - 1);
+                        const r = self.poolRow(@min(tok, pool - 1));
                         const v = kr(self.kv[1], self.cap, d, hk, r);
                         const ve = kr(self.ke[1], self.cap, d, hk, r);
                         keys[n] = if (tok < lim) blk2: {
@@ -2173,7 +2281,7 @@ const Qkv = struct {
         var m = self.rig.output(0);
         var l = self.rig.output(1);
         var o = self.rig.output(2);
-        if (c.kind == .mpp) {
+        if (c.kind.pages()) {
             const ns = cInt(self.grid(self.shape).?[1]);
             const mr = cInt(c.gqa) * tq;
             m = try g.reshape(try g.slice(try g.transpose(m, &.{ 0, 2, 1 }), &.{ 0, 0, 0 }, &.{ hkv, mr, ns }), &.{ hkv * mr, ns });
@@ -2200,6 +2308,15 @@ const Qkv = struct {
                 const q = try self.rig.input(c.dt, &.{ 1, cInt(self.shape.rows * c.gqa), cInt(self.shape.n), cInt(c.dk) }, self.q);
                 break :blk try kvq.qkvAttnMppKernel(st, q, &vw, @floatCast(self.scale), "causal");
             },
+            .mpp_dense, .mpp_qsa => blk: {
+                kv_mpp.nax_attn_override = true;
+                defer kv_mpp.nax_attn_override = null;
+                const q = try self.rig.input(c.dt, &.{ 1, cInt(self.shape.rows * c.gqa), cInt(self.shape.n), cInt(c.dk) }, self.q);
+                break :blk if (c.kind == .mpp_dense)
+                    try kv_mpp.denseAttn(st, q, self.args[1], self.args[2], @floatCast(self.scale))
+                else
+                    try kv_mpp.qsaDecodeAttn(st, q, self.args[1], self.args[2], self.args[4], cInt(c.ratio), @floatCast(self.scale));
+            },
         } orelse return error.Declined;
         defer _ = mlx.mlx_array_free(got);
         return self.rig.bytesOf(&.{got});
@@ -2224,7 +2341,9 @@ fn qkvTg(comptime c: QkvCfg, comptime tq: usize) u32 {
         .mma => @intCast(kvq.qkvDecMmaTgBytes(cInt(c.gqa), cInt(c.dk), cInt(c.dk))),
         .verify => c.gqa * tq * qkvVerifyBlock(c.gqa * tq).? * 4 + QKV_NT * 4 + 8 * c.gqa * tq,
         // tile [32 * D] T, scores and probs [MPAD * 32] f32, rmax / rsum / pscale [MPAD] f32.
-        .mpp => MPP_PAGE * c.dk * 2 + 2 * ((c.gqa * tq + 7) / 8 * 8) * MPP_PAGE * 4 + 3 * ((c.gqa * tq + 7) / 8 * 8) * 4,
+        .mpp, .mpp_dense => MPP_PAGE * c.dk * 2 + 2 * ((c.gqa * tq + 7) / 8 * 8) * MPP_PAGE * 4 + 3 * ((c.gqa * tq + 7) / 8 * 8) * 4,
+        // + the page's resolved key rows [32] int.
+        .mpp_qsa => MPP_PAGE * c.dk * 2 + 2 * ((c.gqa + 7) / 8 * 8) * MPP_PAGE * 4 + 3 * ((c.gqa + 7) / 8 * 8) * 4 + MPP_PAGE * 4,
     };
 }
 
@@ -2234,7 +2353,7 @@ fn qkvSpec(comptime name: []const u8, cfg: QkvCfg, served: []const Shape) spec.S
         .accum = .f32,
         .depth = host.depthOne,
         .out = .f32,
-        .tiles = .{ .{}, .{}, .{ .size = if (cfg.kind == .mpp) MPP_PAGE else 128, .min = 16 } },
+        .tiles = .{ .{}, .{}, .{ .size = if (cfg.kind.pages()) MPP_PAGE else 128, .min = 16 } },
         .served = served,
         // Decode stages q x 1/sqrt(DK) in f32 before its sums: off a power of two (DK 128) no input makes them exact.
         .sums = if ((cfg.kind == .dec or cfg.kind == .mma) and cfg.dk == 128) .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "q is staged as q / sqrt(128) in f32, so no input makes its sums exact in f32" } else .{ .exact = false },
@@ -2253,6 +2372,9 @@ const qkv_ver_8_256 = QkvCfg{ .kind = .verify, .bits = 8, .dk = 256, .gqa = 6 };
 const qkv_ver_8_128 = QkvCfg{ .kind = .verify, .bits = 8, .dk = 128, .gqa = 4 };
 const qkv_mpp_8 = QkvCfg{ .kind = .mpp, .bits = 8, .dk = 256, .gqa = 6 };
 const qkv_mpp_4 = QkvCfg{ .kind = .mpp, .bits = 4, .dk = 256, .gqa = 6 };
+const kv_mpp_bf16 = QkvCfg{ .kind = .mpp_dense, .dk = 256, .gqa = 12 };
+const kv_mpp_f16 = QkvCfg{ .kind = .mpp_dense, .dt = .float16, .dk = 256, .gqa = 12 };
+const kv_mpp_qsa = QkvCfg{ .kind = .mpp_qsa, .dk = 256, .gqa = 12, .kb = 16, .ratio = 4 };
 
 const qkv_dec_4_256_l = qkvLaunch(.dec, qkvTg(qkv_dec_4_256, 1), 1024, &.{});
 const qkv_dec_8_256_l = qkvLaunch(.dec, qkvTg(qkv_dec_8_256, 1), 1024, &.{});
@@ -2265,6 +2387,8 @@ const qkv_ver_4_256_l = qkvLaunch(.verify, qkvTg(qkv_ver_4_256, 2), 576, &.{});
 const qkv_ver_8_256_l = qkvLaunch(.verify, qkvTg(qkv_ver_8_256, 2), 640, &.{});
 const qkv_ver_128_l = qkvLaunch(.verify, qkvTg(qkv_ver_8_128, 3), 640, &.{.{ .n = 2, .m1 = 832, .m2 = 832 }});
 const qkv_mpp_l = qkvLaunch(.mpp, qkvTg(qkv_mpp_8, 8), 0, &.{});
+const kv_mpp_l = qkvLaunch(.mpp_dense, qkvTg(kv_mpp_bf16, 4), 0, &.{});
+const kv_mpp_qsa_l = qkvLaunch(.mpp_qsa, qkvTg(kv_mpp_qsa, 1), 0, &.{});
 
 /// --kv-quant 4 / 8 on qwen3_5's full layers (24 q / 4 kv, hd 256) and a Llama-class hd 128 (32 / 8; masked: a
 /// sliding layer's decode row): decode on every chip; the verify widths off the M5 (where dense wins, so it is
@@ -2283,6 +2407,9 @@ const qkv_registrations = .{
     .{ "qkv_attn_verify bf16 (8-bit, DK 128, GQA 4)", qkv_ver_8_128, qk(&.{ .{ 1, 3, 300 }, .{ 1, 2, 500 } }), &qkv_ver_128_l },
     .{ "msv_qkv_mpp bf16 (8-bit, GQA 6)", qkv_mpp_8, qk(&.{ .{ 1, 4, 2100 }, .{ 1, 8, 2048 }, .{ 1, 2, 8200 }, .{ 1, 1, 16400 } }), &qkv_mpp_l },
     .{ "msv_qkv_mpp bf16 (4-bit, GQA 6)", qkv_mpp_4, qk(&.{ .{ 1, 4, 2100 }, .{ 1, 8, 2300 } }), &qkv_mpp_l },
+    .{ "msv_kv_mpp bf16 (GQA 12)", kv_mpp_bf16, qk(&.{ .{ 2, 1, 300 }, .{ 2, 3, 700 }, .{ 1, 4, 129 }, .{ 2, 2, 33 } }), &kv_mpp_l },
+    .{ "msv_kv_mpp f16 (GQA 12)", kv_mpp_f16, qk(&.{ .{ 2, 4, 400 }, .{ 1, 1, 31 } }), &kv_mpp_l },
+    .{ "msv_kv_mpp_qsa bf16 (GQA 12, 16 blocks of 4)", kv_mpp_qsa, qk(&.{ .{ 2, 1, 300 }, .{ 1, 1, 203 }, .{ 2, 1, 37 } }), &kv_mpp_qsa_l },
 };
 
 // ── NAX prefill attention: MLX's tensor-unit flash kernel with a value head dim and key-range passes (oMLX) ──

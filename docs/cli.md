@@ -72,6 +72,8 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | `--pld-key-len N` | `3` | N-gram match key length for PLD |
 | `--drafter DIR` | none | Speculative-decoding drafter checkpoint: a Gemma 4 assistant or a DFlash draft companion. Models that ship a `drafter/` subdir (Muse-Glimmer builds) load theirs automatically |
 | `--no-drafter` | off | Never load a drafter, including one shipped inside the checkpoint |
+| `--fusion` | off | Serve every model whose type Fusion supports (Qwen4) on the Fusion engine; a model's own `engine` in `model-settings.json` outranks it. The app's Settings › Engines switch |
+| `--no-nax` | off | Run as on a pre-M5 Mac: MLX and mlx-serve skip the GPU's neural accelerators (sets `MLX_DISABLE_NAX=1` before MLX starts). The app's "M5 neural accelerators" switch |
 | `--no-batched-decode` | off | Decode one request at a time per model, each on the serial single-slot path: greedy output is deterministic however many clients arrive together (throughput trades away) |
 | `--draft-block-size N` | auto | Drafts per round for the drafter (auto-sized to what this Mac's verify path can use) |
 | `--no-mtp` / `--mtp` | on when a head is loaded (Metal, CUDA) | Disable the native MTP head; `--mtp` turns it on where it is off by default (Vulkan). Dense and MoE alike |

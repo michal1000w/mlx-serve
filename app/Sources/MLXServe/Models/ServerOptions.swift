@@ -260,6 +260,13 @@ struct ServerOptions: Codable, Equatable {
     /// `ds4_ssd_streaming = false`.
     var ssdStreaming: Bool = false
 
+    /// `--fusion`: every model Fusion supports (the Qwen4 family) serves as Fusion; a model's own engine
+    /// setting outranks it. Off mirrors the server default.
+    var fusionEngine: Bool = false
+    /// `--no-nax` when off: no M5 Neural Accelerator kernel runs (MLX's or mlx-serve's), so every model,
+    /// Fusion included, serves as on an M1-M4 GPU. Does nothing off an M5.
+    var m5Accelerators: Bool = true
+
     // MARK: All engines
     /// Per-LoadedModel LRU cache of chat-template render + tokenize
     /// results. Applies to MLX, llama.cpp, and ds4 — same handler
@@ -603,6 +610,8 @@ struct ServerOptions: Codable, Equatable {
         llamaMtpDrafts == other.llamaMtpDrafts &&
         llamaUbatch == other.llamaUbatch &&
         ssdStreaming == other.ssdStreaming &&
+        fusionEngine == other.fusionEngine &&
+        m5Accelerators == other.m5Accelerators &&
         mlxGguf == other.mlxGguf &&
         tokenizeCacheEntries == other.tokenizeCacheEntries &&
         prefillChunk == other.prefillChunk
@@ -855,6 +864,8 @@ struct ServerOptions: Codable, Equatable {
         if mlxGguf {
             args += ["--mlx-gguf"]
         }
+        if fusionEngine { args += ["--fusion"] }
+        if !m5Accelerators { args += ["--no-nax"] }
         return args
     }
 
@@ -1020,6 +1031,8 @@ extension ServerOptions {
         if let v = try c.decodeIfPresent(Int.self, forKey: .llamaMtpDrafts) { llamaMtpDrafts = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .llamaUbatch) { llamaUbatch = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .ssdStreaming) { ssdStreaming = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .fusionEngine) { fusionEngine = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .m5Accelerators) { m5Accelerators = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .mlxGguf) { mlxGguf = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .tokenizeCacheEntries) { tokenizeCacheEntries = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .prefillChunk) { prefillChunk = v }
@@ -1336,6 +1349,14 @@ extension ServerOptions {
         "llamaUbatch": .init(
             title: "Prefill batch size",
             explainer: "How much of a prompt llama.cpp reads at a time; larger is faster but uses more memory.",
+            needsRestart: true),
+        "fusionEngine": .init(
+            title: "Fusion engine",
+            explainer: "Qwen4 models serve as Fusion: agents that share a long prompt compute it once, so their first tokens come much sooner. A model's own engine setting wins.",
+            needsRestart: true),
+        "m5Accelerators": .init(
+            title: "M5 Neural Accelerators",
+            explainer: "Off runs every model, Fusion included, as on an M1–M4 Mac: still fast, without the GPU's tensor units. Changes nothing on earlier Macs.",
             needsRestart: true),
         "ssdStreaming": .init(
             title: "SSD weight streaming",

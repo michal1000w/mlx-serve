@@ -53,9 +53,27 @@ final class ModelSettingsEngineRowTests: XCTestCase {
                        "a stored choice the server no longer lists stays visible, so it can be reset")
     }
 
-    func testFusionIsLabelledExperimental() {
-        XCTAssertEqual(ModelSettingsApply.engineChoices(engines: ["mlx", "fusion"], stored: nil), ["", "mlx", "fusion"])
+    func testFusionIsServerWideSoThePickerLeavesItOutUnlessStored() {
+        XCTAssertEqual(ModelSettingsApply.engineChoices(engines: ["mlx", "fusion"], stored: nil), [])
+        XCTAssertEqual(ModelSettingsApply.engineChoices(engines: ["mlx", "ane", "fusion"], stored: nil), ["", "mlx", "ane"])
+        XCTAssertEqual(ModelSettingsApply.engineChoices(engines: ["mlx", "fusion"], stored: "fusion"), ["", "mlx", "fusion"],
+                       "an older per-model Fusion choice stays visible, so it can be reset")
         XCTAssertEqual(ModelSettingsApply.engineLabel("fusion"), "Fusion (experimental)")
+    }
+
+    func testFusionInfoNamesSupportAndUse() {
+        let q4 = ["mlx", "fusion"]
+        XCTAssertNil(ModelSettingsApply.fusionInfo(engines: ["mlx"], servedEngine: nil, storedEngine: nil, fusionOn: true))
+        XCTAssertEqual(ModelSettingsApply.fusionInfo(engines: q4, servedEngine: "fusion", storedEngine: nil, fusionOn: true),
+                       "Fusion: in use for this model.")
+        XCTAssertEqual(ModelSettingsApply.fusionInfo(engines: q4, servedEngine: nil, storedEngine: nil, fusionOn: false),
+                       "Fusion: supported. Turn it on in Settings › Engines.")
+        XCTAssertEqual(ModelSettingsApply.fusionInfo(engines: q4, servedEngine: "mlx", storedEngine: nil, fusionOn: true),
+                       "Fusion: supported and switched on; it applies once the server restarts with it and this model loads.")
+        XCTAssertEqual(ModelSettingsApply.fusionInfo(engines: q4, servedEngine: nil, storedEngine: "fusion", fusionOn: false),
+                       "Fusion: chosen for this model; it applies the next time this model loads.")
+        XCTAssertEqual(ModelSettingsApply.fusionInfo(engines: q4, servedEngine: "mlx", storedEngine: "mlx", fusionOn: true),
+                       "Fusion: supported, but this model's engine is set to MLX (GPU).")
     }
 
     func testTheRowOfAModelIsTheOneItsPathEndsIn() {

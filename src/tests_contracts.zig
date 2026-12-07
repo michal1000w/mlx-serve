@@ -27,6 +27,7 @@ test {
     _ = @import("sdk/quant/gguf/claim_test.zig");
     _ = @import("sdk/blocks/attention/batched_test.zig");
     _ = @import("sdk/blocks/attention/kv_quant_attn_test.zig");
+    _ = @import("sdk/blocks/attention/kv_mpp.zig");
     _ = @import("sdk/blocks/attention/sdpa_test.zig");
     _ = @import("sdk/blocks/gdn/decode_fused_test.zig");
     _ = @import("sdk/blocks/ssm/mamba2_decode.zig");

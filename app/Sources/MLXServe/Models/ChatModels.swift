@@ -740,6 +740,67 @@ struct BatchingInfo: Equatable {
     }
 }
 
+/// The `/props` "hardware" object: the server's GPU and whether its MLX reaches the M5 neural
+/// accelerators. Codable so benchmark history keeps it; nil from servers that predate the key.
+struct ServerHardwareInfo: Codable, Equatable, Hashable {
+    var gpu: String
+    var gpuGen: Int
+    var gpuCores: Int
+    var neuralAccelerators: Bool
+    /// "on (M5 neural accelerators)", "off (requires M5-class GPU)", …
+    var status: String
+
+    static func parse(_ json: [String: Any]) -> ServerHardwareInfo? {
+        guard let obj = json["hardware"] as? [String: Any],
+              let accel = obj["neural_accelerators"] as? Bool else { return nil }
+        return ServerHardwareInfo(gpu: obj["gpu"] as? String ?? "", gpuGen: obj["gpu_gen"] as? Int ?? 0,
+                                  gpuCores: obj["gpu_cores"] as? Int ?? 0, neuralAccelerators: accel,
+                                  status: obj["status"] as? String ?? "")
+    }
+
+    var acceleratorLabel: String {
+        if neuralAccelerators { return L10n.text("M5 Neural Accelerators: active") }
+        guard let open = status.firstIndex(of: "("), let close = status.lastIndex(of: ")"),
+              status.index(after: open) < close
+        else { return L10n.text("M5 Neural Accelerators: not available") }
+        // The reason is the server's own English wording; only the frame is translated.
+        return L10n.format("M5 Neural Accelerators: not available (%@)", String(status[status.index(after: open)..<close]))
+    }
+
+    /// The Qwen4 tensor-unit attention route keys on the query/KV head ratio, so not every
+    /// Qwen4 pack takes it; nil where the engine, the model or a GPU without accelerators makes the note moot.
+    /// A nil engine is Automatic, which serves these types on MLX.
+    static func qwen4FastPathHelp(engine: String?, modelType: String?, accelerators: Bool) -> String? {
+        guard accelerators, engine == nil || engine == "mlx" || engine == "fusion", let modelType,
+              ["qwen4_exp", "qwen4", "qwen4_moe"].contains(modelType.replacingOccurrences(of: "_text", with: ""))
+        else { return nil }
+        return L10n.text("The M5 fast path (tensor-unit attention) applies to Qwen4 models with 12 query heads per KV head (Flash-Next); other Qwen4 models already use MLX's M5 kernels.")
+    }
+}
+
+/// The `/props` "nax_attention" verdict for the loaded model: whether its few-row attention runs on
+/// the M5 tensor units, and the server's reason when not. nil from older servers or no loaded model.
+struct NaxAttentionInfo: Equatable {
+    var serves: Bool
+    var reason: String
+
+    static func parse(_ json: [String: Any]) -> NaxAttentionInfo? {
+        guard let obj = json["nax_attention"] as? [String: Any], let serves = obj["serves"] as? Bool else { return nil }
+        return NaxAttentionInfo(serves: serves, reason: obj["reason"] as? String ?? "")
+    }
+
+    /// The line under the hardware label; nil where it adds nothing (no accelerators, a model that never calls it).
+    var note: String? {
+        if serves { return L10n.text("M5 tensor-unit attention: eligible for this model (a lone request's verify rows and sparse decode).") }
+        switch reason {
+        case "shape": return L10n.text("M5 tensor-unit attention: not used by this model (it serves 12 query heads per KV head, as in Qwen4 Flash-Next); MLX's own M5 kernels still apply.")
+        case "packed_kv": return L10n.text("M5 tensor-unit attention: off with a quantized KV cache (its packed-KV kernels serve it).")
+        case "disabled": return L10n.text("M5 tensor-unit attention: disabled (MLX_SERVE_NAX_ATTN=0).")
+        default: return nil
+        }
+    }
+}
+
 /// What the server's measured spec-decode cost model resolved for this load
 /// (`/props` `"spec_cost"`, absent when `MLX_SERVE_SPEC_COST_PROBE=0` or the
 /// probe declined — then the per-silicon tables applied instead).

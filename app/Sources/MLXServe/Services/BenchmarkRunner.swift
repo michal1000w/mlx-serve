@@ -91,6 +91,7 @@ final class BenchmarkRunner: ObservableObject {
         let props = (try? await api.fetchPropsRaw(port: port, model: modelId)) ?? [:]
         let settings = BenchmarkSettings.flatten(props: props)
         let engineVersion = settings["version"] ?? "unknown"
+        let serverHardware = ServerHardwareInfo.parse(props)
 
         // One throwaway request in exactly the ladder's shape, generating a
         // single token, so even the first rung is sized against this tokenizer
@@ -137,6 +138,7 @@ final class BenchmarkRunner: ObservableObject {
                     stamped.isLossy = BenchmarkSettings.isLossy(settings)
                     stamped.note = note
                     stamped.engine = engine
+                    stamped.serverHardware = serverHardware
                     if stamped.isPublishable {
                         results.append(stamped)
                         completedRungs = results
@@ -227,6 +229,7 @@ final class BenchmarkRunner: ObservableObject {
                 note: note
             )
             row.engine = engine
+            row.serverHardware = serverHardware
             // A rung whose every coding run was discarded measured nothing.
             if row.isPublishable {
                 results.append(row)
