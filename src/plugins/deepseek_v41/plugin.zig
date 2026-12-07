@@ -571,7 +571,7 @@ fn forwardBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) Verdic
     return .ok;
 }
 
-const max_batch = 16;
+const max_batch = dsv41.batch_states;
 
 /// `slot`'s live state and its identity: the module's own when the slot owns it, else the one parked for it.
 fn stateOf(m: *Model, slot: u32) ?struct { st: *dsv41.State, gen: u64 } {

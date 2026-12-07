@@ -152,6 +152,65 @@ test "deepseek_v41 plugin: a slot's row in a batch depends on its own state only
     }
 }
 
+/// One batched tick of `n` slots whose prompts and decode tokens alternate between `a` and `b` (slot k takes `a` when
+/// `pick(k)`), after each slot's prefill: `[n, V]` logits.
+fn wideTick(files: []const sdk.fixture.File, n: usize, a: []const u32, b: []const u32, ta: u32, tb: u32, pick: *const fn (usize) bool) ![]f32 {
+    const t = try Twin.open(files, "");
+    defer t.close();
+    var slots: [64]u32 = undefined;
+    var toks: [64]u32 = undefined;
+    var pos: [64]u32 = undefined;
+    for (0..n) |k| {
+        const p = if (pick(k)) a else b;
+        slots[k] = @intCast(k + 1);
+        toks[k] = if (pick(k)) ta else tb;
+        pos[k] = @intCast(p.len);
+        testing.allocator.free(try slotForward(t, .prefill, slots[k..][0..1], p, &.{0}));
+    }
+    return slotForward(t, .batched_rows, slots[0..n], toks[0..n], pos[0..n]);
+}
+
+fn alternate(k: usize) bool {
+    return k % 2 == 0;
+}
+
+fn always(_: usize) bool {
+    return true;
+}
+
+fn never(_: usize) bool {
+    return false;
+}
+
+// Bar: past `region_rows` states a batch row still reads its own state only, and stays its solo step's argmax.
+test "deepseek_v41 plugin: a batch wider than the compiled decode regions keeps each slot's row its own" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const files = try fixture.v41Files(arena.allocator(), 7);
+    const n = dsv41.region_rows + 4;
+    const a = [_]u32{ 3, 17, 42, 9, 7, 25, 1, 60, 11, 2, 90 };
+    const b = [_]u32{ 5, 8, 13, 21, 34, 55, 89, 4, 6, 10, 12, 14, 16, 18 };
+    const mixed = try wideTick(files, n, &a, &b, 44, 9, &alternate);
+    defer testing.allocator.free(mixed);
+    const all_a = try wideTick(files, n, &a, &b, 44, 9, &always);
+    defer testing.allocator.free(all_a);
+    const all_b = try wideTick(files, n, &a, &b, 44, 9, &never);
+    defer testing.allocator.free(all_b);
+    const V = mixed.len / n;
+    for (0..n) |k| {
+        const own = if (alternate(k)) all_a else all_b;
+        try testing.expectEqualSlices(f32, own[k * V ..][0..V], mixed[k * V ..][0..V]);
+    }
+    const t = try Twin.open(files, "");
+    defer t.close();
+    testing.allocator.free(try slotForward(t, .prefill, &.{1}, &a, &.{0}));
+    const solo = try slotForward(t, .decode, &.{1}, &.{44}, &.{@intCast(a.len)});
+    defer testing.allocator.free(solo);
+    try testing.expectEqual(std.mem.indexOfMax(f32, solo), std.mem.indexOfMax(f32, mixed[0..V]));
+}
+
 test "deepseek_v41 plugin: a one-slot batch is the slot's own decode step, bit for bit" {
     if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;

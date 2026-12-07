@@ -1939,3 +1939,10 @@ keys is itself off f64, in bf16 and f32 alike, so the "truth" was wrong. At hd 2
 (`splitCausalSdpa` cuts GQA-12 rows into pairs). Fix: the test's truth is a CPU f64 attention and its baseline the
 production arm. Guard: `nax attention dense: GQA-12 causal rows over a
 cache view meet f64 truth` (kv 127 and 128 both in the sweep).
+
+### A 64-slot batch overran a 32-row buffer
+Defect: DeepSeek-V4.1 with 64 agents crashed with SIGBUS in `groupCtxMax` once the batch group passed 32 slots.
+Cause: the decode tick's pad-waste lengths sat in a literal `[32]u32` while `MAX_BATCH_GROUP` had grown; ReleaseFast
+has no bounds check, so the fill wrote past it. Fix: every batch-group array is sized by `MAX_BATCH_GROUP`
+(`interleaveDecodeTick` also stopped dropping the decoders past 32). Guard: `scripts/lint_pins.txt` forbids the literal
+in both files; `deepseek_v41 plugin: a batch wider than the compiled decode regions keeps each slot's row its own`.

@@ -21,6 +21,7 @@ const parity = @import("../../sdk/testing/parity.zig");
 const glm = @import("plugin.zig");
 const ling = @import("../bailing_hybrid/plugin.zig");
 const fwd = @import("table_forward.zig");
+const kda_host = @import("../../sdk/bases/kda_hybrid/host.zig");
 const lora = @import("../../sdk/weights/lora.zig");
 const Tensors = @import("../../sdk/testing/tensors.zig").Tensors;
 
@@ -280,21 +281,26 @@ test "glm5_next plugin: batched rows equal the legacy batched decode bit for bit
     try t.tape.expectDone();
 }
 
-/// The plugin's batched tick over `ps` (`toks`, one next token per slot): logits `[N, V]`.
-fn pluginTick(t: *Twin(glm), ps: []Slot, toks: []const u32) !Array {
-    var handles: [16]abi.Handle = undefined;
-    var positions: [16]u32 = undefined;
+/// The legacy forward's row group: the batched tape holds two of them.
+const LEGACY_GROUP = 8;
+
+/// The plugin's batched tick over `ps` (`toks`, one next token per slot) in forwards of `group` rows, the table's own
+/// grouping when null: logits `[N, V]`.
+fn pluginTick(t: *Twin(glm), ps: []Slot, toks: []const u32, group: ?usize) !Array {
+    var handles: [fwd.BATCH_ROWS_MAX]abi.Handle = undefined;
+    var positions: [fwd.BATCH_ROWS_MAX]u32 = undefined;
     for (ps, 0..) |*p, i| {
         handles[i] = p.adapter.handle();
         positions[i] = @intCast(p.off);
     }
     var out: abi.ForwardOut = .{};
-    try testing.expect(glm.table.forward(t.m, &.{ .mode = .batched_rows, .rows = 1, .tokens = .of(toks), .positions = .of(positions[0..ps.len]), .caches = .of(handles[0..ps.len]), .cache_ops = &cache_ops.ops }, &out).isOk());
+    const f: abi.Forward = .{ .mode = .batched_rows, .rows = 1, .tokens = .of(toks), .positions = .of(positions[0..ps.len]), .caches = .of(handles[0..ps.len]), .cache_ops = &cache_ops.ops };
+    if (group) |g| try glm.batched(kda_host.of(t.m), &cache_ops.ops, &f, &out, g) else try testing.expect(glm.table.forward(t.m, &f, &out).isOk());
     return .{ .ctx = out.logits.ctx };
 }
 
 fn expectBatched(t: *Twin(glm)) !void {
-    const N = fwd.MOE_DECODE_BATCH_MAX + 2;
+    const N = LEGACY_GROUP + 2;
     var ps: [N]Slot = undefined;
     var made: usize = 0;
     defer for (ps[0..made]) |*p| p.deinit();
@@ -310,7 +316,7 @@ fn expectBatched(t: *Twin(glm)) !void {
     for (0..3) |tick| {
         var toks: [N]u32 = undefined;
         for (&toks, 0..) |*tk, i| tk.* = @intCast((tick * 31 + i * 7 + 5) % fixture.glm.V);
-        const got = try pluginTick(t, &ps, &toks);
+        const got = try pluginTick(t, &ps, &toks, LEGACY_GROUP);
         defer _ = mlx.mlx_array_free(got);
         for (&ps) |*p| try settle(p, &.{got});
         for (&ps, 0..) |*p, i| {
@@ -465,7 +471,7 @@ test "glm5_next plugin: a batched tick over unevaluated prefill states equals on
     defer arena.deinit();
     const t = try Twin(glm).open(try fixture.glmFiles(arena.allocator(), 7), null);
     defer t.close();
-    const N = fwd.MOE_DECODE_BATCH_MAX + 2;
+    const N = LEGACY_GROUP + 2;
     var arms: [2][N]Slot = undefined;
     var made: [2]usize = .{ 0, 0 };
     defer for (&arms, made) |*arm, m| for (arm[0..m]) |*sl| sl.deinit();
@@ -487,8 +493,46 @@ test "glm5_next plugin: a batched tick over unevaluated prefill states equals on
             defer _ = mlx.mlx_array_free(l);
             if (lazy == 0) try settle(sl, &.{l});
         }
-        got[lazy] = try pluginTick(t, arm, &toks);
+        got[lazy] = try pluginTick(t, arm, &toks, null);
         try mlx.check(mlx.mlx_array_eval(got[lazy]));
+    }
+    try ops.expectBitEqual(got[1], got[0]);
+}
+
+// Bar: one forward over every slot's row decodes the legacy row groups' bits.
+test "glm5_next plugin: a batched tick in one forward equals its legacy row groups" {
+    try expectOneForwardEquals(LEGACY_GROUP);
+}
+
+// Bar: the projections a tick computes once for every row give each slot's one-row forward bits.
+test "glm5_next plugin: a batched tick in one forward equals one-row forwards" {
+    try expectOneForwardEquals(1);
+}
+
+fn expectOneForwardEquals(group: usize) !void {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const t = try Twin(glm).open(try fixture.glmFiles(arena.allocator(), 7), null);
+    defer t.close();
+    const N = LEGACY_GROUP + 2;
+    var arms: [2][N]Slot = undefined;
+    var made: [2]usize = .{ 0, 0 };
+    defer for (&arms, made) |*arm, m| for (arm[0..m]) |*sl| sl.deinit();
+    var got: [2]Array = .{ .{ .ctx = null }, .{ .ctx = null } };
+    defer freeAll(&got);
+    for (&arms, &made, 0..) |*arm, *m, one| {
+        for (arm, 0..) |*sl, i| {
+            try sl.init(t.layers());
+            m.* += 1;
+            var c: [2]Array = undefined;
+            freeAll(&.{try t.plugin(sl, .prefill, long_prompt[0 .. 3 + i], &c)});
+            freeAll(&c);
+        }
+        var toks: [N]u32 = undefined;
+        for (&toks, 0..) |*tk, i| tk.* = @intCast((i * 7 + 5) % fixture.glm.V);
+        got[one] = try pluginTick(t, arm, &toks, if (one == 1) null else group);
+        try mlx.check(mlx.mlx_array_eval(got[one]));
     }
     try ops.expectBitEqual(got[1], got[0]);
 }

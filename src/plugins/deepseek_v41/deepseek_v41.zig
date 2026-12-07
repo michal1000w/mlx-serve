@@ -3194,6 +3194,11 @@ pub const Shared = struct {
     /// A replaying chunk's last decoder layer on its last span: nothing but the chunk's logits reads its output rows,
     /// so its MoE routes the last row only (`moeLast`).
     last_row: bool = false,
+    /// A batch's projections made over every state's rows, this state's slice: the compressor's (`compProj`), the
+    /// indexer's queries before their rope `[L, heads * dim]` and its head weights.
+    comp_proj: A = none,
+    idx_q: A = none,
+    idx_w: A = none,
 };
 
 /// `x` normed attention input `[L, dim]` at positions [p0, p0 + L). With `pre` (the rows' projections,
@@ -3267,7 +3272,9 @@ fn compressed(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, qr: A, p0
     const ly = &m.layers[li];
     if (ly.ratio == 0) return .{ none, none };
     const clen = (p0 + dim(x, 0)) / ly.ratio;
-    if (ly.comp) |*cw| if (sh.floor == null and !sh.compressed) try compress(sc, m, st, li, cw, x, p0);
+    if (ly.comp) |*cw| if (sh.floor == null and !sh.compressed) {
+        if (sh.comp_proj.ctx != null) try compressFrom(sc, m, st, li, cw, sh.comp_proj, p0) else try compress(sc, m, st, li, cw, x, p0);
+    };
     if (ly.idx) |*iw| sh.topk = if (clen == 0) none else try indexer(sc, m, st, li, iw, x, qr, p0, sh);
     if (clen == 0 or sh.topk.ctx == null) return .{ none, sh.topk };
     return .{ try sc.keep(try st.layers[m.latest(li, Dsv41Model.isKvSource)].comp.?.view(clen, sc.s)), sh.topk };
@@ -3897,12 +3904,16 @@ pub fn denseF32x(sc: *Scope, m: *const Dsv41Model, l: *const Lin, x: A) !A {
 /// from the latent before rope when this layer owns them, then ropes the
 /// latent at its group's first position and stores it fp4-simulated.
 pub fn compress(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, cw: *const Comp, x: A, p0: usize) !void {
-    // Pooling runs in f32, weights included (the reference promotes them).
-    const proj = if (m.layers[li].ratio == 1) try cw.wkv.apply(sc, x) else if (cw.wgate) |*g| blk: {
-        const xf = try sc.astype(x, .float32);
-        break :blk try sc.concat(&.{ try cw.wkv.apply(sc, xf), try g.apply(sc, xf) }, -1);
-    } else try denseF32x(sc, m, &cw.wkv, try sc.astype(x, .float32));
-    return compressFrom(sc, m, st, li, cw, proj, p0);
+    return compressFrom(sc, m, st, li, cw, try compProj(sc, m, li, cw, x), p0);
+}
+
+/// The compressor's projection of the rows `x`, `compressFrom`'s `proj`. Pooling runs in f32, weights included (the
+/// reference promotes them).
+fn compProj(sc: *Scope, m: *Dsv41Model, li: usize, cw: *const Comp, x: A) !A {
+    if (m.layers[li].ratio == 1) return cw.wkv.apply(sc, x);
+    const xf = try sc.astype(x, .float32);
+    if (cw.wgate) |*g| return sc.concat(&.{ try cw.wkv.apply(sc, xf), try g.apply(sc, xf) }, -1);
+    return denseF32x(sc, m, &cw.wkv, xf);
 }
 
 /// `compressFrom` on the fused pool step (`decode/idx_score.zig`); false (nothing moved) where it declines.
@@ -4009,8 +4020,9 @@ pub fn topkRows(sc: *Scope, m: *const Dsv41Model, x: A, k: usize) !A {
 pub fn indexer(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, iw: *const Idx, x: A, qr: A, p0: usize, sh: *Shared) !A {
     const c = &m.cfg;
     const L = dim(x, 0);
-    const q = try ropeQat(sc, m, try sc.reshape(try iw.wq_b.apply(sc, qr), &.{ ci(L), ci(c.dsv4_index_n_heads), ci(c.dsv4_index_head_dim) }), m.rope_yarn.fwd, try sc.i(ci(p0)), 1.0, .fp4_ue8m0, .float32);
-    return indexerQ(sc, m, st, li, try rowLinear(sc, &iw.weights_proj, x), q, p0, sh);
+    const raw = if (sh.idx_q.ctx != null) sh.idx_q else try iw.wq_b.apply(sc, qr);
+    const q = try ropeQat(sc, m, try sc.reshape(raw, &.{ ci(L), ci(c.dsv4_index_n_heads), ci(c.dsv4_index_head_dim) }), m.rope_yarn.fwd, try sc.i(ci(p0)), 1.0, .fp4_ue8m0, .float32);
+    return indexerQ(sc, m, st, li, if (sh.idx_w.ctx != null) sh.idx_w else try rowLinear(sc, &iw.weights_proj, x), q, p0, sh);
 }
 /// the widest call the indexer's linears give the gemv twin, a verify's widest (5 drafts and the bonus
 /// row; the twin itself takes up to gemv_twin.zig's `max_rows`, its `served` table's launches measured at 2..6).
@@ -6455,6 +6467,19 @@ pub fn compiledAt(m: *const Dsv41Model, rows: usize) bool {
     return rows <= region_rows and m.regions.len > 0 and m.trace == null;
 }
 
+/// States one `extendBatched` advances: a batch past `region_rows` rows runs the regions' wide arms, compiled per
+/// width; a tensor split's peer takes `region_rows` at most.
+pub const batch_states = 128;
+
+fn batchStates(m: *const Dsv41Model) usize {
+    return if (m.tp != null) region_rows else batch_states;
+}
+
+/// `compiledAt` for a batched tick's rows: the regions over every state's rows at once.
+fn batchCompiledAt(m: *const Dsv41Model, rows: usize) bool {
+    return rows <= batchStates(m) and m.regions.len > 0 and m.trace == null;
+}
+
 fn compileRegions(m: *Dsv41Model) !void {
     m.regions = try m.gpa.alloc(LayerRegions, m.n_layers);
     for (m.regions, 0..) |*r, li| r.* = .{ .m = m, .li = li };
@@ -7323,7 +7348,7 @@ pub fn extendResumable(m: *Dsv41Model, gpa: std.mem.Allocator, ids: []const u32,
 /// rollback anchors, kept by `finishVerify`). Returns every row's `[R, V]` f32 logits, state by state (caller frees).
 pub fn extendBatched(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, chunks: []const []const u32, verify: bool) !A {
     const N = chunks.len;
-    if (N == 0 or N > region_rows or states.len != N or gens.len != N) return error.Dsv41BatchUnsupported;
+    if (N == 0 or N > batchStates(m) or states.len != N or gens.len != N) return error.Dsv41BatchUnsupported;
     for (states, 0..) |st, k| for (states[0..k]) |o| if (o == st) return error.Dsv41BatchUnsupported;
     if (agreed(states)) return extendBatchedUnder(m, gpa, states, gens, chunks, verify, states[0].ablation);
     // States under different ablations run one at a time, each under its own: the same rows' logits, state by state.
@@ -7357,7 +7382,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     defer m.ablation = ablation_was;
     const c = &m.cfg;
     const N = chunks.len;
-    if (N == 0 or N > region_rows or states.len != N or gens.len != N or m.pair != null or m.streamed != null) return error.Dsv41BatchUnsupported;
+    if (N == 0 or N > batchStates(m) or states.len != N or gens.len != N or m.pair != null or m.streamed != null) return error.Dsv41BatchUnsupported;
     const offs = try gpa.alloc(usize, N + 1);
     defer gpa.free(offs);
     offs[0] = 0;
@@ -7403,7 +7428,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     defer if (prefetch) |pf| pf.finish();
     if (m.engrams.len > 0 and m.hash != null) {
         const per_row = m.engrams.len * ncols;
-        var specs: [region_rows]engram.Prefetch.Spec = undefined;
+        var specs: [batch_states]engram.Prefetch.Spec = undefined;
         var widest: usize = 0;
         for (chunks, 0..) |ch, k| {
             specs[k] = .{ .at = k, .len = ch.len, .ids = eng_ids[offs[k] * per_row ..][0 .. ch.len * per_row] };
@@ -7485,7 +7510,7 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
     defer gpa.free(parts);
     for (parts, 0..) |*p, k| p.* = try spanIn(&sc, m, gpa, sp, li, k);
     if (m.tp != null and try batchedFused(&sc, m, states, sp, li, parts)) return;
-    if (li >= m.regions.len or !compiledAt(m, sp.L)) {
+    if (li >= m.regions.len or !batchCompiledAt(m, sp.L)) {
         // No compiled stretch at this width: each state's block alone.
         for (parts, states, 0..) |x, st, k| {
             var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k] };
@@ -7505,6 +7530,11 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
     // state's own.
     var q: [3]A = undefined; // query heads, window rows, query latents
     try runRegion(&sc, m, li, .q_rows, &.{a[3]}, &q);
+    // The compressor's and the indexer's projections too, where the layer has them.
+    const ly = &m.layers[li];
+    const comp_all = if (ly.comp) |*cw| try compProj(&sc, m, li, cw, a[3]) else none;
+    const iq_all = if (ly.idx) |*iw| try iw.wq_b.apply(&sc, q[2]) else none;
+    const iw_all = if (ly.idx) |*iw| try iw.weights_proj.apply(&sc, a[3]) else none;
     const heads = try gpa.alloc(A, N);
     defer gpa.free(heads);
     for (heads, states, 0..) |*o, st, k| {
@@ -7512,6 +7542,9 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
         defer ssc.deinit();
         const lo, const hi = sp.bounds(k);
         var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k] };
+        if (comp_all.ctx != null) sh.comp_proj = try ssc.slice(comp_all, 0, lo, hi);
+        if (iq_all.ctx != null) sh.idx_q = try ssc.slice(iq_all, 0, lo, hi);
+        if (iw_all.ctx != null) sh.idx_w = try ssc.slice(iw_all, 0, lo, hi);
         const rows: Proj = .{ .q = try ssc.slice(q[0], 0, lo, hi), .kv = try ssc.slice(q[1], 0, lo, hi), .qr = try ssc.slice(q[2], 0, lo, hi) };
         const pj = try ropeProj(&ssc, m, &m.layers[li], ropeFor(m, li).fwd, rows, try ssc.i(ci(st.n)));
         o.* = try sc.keep(ssc.out(try attentionHeads(&ssc, m, st, li, try ssc.slice(a[3], 0, lo, hi), st.n, &sh, pj)));

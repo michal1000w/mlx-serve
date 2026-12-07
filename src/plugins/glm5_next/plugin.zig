@@ -81,11 +81,11 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     const m = host.of(mp);
     if (!abi.declaresMode(m.caps, f.mode)) return Verdict.refuse(.unsupported, "glm5_next: forward mode not declared");
     const ops = f.cache_ops orelse return Verdict.refuse(.unsupported, "glm5_next: a forward without cache_ops");
-    trunk.bankPhase(m, if (f.mode == .batched_rows) @min(f.caches.len, fwd.MOE_DECODE_BATCH_MAX) else f.rows) catch |e| return Verdict.named(.failed, @errorName(e));
+    trunk.bankPhase(m, if (f.mode == .batched_rows) @min(f.caches.len, groupRows(m)) else f.rows) catch |e| return Verdict.named(.failed, @errorName(e));
     if (f.mode == .batched_rows) {
         if (f.rows != 1 or f.tokens.len != f.caches.len or f.positions.len != f.caches.len) return Verdict.refuse(.unsupported, "glm5_next: batched rows take one host token per slot");
         if (f.capture_layers.len > 0 or f.media.ctx != null) return Verdict.refuse(.unsupported, "glm5_next: no captures or media on batched rows");
-        batched(m, ops, f, out) catch |e| {
+        batched(m, ops, f, out, groupRows(m)) catch |e| {
             host.clear(out, 0);
             return Verdict.named(.failed, @errorName(e));
         };
@@ -95,11 +95,16 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     return if (v.isOk()) host.settleBank(m, f, out) else v;
 }
 
-/// N slots' next tokens in as few trunk forwards as the MoE row limit allows, each slot's token a row of one window:
-/// logits `[N, V]` and, when asked, the final-normed hidden `[N, H]`.
-fn batched(m: *host.Model, ops: *const abi.CacheOps, f: *const abi.Forward, out: *abi.ForwardOut) !void {
+/// Streamed experts go in groups the fused MoE serves whole, so up to 16 rows run the in-memory forward's widths.
+fn groupRows(m: *const host.Model) usize {
+    return if (m.experts != null or m.bank != null) @intCast(glm5.MOE_DECODE_MAX_ROWS) else fwd.BATCH_ROWS_MAX;
+}
+
+/// N slots' next tokens in trunk forwards of up to `group` rows, each slot's token a row of one window: logits
+/// `[N, V]` and, when asked, the final-normed hidden `[N, H]`.
+pub fn batched(m: *host.Model, ops: *const abi.CacheOps, f: *const abi.Forward, out: *abi.ForwardOut, group: usize) !void {
     const n = f.caches.len;
-    const groups = (n + fwd.MOE_DECODE_BATCH_MAX - 1) / fwd.MOE_DECODE_BATCH_MAX;
+    const groups = (n + group - 1) / group;
     const parts = try std.heap.c_allocator.alloc([2]Array, groups);
     defer std.heap.c_allocator.free(parts);
     var made: usize = 0;
@@ -107,8 +112,8 @@ fn batched(m: *host.Model, ops: *const abi.CacheOps, f: *const abi.Forward, out:
         _ = mlx.mlx_array_free(a);
     };
     var start: usize = 0;
-    while (start < n) : (start += fwd.MOE_DECODE_BATCH_MAX) {
-        const end = @min(n, start + fwd.MOE_DECODE_BATCH_MAX);
+    while (start < n) : (start += group) {
+        const end = @min(n, start + group);
         const ids = try host.hostIds(f.tokens.slice()[start..end]);
         defer _ = mlx.mlx_array_free(ids);
         const st: fwd.Step = .{

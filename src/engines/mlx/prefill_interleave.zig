@@ -56,10 +56,11 @@ pub fn companyStreak(streak: u8, has_company: bool) u8 {
 
 /// Spec modes that give way to the batched group once a slot has company: DSpark unless a slot it can share a
 /// group round with is among it (`dspark_company`), DFlash on a sparse target (its wide verify reads every expert
-/// the block routes to), PLD on CUDA. A dense DFlash slot yields only to a crowd (`crowd` others): below it the
-/// yielded slot ticks plain beside the MTP verify group instead of inside it, which costs everyone a forward.
+/// the block routes to), PLD on CUDA or a sparse target (a serial slot costs its company a forward a token). A dense
+/// DFlash slot yields only to a crowd (`crowd` others): below it the yielded slot ticks plain beside the MTP verify
+/// group instead of inside it, which costs everyone a forward.
 pub fn yieldsToCompany(mode: SpecTickMode, cuda: bool, sparse_target: bool, others: usize, crowd: usize, dspark_company: bool) bool {
-    return (mode == .dspark and !dspark_company) or (mode == .dflash and (sparse_target or others >= crowd)) or (mode == .pld and cuda);
+    return (mode == .dspark and !dspark_company) or (mode == .dflash and (sparse_target or others >= crowd)) or (mode == .pld and (cuda or sparse_target));
 }
 
 const Company = struct { others: usize = 0, dspark: bool = false };
@@ -596,7 +597,7 @@ pub fn invalidateDecodeClocks(slots: []const *Slot) void {
 /// prefilling slot is not in `decoding` yet, so the tick only advances OTHER
 /// requests' Generators — same-thread MLX, no reentrancy into this prefill.
 pub fn interleaveDecodeTick(sch: *Scheduler) u64 {
-    var buf: [32]*Slot = undefined;
+    var buf: [@import("batching/verdict.zig").MAX_BATCH_GROUP]*Slot = undefined;
     var n: usize = 0;
     sch.queue_mu.lockUncancelable(sch.io);
     for (sch.decoding.items) |s| {
@@ -1014,13 +1015,14 @@ test "companyStreak: only consecutive ticks with company count" {
     try testing.expectEqual(@as(u8, 0), companyStreak(1, false));
 }
 
-test "yieldsToCompany: DSpark and sparse-target DFlash everywhere, PLD only on CUDA" {
+test "yieldsToCompany: DSpark and sparse-target DFlash everywhere, PLD on CUDA or a sparse target" {
     try testing.expect(yieldsToCompany(.dspark, false, false, 1, 5, false));
     try testing.expect(yieldsToCompany(.dspark, true, true, 1, 5, false));
     try testing.expect(yieldsToCompany(.dflash, false, true, 1, 5, false));
     try testing.expect(yieldsToCompany(.dflash, true, true, 1, 5, false));
     try testing.expect(yieldsToCompany(.pld, true, false, 1, 5, false));
     try testing.expect(!yieldsToCompany(.pld, false, false, 1, 5, false));
+    try testing.expect(yieldsToCompany(.pld, false, true, 1, 5, false));
     for ([_]SpecTickMode{ .mtp, .drafter, .regular }) |m| try testing.expect(!yieldsToCompany(m, true, true, 9, 5, false));
 }
 

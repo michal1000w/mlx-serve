@@ -312,6 +312,94 @@ fn decodeRows(s: mlx.mlx_stream, proj: mlx.mlx_array, off_ga: c_int, off_fa: c_i
 }
 var decode_engaged = false;
 
+/// Slots one `decodeSlots` launch steps: each slot's conv and recurrent state in and out is its own buffer, and
+/// Metal binds at most 31.
+pub const SLOT_GROUP = 4;
+var slots_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+/// One token of each of `states.len` (2 to `SLOT_GROUP`) sequences in one launch: `proj` [1, G, W] holds row `g`
+/// of slot `g`, the result `y` [1, G, H*Dk] its output, `conv_out`/`state_out` its new states. Per slot the step
+/// is `decodeStep`'s, bit for bit. Null outside the one-row shapes `decodeStep` serves at 4- or 8-bit gates, or
+/// before that one-row launch has engaged on this GPU.
+pub fn decodeSlots(s: mlx.mlx_stream, proj: mlx.mlx_array, off_ga: c_int, off_fa: c_int, off_b: c_int, heads: c_int, conv_states: []const mlx.mlx_array, conv_w: mlx.mlx_array, a_log: mlx.mlx_array, dt_bias: mlx.mlx_array, states: []const mlx.mlx_array, norm_w: mlx.mlx_array, f_b: Low, g_b: Low, lower_bound: f32, norm_eps: f32, conv_out: []mlx.mlx_array, state_out: []mlx.mlx_array) !?mlx.mlx_array {
+    const g: c_int = @intCast(states.len);
+    if (g < 2 or g > SLOT_GROUP or conv_states.len != states.len) return null;
+    if (f_b.bits != 4 and f_b.bits != 8) return null;
+    // The one-row kernel has launched here at these gates: this one runs the same threadgroup.
+    if (decode_launchable[0][1][@intFromBool(f_b.bits == 8)] != true) return null;
+    const ps = mlx.getShape(proj);
+    const dt = mlx.mlx_array_dtype(proj);
+    if (ps.len != 3 or ps[0] != 1 or ps[1] != g or (dt != .bfloat16 and dt != .float16)) return null;
+    const qkv = heads * 128;
+    if (f_b.bits != g_b.bits or f_b.gs != g_b.gs or (f_b.gs != 32 and f_b.gs != 64 and f_b.gs != 128)) return null;
+    if (mlx.mlx_array_dtype(conv_w) != dt or mlx.mlx_array_dtype(norm_w) != dt or mlx.mlx_array_size(norm_w) != 128) return null;
+    if (mlx.mlx_array_dtype(a_log) != .float32 or mlx.mlx_array_dtype(dt_bias) != .float32) return null;
+    if (f_b.s.ctx == null or f_b.b.ctx == null or g_b.s.ctx == null or g_b.b.ctx == null) return null;
+    if (mlx.mlx_array_dtype(f_b.s) != dt or mlx.mlx_array_dtype(g_b.s) != dt) return null;
+    for (conv_states, states) |c, st| {
+        if (!std.mem.eql(c_int, mlx.getShape(c), &[_]c_int{ 1, 3, 3 * qkv }) or mlx.mlx_array_dtype(c) != dt) return null;
+        if (!std.mem.eql(c_int, mlx.getShape(st), &[_]c_int{ 1, heads, 128, 128 }) or mlx.mlx_array_dtype(st) != .float32) return null;
+    }
+    const gi: usize = @intCast(g);
+    const kern = slots_kernel orelse blk: {
+        const ins = [_][*:0]const u8{ "proj_all", "conv_w", "a_log", "dt_bias", "norm_w", "consts", "fb_w", "fb_s", "fb_b", "gb_w", "gb_s", "gb_b", "conv_state_0", "conv_state_1", "conv_state_2", "conv_state_3", "state_in_0", "state_in_1", "state_in_2", "state_in_3" };
+        const outs = [_][*:0]const u8{ "y_all", "state_seq", "conv_state_out_0", "conv_state_out_1", "conv_state_out_2", "conv_state_out_3", "state_out_0", "state_out_1", "state_out_2", "state_out_3" };
+        const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_string_free(iv);
+        const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+        defer _ = mlx.mlx_vector_string_free(ov);
+        const source = kernelSource("kernels/kda/kda_decode_slots.metal") ++ kernelSource("kernels/kda/kda_decode.metal");
+        const k = mlx.mlx_fast_metal_kernel_new("msv_kda_decode_slots", iv, ov, source, kernelSource("kernels/kda/qmv_header.metal"), true, false);
+        if (k.ctx == null) return error.MetalKernelCompileFailed;
+        slots_kernel = k;
+        break :blk k;
+    };
+    const cv = [5]f32{ 1.0 / @sqrt(128.0), 1e-6, norm_eps, lower_bound, 1.0 / 128.0 };
+    const consts = mlx.mlx_array_new_data(&cv, &[_]c_int{5}, 1, .float32);
+    defer _ = mlx.mlx_array_free(consts);
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, g, qkv }, 3, dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, 1, 1, 1 }, 4, .float32));
+    // A slot past `g` is never stepped: its inputs alias slot 0's and its outputs are one element.
+    for (0..SLOT_GROUP) |j| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, if (j < gi) &[_]c_int{ 1, 3, 3 * qkv } else &[_]c_int{ 1, 1, 1 }, 3, dt));
+    for (0..SLOT_GROUP) |j| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, if (j < gi) &[_]c_int{ 1, heads, 128, 128 } else &[_]c_int{ 1, 1, 1, 1 }, 4, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, decode_threads * heads, g, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, decode_threads, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    inline for (.{ .{ "TOK", 1 }, .{ "DK", 128 }, .{ "QKV", qkv }, .{ "PROJ_W", ps[2] }, .{ "OFF_FA", off_fa }, .{ "OFF_GA", off_ga }, .{ "OFF_B", off_b }, .{ "BITS", @as(c_int, @intCast(f_b.bits)) }, .{ "GS", @as(c_int, @intCast(f_b.gs)) }, .{ "CAP", 0 } }) |ta| {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, ta[0], ta[1]));
+    }
+    var inputs: [12 + 2 * SLOT_GROUP]mlx.mlx_array = undefined;
+    const fixed = [_]mlx.mlx_array{ proj, conv_w, a_log, dt_bias, norm_w, consts, f_b.w, f_b.s, f_b.b, g_b.w, g_b.s, g_b.b };
+    @memcpy(inputs[0..fixed.len], &fixed);
+    for (0..SLOT_GROUP) |j| {
+        inputs[fixed.len + j] = conv_states[if (j < gi) j else 0];
+        inputs[fixed.len + SLOT_GROUP + j] = states[if (j < gi) j else 0];
+    }
+    const iv = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
+    var y = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
+    var got: usize = 0;
+    errdefer for (0..got) |j| {
+        _ = mlx.mlx_array_free(conv_out[j]);
+        _ = mlx.mlx_array_free(state_out[j]);
+    };
+    for (0..gi) |j| {
+        conv_out[j] = mlx.mlx_array_new();
+        state_out[j] = mlx.mlx_array_new();
+        got += 1;
+        try mlx.check(mlx.mlx_vector_array_get(&conv_out[j], ov, 2 + j));
+        try mlx.check(mlx.mlx_vector_array_get(&state_out[j], ov, 2 + SLOT_GROUP + j));
+    }
+    return y;
+}
+
 // ── tests ──────────────────────────────────────────────────────────────
 
 const testing = std.testing;
@@ -575,6 +663,65 @@ fn kdaRowsCase(rows: c_int) !void {
         }
         try testing.expect(try mk.equal(multi.conv_state, conv, s));
         try testing.expect(try mk.equal(multi.state, st, s));
+        if (rows <= SLOT_GROUP) try expectSlotsEqualSteps(s, proj, off_ga, off_fa, off_b, heads, conv0, conv_w, a_log, dt_bias, state0, norm_w, f_b, g_b);
+    }
+}
+
+fn arraysEqual(a: mlx.mlx_array, b: mlx.mlx_array, st: mlx.mlx_stream) !bool {
+    var e = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(e);
+    try mlx.check(mlx.mlx_array_equal(&e, a, b, false, st));
+    try mlx.check(mlx.mlx_array_eval(e));
+    var same = false;
+    try mlx.check(mlx.mlx_array_item_bool(&same, e));
+    return same;
+}
+
+/// `decodeSlots` over the rows of `proj` as that many sequences, each from its own scaled conv and state, equals
+/// each sequence's one-row `decodeStep` bit for bit.
+fn expectSlotsEqualSteps(s: mlx.mlx_stream, proj: mlx.mlx_array, off_ga: c_int, off_fa: c_int, off_b: c_int, heads: c_int, conv0: mlx.mlx_array, conv_w: mlx.mlx_array, a_log: mlx.mlx_array, dt_bias: mlx.mlx_array, state0: mlx.mlx_array, norm_w: mlx.mlx_array, f_b: Low, g_b: Low) !void {
+    const ps = mlx.getShape(proj);
+    const g: usize = @intCast(ps[1]);
+    var convs: [SLOT_GROUP]mlx.mlx_array = undefined;
+    var states: [SLOT_GROUP]mlx.mlx_array = undefined;
+    defer for (convs[0..g], states[0..g]) |c, st| {
+        _ = mlx.mlx_array_free(c);
+        _ = mlx.mlx_array_free(st);
+    };
+    for (0..g) |j| {
+        const k = mlx.mlx_array_new_float(1.0 + 0.25 * @as(f32, @floatFromInt(j)));
+        defer _ = mlx.mlx_array_free(k);
+        var c = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(c);
+        try mlx.check(mlx.mlx_multiply(&c, conv0, k, s));
+        convs[j] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_astype(&convs[j], c, mlx.mlx_array_dtype(conv0), s));
+        states[j] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_multiply(&states[j], state0, k, s));
+    }
+    var conv_out: [SLOT_GROUP]mlx.mlx_array = undefined;
+    var state_out: [SLOT_GROUP]mlx.mlx_array = undefined;
+    const y = (try decodeSlots(s, proj, off_ga, off_fa, off_b, heads, convs[0..g], conv_w, a_log, dt_bias, states[0..g], norm_w, f_b, g_b, -5.0, 1e-6, conv_out[0..g], state_out[0..g])) orelse return error.Declined;
+    defer _ = mlx.mlx_array_free(y);
+    defer for (conv_out[0..g], state_out[0..g]) |c, st| {
+        _ = mlx.mlx_array_free(c);
+        _ = mlx.mlx_array_free(st);
+    };
+    for (0..g) |j| {
+        const ji: c_int = @intCast(j);
+        var p1 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(p1);
+        try mlx.check(mlx.mlx_slice(&p1, proj, &[_]c_int{ 0, ji, 0 }, 3, &[_]c_int{ 1, ji + 1, ps[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        const one = (try decodeStep(s, p1, off_ga, off_fa, off_b, heads, convs[j], conv_w, a_log, dt_bias, states[j], norm_w, f_b, g_b, -5.0, 1e-6, false)) orelse return error.Declined;
+        defer inline for (.{ one.y, one.conv_state, one.state }) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        var y_row = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(y_row);
+        try mlx.check(mlx.mlx_slice(&y_row, y, &[_]c_int{ 0, ji, 0 }, 3, &[_]c_int{ 1, ji + 1, heads * 128 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        try testing.expect(try arraysEqual(y_row, one.y, s));
+        try testing.expect(try arraysEqual(conv_out[j], one.conv_state, s));
+        try testing.expect(try arraysEqual(state_out[j], one.state, s));
     }
 }
 

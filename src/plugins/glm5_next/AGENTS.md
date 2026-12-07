@@ -31,9 +31,11 @@ Ling 3.0 (`plugins/bailing_hybrid`) run on the KDA-hybrid base, `sdk/bases/kda_h
   `route_scale`.
 - Forward (`table_forward.zig`): the [B,S,4,D] stream through KDA / DSA sublayers inside mHC; KV and recurrent state
   only through `CacheOps` (`slots.kda` writes conv, ssm and a verify's per-row capture back); positions from
-  `Forward.positions`; captures = the stream MEAN; batched rows in groups of 8 (`MOE_DECODE_BATCH_MAX`), each slot's
-  KDA and DSA by its own call; with streamed experts each group is evaluated before the next fetches (its misses
-  rewrite the slot rows the group's last layer reads).
+  `Forward.positions`; captures = the stream MEAN; a batched tick is one forward of up to `BATCH_ROWS_MAX` rows: the KDA and
+  DSA projections run once over every row, each slot's DSA cache and attention by its own call, the KDA step four
+  slots a launch (`kda_recurrence.decodeSlots`); the MoE takes its fused kernel up to 16 rows and the block's
+  gathered kernels past it. With streamed experts rows go in groups of 16 (the fused MoE's width, so a 16-row batch is the in-memory forward), each evaluated before the next fetches (its
+  misses rewrite the slot rows the group's last layer reads).
 - Spec: `trunk_weight` (embedding table and head, both KDA hybrids); `SpecHooks.head` = `head.zig`, the `mtp.0` layer
   read with the trunk and made resident by `load`, its block over the head's one-layer cache at the cache's OWN length (`CacheOps.len`),
   never the trunk position. DFlash: captures through `Forward.capture_layers`; the policy stays engine-side.

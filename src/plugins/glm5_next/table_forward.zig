@@ -43,8 +43,9 @@ fn headMm(m: *const Model, x: Array, q: *const trunk.Linear, transpose: bool) !A
     return out;
 }
 
-/// The rows a batched tick carries per trunk forward (the MoE decode kernels' row limit).
-pub const MOE_DECODE_BATCH_MAX = 8;
+/// The rows a batched tick carries per trunk forward, so that many slots share one read of every weight; the MoE takes
+/// its one-kernel decode up to `glm5.MOE_DECODE_MAX_ROWS` rows and the block's gathered kernels past it.
+pub const BATCH_ROWS_MAX = 128;
 
 /// One forward's inputs beyond the token ids.
 pub const Step = struct {
@@ -182,18 +183,24 @@ fn branchSlots(m: *Model, sl: Slots, normed: Array, lw: *const Layer, attn: bool
         .kda => |*la| return kdaSlots(m, sl, normed, la, @intCast(li)),
         .mla => return error.GlmLayerIsMla,
         .dsa => |*d| {
-            var rows: [MOE_DECODE_BATCH_MAX]Array = undefined;
+            var rows: [BATCH_ROWS_MAX]Array = undefined;
             var built: usize = 0;
             defer for (rows[0..built]) |r| {
                 _ = mlx.mlx_array_free(r);
             };
+            var all = try dsaProject(m, normed, d, 1, @intCast(sl.len()));
+            defer all.deinit();
             for (0..sl.len()) |i| {
-                const row = try axisView(m.s, normed, 1, i);
-                defer _ = mlx.mlx_array_free(row);
-                rows[i] = try dsaAttn(m, sl, i, row, d, @intCast(li), 1, 1);
+                const x_row = try contiguousRow(normed, 1, i, m.s);
+                defer _ = mlx.mlx_array_free(x_row);
+                var p = try all.row(i, m.s);
+                defer p.deinit();
+                rows[i] = try dsaCore(m, sl, i, x_row, &p, d, @intCast(li), 1, 1);
                 built += 1;
             }
-            return concatAxis1(m.s, rows[0..sl.len()]);
+            const heads = try concatAxis1(m.s, rows[0..sl.len()]);
+            defer _ = mlx.mlx_array_free(heads);
+            return m.mm(&d.o, heads);
         },
     }
 }
@@ -203,7 +210,7 @@ fn branchSlots(m: *Model, sl: Slots, normed: Array, lw: *const Layer, attn: bool
 fn kdaSlots(m: *Model, sl: Slots, x: Array, la: *const trunk.Kda, layer: u32) !Array {
     const cfg = m.c;
     const heads: c_int = @intCast(cfg.linear_num_value_heads);
-    var rows: [MOE_DECODE_BATCH_MAX]Array = undefined;
+    var rows: [BATCH_ROWS_MAX]Array = undefined;
     var built: usize = 0;
     defer for (rows[0..built]) |r| {
         _ = mlx.mlx_array_free(r);
@@ -220,7 +227,17 @@ fn kdaSlots(m: *Model, sl: Slots, x: Array, la: *const trunk.Kda, layer: u32) !A
         const w = la.in.widths;
         const fb = kda.low(m, &la.a2);
         const gb = kda.low(m, &la.z2);
-        for (0..sl.len()) |i| {
+        var i: usize = 0;
+        while (i < sl.len()) {
+            const g = @min(kda_recurrence.SLOT_GROUP, sl.len() - i);
+            if (g > 1) {
+                if (try kdaGroup(m, sl, all, la, layer, i, g, fb, gb)) |y| {
+                    rows[built] = y;
+                    built += 1;
+                    i += g;
+                    continue;
+                }
+            }
             const proj = try axisView(m.s, all, 1, i);
             defer _ = mlx.mlx_array_free(proj);
             const r = (try kda_recurrence.decodeStep(m.s, proj, w[0], w[0] + w[1], w[0] + w[1] + w[2], heads, sl.state(i, layer, .conv), la.conv_w, la.a_log_h, la.dt_f32, sl.state(i, layer, .ssm), la.norm_w, fb, gb, cfg.kda_gate_lower_bound, cfg.rms_norm_eps, false)) orelse if (i == 0) break :joined_path else return error.GlmBatchedKdaDeclined;
@@ -228,10 +245,11 @@ fn kdaSlots(m: *Model, sl: Slots, x: Array, la: *const trunk.Kda, layer: u32) !A
             defer _ = mlx.mlx_array_free(r.state);
             try sl.setState(i, layer, .conv, r.conv_state);
             try sl.setState(i, layer, .ssm, r.state);
-            rows[i] = r.y;
+            rows[built] = r.y;
             built += 1;
+            i += 1;
         }
-        const y = try concatAxis1(m.s, rows[0..sl.len()]);
+        const y = try concatAxis1(m.s, rows[0..built]);
         defer _ = mlx.mlx_array_free(y);
         return m.mm(&la.out, y);
     }
@@ -244,38 +262,107 @@ fn kdaSlots(m: *Model, sl: Slots, x: Array, la: *const trunk.Kda, layer: u32) !A
     return concatAxis1(m.s, rows[0..sl.len()]);
 }
 
+/// Slots `first..first+g` of a joined KDA projection `all` stepped in one launch, their states written back:
+/// `[1, g, H*Dk]`, or null where the launch declines (the caller steps them one by one).
+fn kdaGroup(m: *Model, sl: Slots, all: Array, la: *const trunk.Kda, layer: u32, first: usize, g: usize, fb: kda_recurrence.Low, gb: kda_recurrence.Low) !?Array {
+    const w = la.in.widths;
+    var convs: [kda_recurrence.SLOT_GROUP]Array = undefined;
+    var states: [kda_recurrence.SLOT_GROUP]Array = undefined;
+    for (0..g) |j| {
+        convs[j] = sl.state(first + j, layer, .conv);
+        states[j] = sl.state(first + j, layer, .ssm);
+    }
+    const sh = mlx.getShape(all);
+    var proj = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(proj);
+    const lo: c_int = @intCast(first);
+    try mlx.check(mlx.mlx_slice(&proj, all, &[_]c_int{ 0, lo, 0 }, 3, &[_]c_int{ 1, lo + @as(c_int, @intCast(g)), sh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, m.s));
+    var conv_out: [kda_recurrence.SLOT_GROUP]Array = undefined;
+    var state_out: [kda_recurrence.SLOT_GROUP]Array = undefined;
+    const y = (try kda_recurrence.decodeSlots(m.s, proj, w[0], w[0] + w[1], w[0] + w[1] + w[2], @intCast(m.c.linear_num_value_heads), convs[0..g], la.conv_w, la.a_log_h, la.dt_f32, states[0..g], la.norm_w, fb, gb, m.c.kda_gate_lower_bound, m.c.rms_norm_eps, conv_out[0..g], state_out[0..g])) orelse return null;
+    errdefer _ = mlx.mlx_array_free(y);
+    defer for (0..g) |j| {
+        _ = mlx.mlx_array_free(conv_out[j]);
+        _ = mlx.mlx_array_free(state_out[j]);
+    };
+    for (0..g) |j| {
+        try sl.setState(first + j, layer, .conv, conv_out[j]);
+        try sl.setState(first + j, layer, .ssm, state_out[j]);
+    }
+    return y;
+}
+
 /// DeepSeek sparse attention on slot `i`. The cache holds, per token, the latent (`k`) and the indexer's key and
 /// pool gate (`v`). Queries attend in the latent (absorbed MLA) over the tokens the indexer picks; when every query
 /// picks every earlier token the attention is plain causal and prefill runs it on lifted keys.
 pub fn dsaAttn(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trunk.Dsa, layer: u32, batch: c_int, seq_len: c_int) !Array {
+    var p = try dsaProject(m, x, d, batch, seq_len);
+    defer p.deinit();
+    const of = try dsaCore(m, sl, slot, x, &p, d, layer, batch, seq_len);
+    defer _ = mlx.mlx_array_free(of);
+    return m.mm(&d.o, of);
+}
+
+/// What DSA computes from its input rows alone, before any slot's cache: row `i` of each reads input row `i` only.
+const DsaProj = struct {
+    q_resid: Array, // [B, S, q_lora]
+    qh: Array, // [B, H, S, hd]
+    lat4: Array, // [B, 1, S, r]
+    idx_new: Array, // [B, 1, S, 2 * ihd]
+
+    fn deinit(p: *DsaProj) void {
+        inline for (.{ p.q_resid, p.qh, p.lat4, p.idx_new }) |a| _ = mlx.mlx_array_free(a);
+    }
+
+    /// Row `i` of every array (batch 1), each a contiguous copy: strided views of a joint projection fed to the
+    /// pooled-keys kernel once corrupted it.
+    fn row(p: *const DsaProj, i: usize, s: mlx.mlx_stream) !DsaProj {
+        const q_resid = try contiguousRow(p.q_resid, 1, i, s);
+        errdefer _ = mlx.mlx_array_free(q_resid);
+        const qh = try contiguousRow(p.qh, 2, i, s);
+        errdefer _ = mlx.mlx_array_free(qh);
+        const lat4 = try contiguousRow(p.lat4, 2, i, s);
+        errdefer _ = mlx.mlx_array_free(lat4);
+        return .{ .q_resid = q_resid, .qh = qh, .lat4 = lat4, .idx_new = try contiguousRow(p.idx_new, 2, i, s) };
+    }
+};
+
+fn contiguousRow(a: Array, axis: usize, i: usize, s: mlx.mlx_stream) !Array {
+    const v = try axisView(s, a, axis, i);
+    defer _ = mlx.mlx_array_free(v);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_contiguous(&out, v, false, s));
+    return out;
+}
+
+fn dsaProject(m: *const Model, x: Array, d: *const trunk.Dsa, batch: c_int, seq_len: c_int) !DsaProj {
     const cfg = m.c;
     const s = m.s;
-    const offset: usize = sl.positions[slot];
     const heads: c_int = @intCast(cfg.num_attention_heads);
     const hd: c_int = @intCast(cfg.dsa_head_dim);
     const r: c_int = @intCast(cfg.dsa_kv_lora_rank);
     const ihd: c_int = @intCast(cfg.dsa_index_head_dim);
-    const ih: c_int = @intCast(cfg.dsa_index_heads);
 
     const q_a = try m.mm(&d.q_a, x);
     defer _ = mlx.mlx_array_free(q_a);
     const kv_a = try m.mm(&d.kv_a, x);
     defer _ = mlx.mlx_array_free(kv_a);
     const q_resid = try m.rmsNorm(q_a, d.q_a_norm);
-    defer _ = mlx.mlx_array_free(q_resid);
+    errdefer _ = mlx.mlx_array_free(q_resid);
     const q_flat = try m.mm(&d.q_b, q_resid);
     defer _ = mlx.mlx_array_free(q_flat);
     var q4 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(q4);
     try mlx.check(mlx.mlx_reshape(&q4, q_flat, &[_]c_int{ batch, seq_len, heads, hd }, 4, s));
     var qh = mlx.mlx_array_new(); // [B, H, S, hd]
-    defer _ = mlx.mlx_array_free(qh);
+    errdefer _ = mlx.mlx_array_free(qh);
     try mlx.check(mlx.mlx_transpose_axes(&qh, q4, &[_]c_int{ 0, 2, 1, 3 }, 4, s));
 
     const lat = try m.rmsNorm(kv_a, d.kv_a_norm);
     defer _ = mlx.mlx_array_free(lat);
     var lat4 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(lat4);
+    errdefer _ = mlx.mlx_array_free(lat4);
     try mlx.check(mlx.mlx_reshape(&lat4, lat, &[_]c_int{ batch, 1, seq_len, r }, 4, s));
 
     // Indexer key (LayerNorm) and pool gate (f32 projection, stored in the key's dtype).
@@ -294,7 +381,7 @@ pub fn dsaAttn(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trun
     defer _ = mlx.mlx_array_free(gate_c);
     try mlx.check(mlx.mlx_astype(&gate_c, gate, mlx.mlx_array_dtype(ikn), s));
     var idx_new = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(idx_new);
+    errdefer _ = mlx.mlx_array_free(idx_new);
     {
         const parts = [_]Array{ ikn, gate_c };
         const vec = mlx.mlx_vector_array_new_data(&parts, 2);
@@ -304,6 +391,25 @@ pub fn dsaAttn(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trun
         try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, -1, s));
         try mlx.check(mlx.mlx_reshape(&idx_new, cat, &[_]c_int{ batch, 1, seq_len, 2 * ihd }, 4, s));
     }
+
+    return .{ .q_resid = q_resid, .qh = qh, .lat4 = lat4, .idx_new = idx_new };
+}
+
+/// Slot `slot`'s DSA over its projected rows `p`: cache append, indexer, attention. Returns the heads' output
+/// `[B, S, H * hd]` before the output projection.
+fn dsaCore(m: *const Model, sl: Slots, slot: usize, x: Array, p: *const DsaProj, d: *const trunk.Dsa, layer: u32, batch: c_int, seq_len: c_int) !Array {
+    const cfg = m.c;
+    const s = m.s;
+    const offset: usize = sl.positions[slot];
+    const heads: c_int = @intCast(cfg.num_attention_heads);
+    const hd: c_int = @intCast(cfg.dsa_head_dim);
+    const r: c_int = @intCast(cfg.dsa_kv_lora_rank);
+    const ihd: c_int = @intCast(cfg.dsa_index_head_dim);
+    const ih: c_int = @intCast(cfg.dsa_index_heads);
+    const q_resid = p.q_resid;
+    const qh = p.qh;
+    const lat4 = p.lat4;
+    const idx_new = p.idx_new;
 
     // A row that completes a pool stores the pool's key (`glm5.withPooledKeys`).
     const idx_rows = blk: {
@@ -448,9 +554,7 @@ pub fn dsaAttn(m: *const Model, sl: Slots, slot: usize, x: Array, d: *const trun
     var flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(flat);
     try mlx.check(mlx.mlx_reshape(&flat, ot, &[_]c_int{ batch, seq_len, heads * hd }, 3, s));
-    const of = try glm5.withDependency(flat, view.v);
-    defer _ = mlx.mlx_array_free(of);
-    return m.mm(&d.o, of);
+    return glm5.withDependency(flat, view.v);
 }
 
 /// `a` from index `from` on along `axis`, a new reference.
