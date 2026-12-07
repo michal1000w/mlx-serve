@@ -1917,3 +1917,11 @@ Metal's ~5 s watchdog kills the buffer and Metal then ignores the process. Fix: 
 (`patches/mlx-gpu-waits-for-reads.patch`): before it encodes GPU work, `eval` waits on the host for the reads it has
 issued, so no command buffer waits on a disk. Reads stay lazy and parallel, decode issues none. Guard: `a GPU op on a
 tensor read slower than Metal's ~5 s watchdog waits for the read on the host` (`-Dslow-tests`).
+
+### An agent fleet prefilled its shared prompt once per agent
+Defect: agents sending one long system prompt plus their own turn at once waited minutes for a first token on
+Qwen4, while inferd answered them in seconds. Cause: the hot cache commits an entry only when a request finishes and each slot looks
+it up at its own prefill start, so every sibling in flight prefilled the whole shared prompt; a 4.4k prompt is one
+chunk, so its only checkpoint sat at the prompt end and later agents missed it too ("hybrid miss"). Fix: the Fusion
+engine cuts the first sibling's prefill where the shared part ends and commits that prefix at once as a branch entry
+the others restore (`fusion_branch.zig`, `commitBranch`). Guard: `tests/test_fusion_fanout.sh`, the `fusion` unit tests.

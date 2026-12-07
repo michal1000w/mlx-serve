@@ -6,6 +6,8 @@ const mtp_acceptance = @import("../../../sdk/spec/mtp_acceptance.zig");
 const dflash_policy = @import("../spec/dflash/policy.zig");
 const ForwardCtx = transformer_mod.ForwardCtx;
 const SSMCheckpoint = transformer_mod.SSMCheckpoint;
+const SSMCacheEntry = transformer_mod.SSMCacheEntry;
+const MtpCacheRef = @import("../spec/mtp_head_ref.zig").MtpCacheRef;
 const DrafterModel = drafter_mod.DrafterModel;
 const dflash_mod = @import("../spec/dflash/dflash.zig");
 const DflashModel = dflash_mod.DflashModel;
@@ -235,6 +237,10 @@ pub const InitOptions = struct {
     prefill_rows: ?*@import("../batched/prefill_rows.zig").Group = null,
     /// SSD-first write-through (qwen4_exp only; see `WriteThroughHook`).
     write_through_hook: ?WriteThroughHook = null,
+    /// Fusion (`engines/mlx/fusion.zig`): the absolute position where this prompt's prefix shared with a sibling
+    /// ends. The chunk loop ends a chunk there, checkpoints it and hands it to `branch_hook`.
+    branch_cut: ?usize = null,
+    branch_hook: ?BranchHook = null,
     /// The per-chunk prefill width, asked at every chunk boundary after that chunk's
     /// `mlx_clear_cache` and before the interleave tick. Null keeps the admitted width.
     /// Presence is NOT the arch gate (`serve` installs it process-wide); read `adaptive_chunk_width`.
@@ -254,6 +260,22 @@ pub const InterleaveHook = struct {
 pub const WriteThroughHook = struct {
     ctx: *anyopaque,
     call: *const fn (ctx: *anyopaque, abs_kv_pos: usize, cps: []const SSMCheckpoint) void,
+};
+
+/// Fusion's cut, as the chunk loop hands it to `BranchHook`: the absolute position, the checkpoints so far (the
+/// newest at `abs_pos`), the live recurrent state and the MTP history the prefill has built (`mtp_base` its row 0).
+pub const BranchAt = struct {
+    abs_pos: usize,
+    cps: []const SSMCheckpoint,
+    live: ?[]const SSMCacheEntry,
+    mtp: ?*MtpCacheRef,
+    mtp_base: usize,
+};
+
+/// Fusion: called once, when the chunk loop has evaluated the prompt up to `branch_cut`.
+pub const BranchHook = struct {
+    ctx: *anyopaque,
+    call: *const fn (ctx: *anyopaque, at: BranchAt) void,
 };
 
 /// Returns the width the next chunk should run at (`cur` unchanged = no change).

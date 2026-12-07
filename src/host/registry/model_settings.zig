@@ -15,7 +15,8 @@ const gguf_files = @import("../../sdk/quant/gguf/files.zig");
 
 /// What can serve a model; the per-model `engine` setting (Model Settings' engine picker) and each
 /// `/v1/models` row's `engines` use these names. No setting leaves the choice to the server.
-pub const Engine = enum { mlx, ane, ds4, llama };
+/// `fusion`: the MLX engine with agent-fleet prefix scheduling (`engines/mlx/fusion.zig`).
+pub const Engine = enum { mlx, ane, ds4, llama, fusion };
 
 pub const Override = struct {
     ctx_size: ?u32 = null,
@@ -55,7 +56,7 @@ pub const Override = struct {
     pub fn aneChoice(o: Override) ?bool {
         return switch (o.engine orelse return o.ane) {
             .ane => true,
-            .mlx => false,
+            .mlx, .fusion => false,
             .ds4, .llama => o.ane,
         };
     }
@@ -65,8 +66,13 @@ pub const Override = struct {
         return switch (o.engine orelse return null) {
             .ds4 => .ds4,
             .llama => .llama,
-            .mlx, .ane => null,
+            .mlx, .ane, .fusion => null,
         };
+    }
+
+    /// The model asks for the Fusion engine (served on MLX where its arch supports it).
+    pub fn fusionChoice(o: Override) bool {
+        return o.engine == .fusion;
     }
 
     pub fn deinit(o: *Override, alloc: std.mem.Allocator) void {
@@ -731,6 +737,19 @@ test "model_settings: engine names an engine; it outranks the ane switch and for
     try std.testing.expect(s.lookup(t, "/m/e").isEmpty());
     try std.testing.expect(s.lookup(t, "/m/f").isEmpty());
     try std.testing.expectEqual(@as(?bool, true), s.lookup(t, "/m/g").aneChoice());
+}
+
+test "model_settings: engine fusion runs on the GPU, outranks the ane switch and forces no GGUF engine" {
+    var s = try parse(std.testing.allocator,
+        \\{"/m/a": {"engine": "fusion", "ane": true}, "/m/b": {"engine": "mlx"}}
+    );
+    defer s.deinit();
+    const t = std.testing.allocator;
+    const a = s.lookup(t, "/m/a");
+    try std.testing.expect(a.fusionChoice());
+    try std.testing.expectEqual(@as(?bool, false), a.aneChoice());
+    try std.testing.expectEqual(@as(?engine_pick.Engine, null), a.ggufEngine());
+    try std.testing.expect(!s.lookup(t, "/m/b").fusionChoice());
 }
 
 test "model_settings: int8_prefill is a boolean, anything else is unset" {

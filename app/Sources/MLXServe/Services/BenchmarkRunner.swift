@@ -44,13 +44,18 @@ final class BenchmarkRunner: ObservableObject {
     init(api: APIClient = APIClient()) { self.api = api }
 
     private var cancelRequested = false
+    /// The concurrent round in flight: Stop cancels its streams rather than
+    /// waiting out 32 of them.
+    private var roundTask: Task<[BenchmarkStreamSample], Error>?
 
-    /// Stop after the request in flight. Completed rungs are kept; the
-    /// drift check is skipped because a cut ladder has no "end".
+    /// Stop after the request in flight (a concurrent round stops at once).
+    /// Completed rungs are kept; the drift check is skipped because a cut
+    /// ladder has no "end".
     func cancel() {
         guard case .stopping = phase else {
             cancelRequested = true
             phase = .stopping
+            roundTask?.cancel()
             return
         }
     }
@@ -63,7 +68,10 @@ final class BenchmarkRunner: ObservableObject {
         modelId: String,
         port: UInt16,
         note: String? = nil,
-        hardware: BenchmarkHardware = SystemMetrics.benchmarkHardware()
+        hardware: BenchmarkHardware = SystemMetrics.benchmarkHardware(),
+        agents: Int = 1,
+        sharedPrefix: Bool = false,
+        engine: String? = nil
     ) async -> [BenchmarkResult] {
         let sessionId = UUID().uuidString
         let tag = String(UInt64(Date().timeIntervalSince1970 * 1000), radix: 36)
@@ -74,8 +82,10 @@ final class BenchmarkRunner: ObservableObject {
         cancelRequested = false
         // 1 calibration + per rung: 1 warmup + runs × (coding + counting),
         // + the first rung's runs again at the end for the drift check.
+        // Several agents: one step per concurrent round, no counting, no drift.
         progress = Progress(completed: 0,
-                            total: 1 + ladder.reduce(0) { $0 + $1.warmups + $1.runs * 2 }
+                            total: agents > 1 ? 1 + ladder.reduce(0) { $0 + $1.warmups + $1.runs }
+                                : 1 + ladder.reduce(0) { $0 + $1.warmups + $1.runs * 2 }
                                 + (ladder.first?.runs ?? 0))
 
         let props = (try? await api.fetchPropsRaw(port: port, model: modelId)) ?? [:]
@@ -105,9 +115,38 @@ final class BenchmarkRunner: ObservableObject {
 
         rungs: for rung in ladder {
             if cancelRequested { break }
+            let shared = agents > 1 && sharedPrefix
             let fillerBytes = BenchmarkCorpus.fillerBytesFor(
-                target: rung.targetTokens, fits: fits, fixedChars: BenchmarkCorpus.rungFixedChars)
+                target: rung.targetTokens, fits: fits,
+                fixedChars: shared ? BenchmarkSharedPrefix.fixedChars : BenchmarkCorpus.rungFixedChars)
             let archive = BenchmarkCorpus.buildCodeContextWithConstant(bytes: fillerBytes)
+
+            if agents > 1 {
+                do {
+                    guard let row = try await concurrentRung(
+                        rung, agents: agents, sharedPrefix: shared, archive: archive, tag: tag, seq: &seq,
+                        model: modelId, port: port)
+                    else { break rungs }
+                    // A shared rung's count carries the agent tail; calibration alone sizes those.
+                    if !shared, row.promptTokens > 0 { fits.append(.init(bytes: fillerBytes, tokens: row.promptTokens)) }
+                    var stamped = row
+                    stamped.sessionId = sessionId
+                    stamped.engineVersion = engineVersion
+                    stamped.hardware = hardware
+                    stamped.settings = settings
+                    stamped.isLossy = BenchmarkSettings.isLossy(settings)
+                    stamped.note = note
+                    stamped.engine = engine
+                    if stamped.isPublishable {
+                        results.append(stamped)
+                        completedRungs = results
+                    }
+                } catch {
+                    if !cancelRequested { failure = error.localizedDescription }
+                    break rungs
+                }
+                continue
+            }
 
             for _ in 0..<rung.warmups {
                 if cancelRequested { break rungs }
@@ -168,7 +207,7 @@ final class BenchmarkRunner: ObservableObject {
 
             if promptTokens > 0 { fits.append(.init(bytes: fillerBytes, tokens: promptTokens)) }
 
-            let row = BenchmarkResult(
+            var row = BenchmarkResult(
                 sessionId: sessionId,
                 suiteId: rung.id,
                 modelId: modelId,
@@ -187,6 +226,7 @@ final class BenchmarkRunner: ObservableObject {
                 settings: settings,
                 note: note
             )
+            row.engine = engine
             // A rung whose every coding run was discarded measured nothing.
             if row.isPublishable {
                 results.append(row)
@@ -224,6 +264,82 @@ final class BenchmarkRunner: ObservableObject {
 
         phase = failure.map { .failed($0) } ?? (cancelRequested ? .cancelled : .done)
         return results
+    }
+
+    /// One rung with `agents` streams fired together per run. Unshared, every
+    /// stream gets its own seq, so no stream rides another's prefix, and a round
+    /// with any cache-served stream is discarded whole: its wall clock measured
+    /// a lookup. Shared, the round's agents share the archive and reuse is the
+    /// measurement. nil = cancelled.
+    private func concurrentRung(
+        _ rung: BenchmarkSuite, agents: Int, sharedPrefix: Bool, archive: String, tag: String, seq: inout Int,
+        model: String, port: UInt16
+    ) async throws -> BenchmarkResult? {
+        func round() async throws -> [BenchmarkStreamSample] {
+            let prompts = (0..<agents).map { i in
+                sharedPrefix
+                    ? BenchmarkSharedPrefix.prompt(archive: archive, tag: tag, round: seq + 1, agent: i,
+                                                   instruction: BenchmarkCorpus.codeInstruction)
+                    : BenchmarkCorpus.prompt(archive: archive, tag: tag, seq: seq + 1 + i,
+                                             instruction: BenchmarkCorpus.codeInstruction)
+            }
+            seq += agents
+            let api = self.api
+            let task = Task {
+                try await withThrowingTaskGroup(of: BenchmarkStreamSample.self) { group in
+                    for prompt in prompts {
+                        group.addTask {
+                            try await api.benchmarkStream(port: port, model: model, prompt: prompt, maxTokens: rung.genTokens)
+                        }
+                    }
+                    return try await group.reduce(into: []) { $0.append($1) }
+                }
+            }
+            roundTask = task
+            defer { roundTask = nil }
+            return try await task.value
+        }
+
+        for _ in 0..<rung.warmups {
+            if cancelRequested { return nil }
+            phase = .warmup(rung: rung.title)
+            _ = try? await round()
+            progress.completed += 1
+        }
+        var rounds: [BenchmarkRoundStats] = []
+        var promptTokens = 0, completionTokens = 0
+        for run in 0..<rung.runs {
+            if cancelRequested { return nil }
+            phase = .running(rung: rung.title, run: run + 1, of: rung.runs)
+            let samples: [BenchmarkStreamSample]
+            do { samples = try await round() } catch where cancelRequested { return nil }
+            progress.completed += 1
+            let reused = !sharedPrefix && samples.contains {
+                BenchmarkPrompt.prefillWasReused(promptTokens: $0.promptTokens, cachedTokens: $0.cachedTokens)
+            }
+            if reused { discardedRuns += 1; continue }
+            if let stats = BenchmarkRoundStats.of(samples) {
+                rounds.append(stats)
+                promptTokens = samples[0].promptTokens
+                completionTokens = samples.reduce(0) { $0 + $1.completionTokens } / samples.count
+            }
+        }
+        let m = BenchmarkRoundStats.median(rounds)
+        var row = BenchmarkResult(
+            sessionId: "", suiteId: rung.id, modelId: model, engineVersion: "",
+            prefillTps: 0, decodeTps: m?.medianStreamDecodeTps ?? 0, ttftMs: m?.medianTtftMs ?? 0,
+            promptTokens: promptTokens, completionTokens: completionTokens, runs: rounds.count,
+            spreadPercent: BenchmarkStats.spreadPercent(rounds.map(\.aggregateDecodeTps)),
+            hardware: .unknown, targetTokens: rung.targetTokens)
+        row.agents = agents
+        row.aggregateDecodeTps = m?.aggregateDecodeTps
+        row.aggregatePrefillTps = m?.aggregatePrefillTps
+        row.maxTtftMs = m?.maxTtftMs
+        if sharedPrefix {
+            row.sharedPrefix = true
+            row.cachedPromptTokens = m.map { Int($0.medianCachedTokens) }
+        }
+        return row
     }
 
     private func request(

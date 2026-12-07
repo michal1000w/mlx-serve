@@ -17,11 +17,24 @@ struct BenchmarkLadderChart: View {
 
     static let decodeSeries = "Decode"
     static let ceilingSeries = "Max"
+    /// A multi-agent run's second line: every stream's tokens over the wall.
+    static let totalSeries = "Total"
 
-    static func points(decode: [(Int, Double)], ceiling: [(Int, Double)]) -> [BenchmarkChartPoint] {
+    static func points(decode: [(Int, Double)], ceiling: [(Int, Double)],
+                       secondSeries: String = ceilingSeries) -> [BenchmarkChartPoint] {
         decode.filter { $0.1 > 0 }.map { BenchmarkChartPoint(targetTokens: $0.0, series: decodeSeries, value: $0.1) }
-        + ceiling.filter { $0.1 > 0 }.map { BenchmarkChartPoint(targetTokens: $0.0, series: ceilingSeries, value: $0.1) }
+        + ceiling.filter { $0.1 > 0 }.map { BenchmarkChartPoint(targetTokens: $0.0, series: secondSeries, value: $0.1) }
     }
+
+    /// A session's rungs: per-stream decode, then Max, or Total with several agents.
+    static func points(_ rungs: [BenchmarkResult]) -> [BenchmarkChartPoint] {
+        let multi = rungs.contains { $0.agentCount > 1 }
+        return points(decode: rungs.map { ($0.effectiveTargetTokens, $0.decodeTps) },
+                      ceiling: rungs.map { ($0.effectiveTargetTokens, (multi ? $0.aggregateDecodeTps : $0.ceilingDecodeTps) ?? 0) },
+                      secondSeries: multi ? totalSeries : ceilingSeries)
+    }
+
+    static func isSecondary(_ series: String) -> Bool { series == ceilingSeries || series == totalSeries }
 
     var body: some View {
         BenchmarkRateChart(points: points, color: .accentColor, showsCeiling: true)
@@ -34,6 +47,11 @@ struct BenchmarkPrefillChart: View {
 
     static func points(_ prefill: [(Int, Double)]) -> [BenchmarkChartPoint] {
         prefill.filter { $0.1 > 0 }.map { BenchmarkChartPoint(targetTokens: $0.0, series: "Prefill", value: $0.1) }
+    }
+
+    /// With several agents the box's aggregate prefill, else the per-request one.
+    static func points(_ rungs: [BenchmarkResult]) -> [BenchmarkChartPoint] {
+        points(rungs.map { ($0.effectiveTargetTokens, $0.agentCount > 1 ? $0.aggregatePrefillTps ?? 0 : $0.prefillTps) })
     }
 
     var body: some View {
@@ -50,13 +68,13 @@ private struct BenchmarkRateChart: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 14) {
                 legend(showsCeiling ? "Decode" : "Prefill", color: color)
-                if showsCeiling { legend("Max", color: .secondary, dashed: true) }
+                if showsCeiling { legend(secondSeries, color: .secondary, dashed: true) }
                 Spacer()
                 Text("tok/s").font(.app(.caption)).foregroundStyle(.secondary)
             }
 
             Chart {
-                ForEach(points.filter { $0.series != BenchmarkLadderChart.ceilingSeries }) { p in
+                ForEach(points.filter { !BenchmarkLadderChart.isSecondary($0.series) }) { p in
                     AreaMark(x: .value("Context", p.targetTokens), yStart: .value("Baseline", 0),
                              yEnd: .value("tok/s", p.value))
                         .foregroundStyle(LinearGradient(colors: [color.opacity(0.16), color.opacity(0.01)],
@@ -64,7 +82,7 @@ private struct BenchmarkRateChart: View {
                         .interpolationMethod(.monotone)
                 }
                 ForEach(points) { p in
-                    let isCeiling = p.series == BenchmarkLadderChart.ceilingSeries
+                    let isCeiling = BenchmarkLadderChart.isSecondary(p.series)
                     LineMark(x: .value("Context", p.targetTokens), y: .value("tok/s", p.value),
                              series: .value("Series", p.series))
                         .foregroundStyle(isCeiling ? Color.secondary.opacity(0.65) : color)
@@ -105,6 +123,10 @@ private struct BenchmarkRateChart: View {
                 .font(.app(.caption)).foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity)
         }
+    }
+
+    private var secondSeries: String {
+        points.first { BenchmarkLadderChart.isSecondary($0.series) }?.series ?? BenchmarkLadderChart.ceilingSeries
     }
 
     private func legend(_ title: String, color: Color, dashed: Bool = false) -> some View {
@@ -185,7 +207,7 @@ struct BenchmarkHighlights: View {
             if let beside {
                 Spacer(minLength: 0)
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Max decode")
+                    Text(L10n.text(beside.isMultiAgent ? "Total decode" : "Max decode"))
                         .font(.app(.callout, weight: .medium)).foregroundStyle(.secondary)
                     HStack(alignment: .firstTextBaseline, spacing: 5) {
                         Text(BenchmarkFormat.rate(beside.ceilingDecodeTps, decimals: decimals))
@@ -217,6 +239,12 @@ struct BenchmarkRungTable: View {
         var ttftMs: Double
         var contextUsed: Bool?
         var samples: Int?
+        /// Several agents: prefill is the aggregate, `ceilingDecodeTps` holds
+        /// the aggregate decode and `maxTtftMs` the slowest stream's first token.
+        var isMultiAgent = false
+        var maxTtftMs: Double = 0
+        /// Shared-prefix runs: the median prompt tokens a stream got from cache.
+        var cachedTokens: Int?
         var id: Int { targetTokens }
     }
 
@@ -224,10 +252,13 @@ struct BenchmarkRungTable: View {
 
     static func rows(_ rungs: [BenchmarkResult]) -> [Row] {
         rungs.map { r in
-            Row(targetTokens: r.effectiveTargetTokens, promptTokens: r.promptTokens,
-                prefillTps: r.prefillTps, decodeTps: r.decodeTps,
-                ceilingDecodeTps: r.ceilingDecodeTps ?? 0, ttftMs: r.ttftMs,
-                contextUsed: r.contextUsed, samples: nil)
+            let multi = r.agentCount > 1
+            return Row(targetTokens: r.effectiveTargetTokens, promptTokens: r.promptTokens,
+                       prefillTps: multi ? r.aggregatePrefillTps ?? 0 : r.prefillTps, decodeTps: r.decodeTps,
+                       ceilingDecodeTps: (multi ? r.aggregateDecodeTps : r.ceilingDecodeTps) ?? 0, ttftMs: r.ttftMs,
+                       contextUsed: r.contextUsed, samples: nil,
+                       isMultiAgent: multi, maxTtftMs: r.maxTtftMs ?? 0,
+                       cachedTokens: r.sharedPrefix == true ? r.cachedPromptTokens ?? 0 : nil)
         }
     }
 
@@ -242,16 +273,20 @@ struct BenchmarkRungTable: View {
 
     private var showsSamples: Bool { rows.contains { $0.samples != nil } }
     private var showsPrompt: Bool { rows.contains { $0.promptTokens > 0 } }
+    private var isMultiAgent: Bool { rows.contains(where: \.isMultiAgent) }
+    private var showsCached: Bool { rows.contains { $0.cachedTokens != nil } }
 
     var body: some View {
         Grid(alignment: .trailing, horizontalSpacing: 16, verticalSpacing: 0) {
             GridRow {
                 header("Context", unit: "tokens", alignment: .leading).gridColumnAlignment(.leading)
                 if showsPrompt { header("Prompt", unit: "tokens") }
-                header("Prefill", unit: "tok/s")
-                header("Decode", unit: "tok/s")
-                header("Max", unit: "tok/s")
+                header(isMultiAgent ? "Prompt, all agents" : "Prefill", unit: "tok/s")
+                header(isMultiAgent ? "Per agent" : "Decode", unit: "tok/s")
+                header(isMultiAgent ? "Total" : "Max", unit: "tok/s")
                 header("First token", unit: "ms")
+                if isMultiAgent { header("Slowest", unit: "ms") }
+                if showsCached { header("Cached", unit: "tokens") }
                 if showsSamples { header("Samples", unit: "sessions") }
                 else { header("Context", unit: "check") }
             }
@@ -270,6 +305,8 @@ struct BenchmarkRungTable: View {
                     cell(BenchmarkFormat.rate(row.ceilingDecodeTps, decimals: 1))
                         .foregroundStyle(.secondary)
                     cell(BenchmarkFormat.rate(row.ttftMs, decimals: 0))
+                    if isMultiAgent { cell(BenchmarkFormat.rate(row.maxTtftMs, decimals: 0)) }
+                    if showsCached { cell("\(row.cachedTokens ?? 0)") }
                     if showsSamples {
                         Text("\(row.samples ?? 0)")
                             .monospacedDigit()

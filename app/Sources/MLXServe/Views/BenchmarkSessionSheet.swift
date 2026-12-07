@@ -112,7 +112,7 @@ struct BenchmarkSessionSheet: View {
                 } label: {
                     Label("Share to Community", systemImage: "square.and.arrow.up").font(.app(.body))
                 }
-                .disabled(session.rungs.allSatisfy { !$0.isPublishable })
+                .disabled(session.rungs.allSatisfy { !$0.isShareable })
             case .sending:
                 ProgressView().controlSize(.small)
             case .sent:
@@ -197,6 +197,11 @@ struct BenchmarkSessionSheet: View {
             GridRow { Text("Server").foregroundStyle(.secondary); Text(engineVersion) }
             if case .session(let s) = source {
                 GridRow {
+                    Text("Agents").foregroundStyle(.secondary)
+                    Text(s.sharedPrefix ? L10n.format("%lld, shared prefix", Int64(s.agents)) : "\(s.agents)")
+                }
+                GridRow { Text("Engine").foregroundStyle(.secondary); Text(L10n.text(s.engine.map(ModelSettingsApply.engineLabel) ?? "—")) }
+                GridRow {
                     Text("Drift").foregroundStyle(.secondary)
                     Text(BenchmarkDrift.summary(first: s.driftBaselineTps, last: s.driftDecodeTps, percent: s.driftPercent))
                         .foregroundStyle(driftColor(s.driftPercent))
@@ -235,9 +240,7 @@ struct BenchmarkSessionSheet: View {
     private var ladderPoints: [BenchmarkChartPoint] {
         switch source {
         case .session(let s):
-            return BenchmarkLadderChart.points(
-                decode: s.rungs.map { ($0.effectiveTargetTokens, $0.decodeTps) },
-                ceiling: s.rungs.map { ($0.effectiveTargetTokens, $0.ceilingDecodeTps ?? 0) })
+            return BenchmarkLadderChart.points(s.rungs)
         case .family(let f):
             return BenchmarkLadderChart.points(
                 decode: f.rungs.map { ($0.targetTokens, $0.decodeTps) },
@@ -246,7 +249,7 @@ struct BenchmarkSessionSheet: View {
     }
     private var prefillPoints: [BenchmarkChartPoint] {
         switch source {
-        case .session(let s): return BenchmarkPrefillChart.points(s.rungs.map { ($0.effectiveTargetTokens, $0.prefillTps) })
+        case .session(let s): return BenchmarkPrefillChart.points(s.rungs)
         case .family(let f): return BenchmarkPrefillChart.points(f.rungs.map { ($0.targetTokens, $0.prefillTps) })
         }
     }

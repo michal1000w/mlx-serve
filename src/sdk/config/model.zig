@@ -525,6 +525,9 @@ pub const ModelConfig = struct {
     lm_head_mxfp8_override: ?bool = null,
     /// The model's `ane` setting: serve it on the Neural Engine; null follows `--ane`.
     ane_override: ?bool = null,
+    /// Served by the Fusion engine (`engine: "fusion"` on a supported type): MLX plus shared-prefix fan-out
+    /// (`engines/mlx/fusion.zig`).
+    fusion: bool = false,
     /// The model's `stream_experts` setting: its routed experts read from the pack into slot rows; null = resident.
     stream_experts_override: ?@import("../weights/streamed.zig").Setting = null,
     /// Dense context K/V a loaded DFlash drafter keeps per trunk token, per request. Stamped at load.

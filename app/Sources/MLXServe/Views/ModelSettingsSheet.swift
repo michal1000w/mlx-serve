@@ -18,6 +18,22 @@ enum ModelSettingsApply {
         return isStartupModel ? .restart : .reload
     }
 
+    /// Puts a saved model-settings change into effect: restart the server for its
+    /// startup model, else reload the resident model so the next load reads it.
+    @MainActor
+    static func apply(_ plan: Plan, path: String, residentName: String?, server: ServerManager, appState: AppState) async throws {
+        switch plan {
+        case .saveOnly:
+            break
+        case .restart:
+            server.stop()
+            server.start(modelPath: appState.selectedModelPath, options: appState.serverOptions)
+        case .reload:
+            if let residentName { try await server.unloadModel(id: residentName) }
+            _ = try await server.loadModel(id: path, setDefault: path == appState.selectedModelPath)
+        }
+    }
+
     /// MTP rows only where a head exists (unknown = older server, show);
     /// acceptance only while MTP is not Off and no DFlash drafter forces it exact.
     static func mtpRows(available: Bool?, mtp: Bool?, dflash: Bool = false) -> (mtp: Bool, acceptance: Bool) {
@@ -44,6 +60,7 @@ enum ModelSettingsApply {
         case "": return "Automatic"
         case "mlx": return "MLX (GPU)"
         case "ane": return "Neural Engine"
+        case "fusion": return "Fusion (experimental)"
         case "ds4": return "ds4"
         case "llama": return "llama.cpp"
         default: return engine
@@ -317,7 +334,7 @@ struct ModelSettingsSheet: View {
                         Text(ModelSettingsApply.engineLabel(e)).font(.app(.body)).tag(e)
                     }
                 }
-                .help("What serves this model; Automatic leaves it to the server. The Neural Engine leaves the GPU free (text only; the first load on this Mac compiles it for minutes).")
+                .help("What serves this model; Automatic leaves it to the server. The Neural Engine leaves the GPU free (text only; the first load on this Mac compiles it for minutes). Fusion (experimental, Qwen4 family) is the MLX engine for agent fleets: requests sharing a long prefix compute it once.")
                 }
                 if !isGguf {
                     Section {
@@ -479,22 +496,13 @@ struct ModelSettingsSheet: View {
             self.error = "Could not write model-settings.json: \(error.localizedDescription)"
             return
         }
-        switch plan {
-        case .saveOnly:
-            break
-        case .restart:
-            server.stop()
-            server.start(modelPath: appState.selectedModelPath, options: appState.serverOptions)
-        case .reload:
-            reloading = true
-            defer { reloading = false }
-            do {
-                try await server.unloadModel(id: live!.name)
-                _ = try await server.loadModel(id: request.path, setDefault: request.path == appState.selectedModelPath)
-            } catch {
-                self.error = "Saved, but the reload failed: \(error.localizedDescription)"
-                return
-            }
+        reloading = plan == .reload
+        defer { reloading = false }
+        do {
+            try await ModelSettingsApply.apply(plan, path: request.path, residentName: live?.name, server: server, appState: appState)
+        } catch {
+            self.error = "Saved, but the reload failed: \(error.localizedDescription)"
+            return
         }
         dismiss()
     }

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Highlights
+
+- **Fusion engine (experimental) for agent fleets on Qwen4.** Pick "Fusion" as a Qwen4 model's engine in Model Settings and agents that share a long system prompt compute it once instead of once each, so their first tokens come many times sooner; a single user runs on the same kernels and memory as on MLX.
+- **The Benchmark panel runs several agents at once and picks the engine**, reporting aggregate tokens per second and first-token times.
+
+---
+
 ## v26.12.3 — d1-2B Decisions
 
 ### Highlights

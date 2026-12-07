@@ -95,16 +95,16 @@ enum BenchmarkStore {
 
     /// A session is shared once every row worth sharing has landed.
     static func isShared(_ session: BenchmarkSession, defaults: UserDefaults = .standard) -> Bool {
-        let rows = session.rungs.filter(\.isPublishable)
+        let rows = session.rungs.filter(\.isShareable)
         guard !rows.isEmpty else { return false }
         let ids = sharedRowIds(defaults)
         return rows.allSatisfy { ids.contains($0.id) }
     }
 
-    /// The publishable rows of `rows` not yet sent.
+    /// The shareable rows of `rows` not yet sent.
     static func unsent(_ rows: [BenchmarkResult], defaults: UserDefaults = .standard) -> [BenchmarkResult] {
         let ids = sharedRowIds(defaults)
-        return rows.filter { $0.isPublishable && !ids.contains($0.id) }
+        return rows.filter { $0.isShareable && !ids.contains($0.id) }
     }
 
     // MARK: - Community database
@@ -302,7 +302,7 @@ actor BenchmarkCommunityClient {
                 var request = URLRequest(url: url)
                 request.httpMethod = "POST"
                 request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                request.httpBody = try BenchmarkStore.encoder.encode(row)
+                request.httpBody = try BenchmarkStore.encoder.encode(row.communityRow)
                 let (_, response) = try await session.data(for: request)
                 guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
                     throw BenchmarkCommunityError.from(status: (response as? HTTPURLResponse)?.statusCode ?? -1)

@@ -6,10 +6,11 @@ import SwiftUI
 /// Three panes, because they answer three different questions — "how fast is
 /// this?", "did my change help?", and "how does my Mac compare?".
 ///
-/// A run measures the server EXACTLY as configured. There are no knobs here:
-/// kv-quant, MTP, PLD and context are changed in Settings, and the effective
-/// values are read from `/props` and recorded on every row so the board can
-/// show how a number was achieved.
+/// A run measures the server EXACTLY as configured: kv-quant, MTP, PLD and
+/// context are changed in Settings, and the effective values are read from
+/// `/props` and recorded on every row so the board can show how a number was
+/// achieved. The two knobs here are the run's own: how many agents stream at
+/// once, and the model's engine (saved to its Model Settings, as the sheet does).
 ///
 /// Picking a model loads it, so the settings card reads what a run will measure.
 struct BenchmarkView: View {
@@ -41,6 +42,12 @@ struct BenchmarkView: View {
     @State private var loadingModel = false
     @State private var modelSettings: ModelSettingsRequest?
     @State private var confirmingClear = false
+    @AppStorage("benchmarkAgents") private var agents = BenchmarkAgents.defaultCount
+    @AppStorage("benchmarkSharedPrefix") private var sharedPrefix = true
+    /// The Engine pick, "" = Automatic; seeded from the model's saved setting.
+    @State private var engineChoice = ""
+    /// What `engineChoice` was seeded with: an untouched picker never writes back a setting changed elsewhere since.
+    @State private var seededEngineChoice = ""
 
     /// Community filters. Machine defaults to THIS Mac once the board has a
     /// row for it — the point of the board is "what will I get".
@@ -102,6 +109,8 @@ struct BenchmarkView: View {
         .onAppear {
             history = BenchmarkStore.loadLocal()
             if pickedModelPath.isEmpty { pickedModelPath = appState.selectedModelPath }
+            agents = BenchmarkAgents.valid(agents)
+            seedEngineChoice()
         }
         // Every visit re-fetches: the board is small and a row shared a
         // minute ago must show up without hunting for Refresh.
@@ -114,10 +123,11 @@ struct BenchmarkView: View {
         .task(id: settingsRefreshKey) { await refreshSettings() }
         // Load on pick so the settings card shows what a run will measure.
         .onChange(of: pickedModelPath) { old, new in
+            seedEngineChoice()
             guard !old.isEmpty, !new.isEmpty, !isRunning else { return }
             Task { await loadPick() }
         }
-        .sheet(item: $modelSettings, onDismiss: { Task { await refreshSettings() } }) {
+        .sheet(item: $modelSettings, onDismiss: { seedEngineChoice(); Task { await refreshSettings() } }) {
             ModelSettingsSheet(request: $0)
                 .environmentObject(appState)
                 .environmentObject(server)
@@ -179,6 +189,19 @@ struct BenchmarkView: View {
             && pickedModel?.path == appState.selectedModelPath
     }
 
+    /// What the server says can serve the picked model, plus Automatic.
+    private var engineChoices: [String] {
+        guard let pick = pickedModel else { return [] }
+        let engines = ModelSettingsApply.row(for: pick.path, in: server.allModels)?.engines ?? []
+        return ModelSettingsApply.engineChoices(engines: engines, stored: engineChoice.isEmpty ? nil : engineChoice)
+    }
+
+    private func seedEngineChoice() {
+        guard let pick = pickedModel else { return }
+        engineChoice = ModelSettingsFile.load().override(for: pick.path)?.engineChoice ?? ""
+        seededEngineChoice = engineChoice
+    }
+
     private var contextTooSmall: Bool {
         if case .contextTooSmall = preflight { return true }
         return false
@@ -233,6 +256,38 @@ struct BenchmarkView: View {
                             .frame(maxWidth: 220)
                             .disabled(loadingModel || isRunning).font(.app(.body))
                         }
+                    }
+                }
+                Divider().padding(.vertical, 9)
+                BenchRow("Agents", detail: "Streams sent at once per context size. More than one measures total throughput; those runs stay on this Mac.") {
+                    Picker("Agents", selection: $agents) {
+                        ForEach(BenchmarkAgents.choices, id: \.self) { n in
+                            Text("\(n)").font(.app(.body)).tag(n)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 70)
+                    .disabled(isRunning).font(.app(.body))
+                }
+                if agents > 1 {
+                    Divider().padding(.vertical, 9)
+                    BenchRow("Shared prefix", detail: "All agents read one long shared context, then each adds its own turn. Off: every agent's prompt is unique from its first token.") {
+                        Toggle("Shared prefix", isOn: $sharedPrefix)
+                            .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                            .disabled(isRunning)
+                    }
+                }
+                if !engineChoices.isEmpty {
+                    Divider().padding(.vertical, 9)
+                    BenchRow("Engine", detail: "Saved to the model's settings; the model reloads when the run starts.") {
+                        Picker("Engine", selection: $engineChoice) {
+                            ForEach(engineChoices, id: \.self) { e in
+                                Text(ModelSettingsApply.engineLabel(e)).font(.app(.body)).tag(e)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(maxWidth: 220)
+                        .disabled(loadingModel || isRunning).font(.app(.body))
                     }
                 }
                 Divider().padding(.vertical, 9)
@@ -376,14 +431,19 @@ struct BenchmarkView: View {
         let rungs = visibleResults
         return BenchCard("Result", icon: "chart.xyaxis.line") {
             VStack(spacing: 16) {
-                BenchmarkLadderChart(points: BenchmarkLadderChart.points(
-                    decode: rungs.map { ($0.effectiveTargetTokens, $0.decodeTps) },
-                    ceiling: rungs.map { ($0.effectiveTargetTokens, $0.ceilingDecodeTps ?? 0) }))
-                BenchmarkPrefillChart(points: BenchmarkPrefillChart.points(
-                    rungs.map { ($0.effectiveTargetTokens, $0.prefillTps) }))
+                if let first = rungs.first {
+                    let engine = L10n.text(first.engine.map(ModelSettingsApply.engineLabel) ?? "Automatic")
+                    Text(first.sharedPrefix == true
+                         ? L10n.format("Agents: %lld · Engine: %@ · shared prefix", Int64(first.agentCount), engine)
+                         : L10n.format("Agents: %lld · Engine: %@", Int64(first.agentCount), engine))
+                        .font(.app(.caption)).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                BenchmarkLadderChart(points: BenchmarkLadderChart.points(rungs))
+                BenchmarkPrefillChart(points: BenchmarkPrefillChart.points(rungs))
                 BenchmarkRungTable(rows: BenchmarkRungTable.rows(rungs))
 
-                if !isRunning {
+                if !isRunning, rungs.contains(where: \.isShareable) {
                     Divider()
                     HStack(alignment: .top, spacing: 12) {
                         switch submitState {
@@ -471,6 +531,17 @@ struct BenchmarkView: View {
                             BenchmarkSettingsChips(settings: session.settings)
                         }
                         .width(min: 160, ideal: 220)
+
+                        TableColumn("Agents") { session in
+                            Text("\(session.agents)").monospacedDigit().font(.app(.body))
+                        }
+                        .width(min: 44, ideal: 50)
+
+                        TableColumn("Engine") { session in
+                            Text(L10n.text(session.engine.map(ModelSettingsApply.engineLabel) ?? "—"))
+                                .lineLimit(1).foregroundStyle(.secondary).font(.app(.body))
+                        }
+                        .width(min: 60, ideal: 90)
 
                         TableColumn("Note") { session in
                             Text(session.note ?? "").lineLimit(1).foregroundStyle(.secondary).font(.app(.body))
@@ -727,6 +798,7 @@ struct BenchmarkView: View {
         lastResults = []
         defer { isRunning = false }
 
+        guard let pick = pickedModel, await applyEngineChoice(to: pick.path) else { return }
         guard let resident = await loadPickedModel() else {
             runError = L10n.text("The model could not be loaded. Check the server log.")
             return
@@ -740,7 +812,9 @@ struct BenchmarkView: View {
         await refreshSettings()
 
         let results = await runner.run(ladder: ladder, modelId: model, port: server.port,
-                                       note: BenchmarkResult.cleanNote(note), hardware: hardware)
+                                       note: BenchmarkResult.cleanNote(note), hardware: hardware,
+                                       agents: BenchmarkAgents.valid(agents), sharedPrefix: sharedPrefix,
+                                       engine: BenchmarkEngine.recorded(engineName: resident.engineName))
         if case .failed(let message) = runner.phase { runError = message }
         if case .cancelled = runner.phase, !results.isEmpty {
             runError = L10n.format("Stopped after %lld rung%@; the drift check was skipped.",
@@ -749,6 +823,33 @@ struct BenchmarkView: View {
         lastResults = results
         if !results.isEmpty { history = BenchmarkStore.appendLocal(results) }
         await refreshSettings()
+    }
+
+    /// Saves the Engine pick to the model's settings and reloads a resident
+    /// model, the way the Model Settings sheet applies a load setting.
+    private func applyEngineChoice(to path: String) async -> Bool {
+        if engineChoice == seededEngineChoice { return true }
+        var file = ModelSettingsFile.load()
+        guard let next = BenchmarkEngine.applying(engineChoice, to: file.override(for: path) ?? ModelOverride()) else { return true }
+        file.set(next, for: path)
+        do {
+            try file.save()
+        } catch {
+            runError = L10n.format("Could not write model-settings.json: %@", error.localizedDescription)
+            return false
+        }
+        seededEngineChoice = engineChoice
+        let live = ModelSettingsApply.row(for: path, in: server.allModels)
+        let plan = ModelSettingsApply.plan(serverRunning: server.status == .running, loaded: live?.loaded ?? false,
+                                           isStartupModel: server.currentModelPath == path)
+        do {
+            try await ModelSettingsApply.apply(plan, path: path, residentName: live?.name, server: server, appState: appState)
+            if plan == .restart { try await server.waitUntilRunning(timeout: 240) }
+            return true
+        } catch {
+            runError = L10n.text("The model could not be loaded. Check the server log.")
+            return false
+        }
     }
 
     private func submit() async {

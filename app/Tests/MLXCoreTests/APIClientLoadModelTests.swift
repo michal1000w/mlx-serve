@@ -138,6 +138,9 @@ final class APIClientLoadModelTests: XCTestCase {
         XCTAssertEqual(badge("ds4"), "DS4")
         XCTAssertEqual(badge("mlx-gguf"), "MLX GGUF")
         XCTAssertEqual(badge("plugin"), "Plugin") // an outside engine plugin
+        XCTAssertEqual(badge("fusion"), "Fusion")
+        XCTAssertEqual(APIClient.parseModelInfo(["id": "a", "meta": ["engine": "fusion"]]).engine, .mlx,
+                       "Fusion is the MLX engine, so the MLX settings apply")
         XCTAssertEqual(badge(nil), "MLX") // a server that predates the field
     }
 

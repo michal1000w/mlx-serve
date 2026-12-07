@@ -597,28 +597,68 @@ class APIClient {
             throw APIError.badStatus(code: 200, detail: "response carried no timings block")
         }
 
-        func number(_ key: String) -> Double {
-            (timings[key] as? NSNumber)?.doubleValue ?? 0
-        }
         let choice = (json["choices"] as? [[String: Any]])?.first
         let finish = choice?["finish_reason"] as? String ?? ""
         let content = returnsContent
             ? ((choice?["message"] as? [String: Any])?["content"] as? String ?? "")
             : ""
-
-        return CompletionTimings(
-            promptTokens: Int(number("prompt_n")),
-            cachedTokens: Int(number("cached_n")),
-            prefillMs: number("prompt_ms"),
-            prefillTps: number("prompt_per_second"),
-            completionTokens: Int(number("predicted_n")),
-            decodeMs: number("predicted_ms"),
-            decodeTps: number("predicted_per_second"),
-            tokenizeMs: number("tokenize_ms"),
-            finishReason: finish,
-            content: content
-        )
+        return CompletionTimings(timings: timings, finishReason: finish, content: content)
     }
+
+    /// One stream of a concurrent benchmark round, timed on the client's clock
+    /// (`ProcessInfo.systemUptime`): queueing behind other streams is the point.
+    func benchmarkStream(port: UInt16, model: String, prompt: String, maxTokens: Int,
+                         timeout: TimeInterval = 900) async throws -> BenchmarkStreamSample {
+        var request = APIClient.request(URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = timeout
+        let body: [String: Any] = [
+            "model": model,
+            "messages": [["role": "user", "content": prompt]],
+            "max_tokens": maxTokens, "temperature": 0, "top_p": 1,
+            "stream": true, "enable_thinking": false,
+        ]
+        request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
+
+        let sentAt = ProcessInfo.processInfo.systemUptime
+        let (bytes, response) = try await Self.benchmarkSession.bytes(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            var raw = Data()
+            for try await b in bytes { raw.append(b); if raw.count > 2048 { break } }
+            throw APIError.badStatus(code: (response as? HTTPURLResponse)?.statusCode ?? -1,
+                                     detail: APIError.errorDetail(fromBody: raw))
+        }
+        var firstTokenAt: Double?, lastTokenAt = sentAt
+        var timings: CompletionTimings?
+        for try await line in bytes.lines {
+            guard line.hasPrefix("data: "), let data = line.dropFirst(6).data(using: .utf8),
+                  let chunk = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+            let delta = ((chunk["choices"] as? [[String: Any]])?.first?["delta"] as? [String: Any]) ?? [:]
+            if !((delta["content"] as? String) ?? "").isEmpty || !((delta["reasoning_content"] as? String) ?? "").isEmpty {
+                let now = ProcessInfo.processInfo.systemUptime
+                if firstTokenAt == nil { firstTokenAt = now }
+                lastTokenAt = now
+            }
+            if let t = chunk["timings"] as? [String: Any] {
+                timings = CompletionTimings(timings: t, finishReason: "", content: "")
+            }
+        }
+        // Same bar as the non-streaming path: no server timings, no figure.
+        guard let timings else { throw APIError.badStatus(code: 200, detail: "stream carried no timings block") }
+        return BenchmarkStreamSample(sentAt: sentAt, firstTokenAt: firstTokenAt, lastTokenAt: lastTokenAt,
+                                     promptTokens: timings.promptTokens, cachedTokens: timings.cachedTokens,
+                                     completionTokens: timings.completionTokens, decodeTps: timings.decodeTps)
+    }
+
+    /// URLSession caps a host at 6 connections by default, which would queue
+    /// a 32-agent round in the client instead of the server.
+    private static let benchmarkSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpMaximumConnectionsPerHost = BenchmarkAgents.choices.max() ?? 32
+        config.timeoutIntervalForResource = 3600
+        return URLSession(configuration: config)
+    }()
 
     // MARK: - Agent Tool Calling
 
@@ -1244,5 +1284,17 @@ class APIClient {
         } else {
             try? line.write(toFile: path, atomically: true, encoding: .utf8)
         }
+    }
+}
+
+extension APIClient.CompletionTimings {
+    /// A response's `timings` block (llama.cpp's names).
+    init(timings: [String: Any], finishReason: String, content: String) {
+        func number(_ key: String) -> Double { (timings[key] as? NSNumber)?.doubleValue ?? 0 }
+        self.init(promptTokens: Int(number("prompt_n")), cachedTokens: Int(number("cached_n")),
+                  prefillMs: number("prompt_ms"), prefillTps: number("prompt_per_second"),
+                  completionTokens: Int(number("predicted_n")), decodeMs: number("predicted_ms"),
+                  decodeTps: number("predicted_per_second"), tokenizeMs: number("tokenize_ms"),
+                  finishReason: finishReason, content: content)
     }
 }
