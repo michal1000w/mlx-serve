@@ -34,7 +34,10 @@ inline void msv_gather_rows(const device T* x, const device uint32_t* w, const d
     for (uint r = 0; r < MSV_GR_ROWS; ++r) {
       const device uchar* p = wb + r * ROW_BYTES + k * BITS / 8;
       Word pk = 0;
-      for (uint b = 0; b < BITS; ++b) pk |= Word(p[b]) << (8 * b);
+      if (BITS == 2) pk = Word(*(const device ushort*)p);
+      else if (BITS == 4) pk = Word(*(const device uint*)p);
+      else if (BITS == 8) pk = Word(*(const device ulong*)p);
+      else for (uint b = 0; b < BITS; ++b) pk |= Word(p[b]) << (8 * b);
       float acc[W];
       for (uint j = 0; j < W; ++j) acc[j] = 0;
       for (uint i = 0; i < 8; ++i) {
