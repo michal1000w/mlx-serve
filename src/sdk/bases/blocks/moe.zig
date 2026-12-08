@@ -26,6 +26,7 @@ const moe_affine4 = @import("../../blocks/moe/moe_affine4.zig");
 const gather_qmv = @import("../../blocks/moe/gather_qmv.zig");
 const gather_qmv_rows = @import("../../blocks/moe/gather_qmv_rows.zig");
 const gather_qmm_nax = @import("../../blocks/moe/gather_qmm_nax.zig");
+const gather_rows = @import("../../blocks/moe/gather_rows.zig");
 const down_reduce = @import("../../blocks/moe/down_reduce.zig");
 const verify_kernels = @import("../../blocks/moe/verify_kernels.zig");
 const gatherExpertMm = @import("../../blocks/moe/experts.zig").gatherExpertMm;
@@ -870,6 +871,7 @@ fn sortedDown(w: *const Moe.Weights, g: *Graph, x_flat: Array, lhs: Array, gate:
         const gscale: ?Array = if (gate.expert_scale.ctx != null) gate.expert_scale else null;
         if (try moe_prefill_cuda.gateUp(g.s, x_flat, row_map, idx, gate.w, gate.s, up.w, up.s, gscale, fmt)) |y| act = try g.adopt(y);
     }
+    if (act == null and mapped_gate == null) if (try fewRowsDown(w, g, x_flat, lhs, gate, up, down, idx)) |y| return y;
     const expert_act = act orelse blk: {
         const x_rep: ?Array = if (mapped_gate == null) try g.reshape(try g.take(x_flat, lhs, 0), &.{ n, 1, D }) else null;
         const none = Array{ .ctx = null };
@@ -880,6 +882,34 @@ fn sortedDown(w: *const Moe.Weights, g: *Graph, x_flat: Array, lhs: Array, gate:
         break :blk try geglu(w, g, gate_y, up_y);
     };
     return rows2(g, try expertMm(g, try g.expandDims(expert_act, -2), down, .{ .ctx = null }, idx, is_sorted), n);
+}
+
+/// Below this many routes an expert on average a sorted call runs `gather_rows` (`fewRowsDown`).
+pub const FEW_ROWS_PER_EXPERT = 8;
+
+fn fewRowsBank(b: *const Bank, k: c_int) bool {
+    return b.qp.mode == .affine and b.b.ctx != null and gather_rows.serves(b.qp.bits, b.qp.group_size, @intCast(ops.shape(b.w)[1]), @intCast(k));
+}
+
+/// A decode batch's sorted rows `[n, D]` through `gather_rows`, each expert's weights read once for up to four of its
+/// routes where `gather_qmm` pads every expert's rows to a 16-row tile; null past a few routes an expert or off its banks.
+fn fewRowsDown(w: *const Moe.Weights, g: *Graph, x_flat: Array, lhs: Array, gate: *const Bank, up: *const Bank, down: *const Bank, idx: Array) !?Array {
+    const n = ops.shape(idx)[0];
+    if (!mlx.streamIsGpu(g.s) or n >= FEW_ROWS_PER_EXPERT * ops.shape(gate.w)[0]) return null;
+    const D = ops.shape(x_flat)[1];
+    const inter = @divTrunc(ops.shape(down.w)[2] * 32, @as(c_int, @intCast(@max(down.qp.bits, 1))));
+    if (!fewRowsBank(gate, D) or !fewRowsBank(up, D) or !fewRowsBank(down, inter)) return null;
+    const row = try g.astype(lhs, .uint32);
+    const eid = try g.astype(idx, .uint32);
+    const gy = try g.adopt((try gather_rows.gatherRows(g.s, x_flat, gate.w, gate.s, gate.b, eid, row, gate.qp.bits, gate.qp.group_size)) orelse return null);
+    const uy = try g.adopt((try gather_rows.gatherRows(g.s, x_flat, up.w, up.s, up.b, eid, row, up.qp.bits, up.qp.group_size)) orelse return null);
+    const act = try geglu(w, g, try scaleExperts(g, gy, gate.expert_scale, idx), try scaleExperts(g, uy, up.expert_scale, idx));
+    const own = try g.astype(try g.arange(0, @floatFromInt(n), 1, .int32), .uint32);
+    if (!few_rows_logged) {
+        few_rows_logged = true;
+        log.info("[moe] few-rows sorted gather engaged (routes={d})\n", .{n});
+    }
+    return try g.adopt((try gather_rows.gatherRows(g.s, act, down.w, down.s, down.b, eid, own, down.qp.bits, down.qp.group_size)) orelse return null);
 }
 
 /// `y` as `[n, width]` (a gather's `[n, 1, width]`, or the NAX kernels' rows).
@@ -1256,6 +1286,7 @@ fn slotDown(w: *const Moe.Weights, g: *Graph, x_flat: Array, sl: *const Slots, p
 
 var route_pack_logged = false;
 var prefill_reduce_logged = false;
+var few_rows_logged = false;
 
 test "moe: swigluClampOut is min(silu(g), L) * clamp(u, -L, L) at Ling-3.1's L = 10, a NaN passing through" {
     const s = mlx.mlx_default_cpu_stream_new();
@@ -1809,4 +1840,68 @@ test "moe: mlpLastRow over a format bank that sums each row by itself is mlp's l
     try testing.expect((try mlpLastRow(&w, &g, try g.sliceAxis(x, 1, 0, 1), 8)) == null);
     w.route_scale = try g.fromSlice(f32, &bias, &.{E});
     try testing.expect((try mlpLastRow(&w, &g, x, 8)) == null);
+}
+
+/// An affine bank `[E, out, in]` of random weights at `bits`/64 and its f32 dequantized copy.
+fn testBank(g: *Graph, prng: *std.Random.DefaultPrng, E: c_int, out: c_int, in: c_int, bits: u32) !struct { Bank, Array } {
+    const buf = try g.a.alloc(f32, @intCast(E * out * in));
+    defer g.a.free(buf);
+    for (buf) |*v| v.* = prng.random().floatNorm(f32) * 0.05;
+    var q = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(q);
+    try mlx.check(mlx.mlx_quantize(&q, try g.astype(try g.fromSlice(f32, buf, &.{ E, out, in }), .bfloat16), mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{ .ctx = null }, g.s));
+    var parts: [3]Array = undefined;
+    for (&parts, 0..) |*p, i| {
+        var t = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&t, q, i));
+        p.* = try g.adopt(t);
+    }
+    const dq = try g.call(mlx.mlx_dequantize, .{ parts[0], parts[1], parts[2], mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(@intCast(bits)), "affine", Array{ .ctx = null }, mlx.mlx_optional_dtype{ .value = .float32, .has_value = true } });
+    return .{ .{ .w = parts[0], .s = parts[1], .b = parts[2], .qp = .{ .bits = bits, .group_size = 64 } }, dq };
+}
+
+// Bar: a decode batch's sorted call on `gather_rows` is within 1e-2 relative rms of the f32 experts, every width.
+test "moe: a wide decode batch's sorted call through gather_rows matches the f32 experts at every affine width" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const testing = std.testing;
+    const D = 256;
+    const I = 512;
+    const E = 16;
+    const K = 4;
+    const R = 24;
+    for ([_]u32{ 2, 3, 4, 8 }) |bits| {
+        var g = Graph.init(testing.allocator, mlx.gpuStream());
+        defer g.deinit();
+        var prng = std.Random.DefaultPrng.init(41);
+        const gate, const gd = try testBank(&g, &prng, E, I, D, bits);
+        const up, const ud = try testBank(&g, &prng, E, I, D, bits);
+        const down, const dd = try testBank(&g, &prng, E, D, I, bits);
+        const w: Moe.Weights = .{ .router = undefined, .route = .softmax, .gate = gate, .up = up, .down = down, .top_k = K, .experts = E };
+        var ids: [R * K]u32 = undefined;
+        var sc: [R * K]f32 = undefined;
+        for (0..R) |r| for (0..K) |j| {
+            ids[r * K + j] = @intCast((r * 3 + j * 4 + r / 5) % E);
+            sc[r * K + j] = 0.4 / @as(f32, @floatFromInt(j + 1));
+        };
+        const xb = try g.a.alloc(f32, R * D);
+        defer g.a.free(xb);
+        for (xb) |*v| v.* = prng.random().floatNorm(f32);
+        const x = try g.astype(try g.fromSlice(f32, xb, &.{ 1, R, D }), .bfloat16);
+        const inds = try g.fromSlice(u32, &ids, &.{ 1, R, K });
+        const scores = try g.fromSlice(f32, &sc, &.{ 1, R, K });
+        const got = try g.astype(try g.reshape(try routedSum(&w, &g, x, inds, scores), &.{ R, D }), .float32);
+        // f32 truth: each route's expert on its row, weighted and summed
+        const flat = try g.reshape(inds, &.{R * K});
+        const xr = try g.reshape(try g.take(try g.astype(try g.reshape(x, &.{ R, D }), .float32), try g.call(mlx.mlx_floor_divide, .{ try g.arange(0, R * K, 1, .int32), try g.adopt(mlx.mlx_array_new_int(K)) }), 0), &.{ R * K, D, 1 });
+        const gy = try g.matmul(try g.take(gd, flat, 0), xr);
+        const uy = try g.matmul(try g.take(ud, flat, 0), xr);
+        const act = try g.mul(try g.mul(gy, try g.sigmoid(gy)), uy);
+        const dy = try g.reshape(try g.matmul(try g.take(dd, flat, 0), act), &.{ R, K, D });
+        const want = try g.sum(try g.mul(dy, try g.reshape(scores, &.{ R, K, 1 })), 1, false);
+        const err = try g.call(mlx.mlx_sqrt, .{try g.div(try g.sum(try g.reshape(try g.square(try g.sub(got, want)), &.{R * D}), 0, false), try g.sum(try g.reshape(try g.square(want), &.{R * D}), 0, false))});
+        try mlx.check(mlx.mlx_array_eval(err));
+        const rel = mlx.mlx_array_data_float32(err).?[0];
+        std.debug.print("moe gather_rows bits {d}: rel rms {e:.2}\n", .{ bits, rel });
+        try testing.expect(rel < 1e-2);
+    }
 }

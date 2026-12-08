@@ -42,6 +42,7 @@ const vk = @import("verify_kernels.zig");
 const experts = @import("experts.zig");
 const vp = @import("../linear/verify_projection.zig");
 const moe_affine4 = @import("moe_affine4.zig");
+const grows = @import("gather_rows.zig");
 const QuantMode = @import("../../quant/params.zig").QuantMode;
 
 const spec = kc.spec;
@@ -2779,6 +2780,194 @@ fn registerStream(set: *kc.Set) !void {
     try set.add(Stream, .init(set.a, true), .{ .name = "ubench_stream_wide (grid-stride)", .accum = .none, .depth = routeDepth, .out = .f32, .nan = .{ .stated = rule }, .served = &.{ one, .{ .rows = 64, .n = 4096, .k = 2 }, .{ .rows = 64, .n = 4096, .k = 4 } } }, null);
 }
 
+// ── gather_rows: a decode batch's routes sorted by expert ──
+
+const rows_in = [_][*:0]const u8{ "x", "w", "scales", "biases", "eid", "xrow" };
+const rows_launch: metal.Launch = .{ .name = "msv_moe_gather_rows", .inputs = &rows_in, .outputs = &.{"y"}, .source = grows.SOURCE, .header = grows.HEADER, .tg_bytes = 0, .m1 = 1024, .m2 = 1024 };
+
+/// `gather_rows`: route r's x row `xrow[r]` through expert `eid[r]` (sorted, runs of every length) of an affine bank,
+/// held to float64. Shape: rows = routes, n = outputs, k = inputs; x has half as many rows as routes.
+const Rows = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch = &rows_launch,
+    dt: mlx.mlx_dtype = .bfloat16,
+    sp: spec.Spec = undefined,
+    bank: Bank,
+    shape: Shape = undefined,
+    x: []f64 = &.{},
+    eid: []f64 = &.{},
+    xrow: []f64 = &.{},
+    args: [6]mlx.mlx_array = undefined,
+    msg: [256]u8 = undefined,
+
+    fn init(a: std.mem.Allocator, b: u32, g: usize) Rows {
+        return .{ .rig = metal.Rig.init(a), .bank = Bank.init(.affine, b, g) };
+    }
+
+    pub fn deinit(self: *Rows) void {
+        const a = self.rig.a;
+        self.rig.deinit();
+        self.bank.deinit(a);
+        for ([_][]f64{ self.x, self.eid, self.xrow }) |v| a.free(v);
+    }
+
+    fn xrows(shape: Shape) usize {
+        return @max(1, shape.rows / 2);
+    }
+
+    pub fn geometry(self: *const Rows, shape: Shape) ?metal.Geometry {
+        const b = self.bank.aff;
+        if (shape.rows == 0 or !grows.serves(b.bits, @intCast(b.gs), shape.n, shape.k)) return null;
+        var g: metal.Geometry = .{ .grid = .{ 64, @intCast(shape.n / 32), @intCast(shape.rows) }, .tg = .{ 64, 1, 1 } };
+        g.out(&.{ @intCast(shape.rows), @intCast(shape.n) }, self.dt);
+        g.dtype("T", self.dt);
+        g.int("BITS", b.bits);
+        g.int("GS", b.gs);
+        g.int("K", shape.k);
+        g.int("N", shape.n);
+        return g;
+    }
+
+    pub fn prepare(self: *Rows, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        const a = self.rig.a;
+        self.shape = shape;
+        for ([_]*[]f64{ &self.x, &self.eid, &self.xrow }) |v| {
+            a.free(v.*);
+            v.* = &.{};
+        }
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const k = shape.k;
+        const stress = fill == .stress;
+        try self.bank.fill(a, rng, E * shape.n, k, self.dt, stress);
+        self.x = try a.alloc(f64, xrows(shape) * k);
+        if (stress) stressX(rng, self.x, k) else host.uniformInto(rng, self.x, -2, 2, self.dt);
+        // Sorted experts in runs of 1 to 6 (a run past 4 takes two threadgroups), x rows in any order.
+        self.eid = try a.alloc(f64, shape.rows);
+        self.xrow = try a.alloc(f64, shape.rows);
+        var e: usize = rng.uintLessThan(usize, 3);
+        var left: usize = 1 + rng.uintLessThan(usize, 6);
+        for (self.eid, self.xrow) |*d, *xr| {
+            if (left == 0) {
+                e = @min(E - 1, e + 1 + rng.uintLessThan(usize, 2));
+                left = 1 + rng.uintLessThan(usize, 6);
+            }
+            left -= 1;
+            d.* = @floatFromInt(e);
+            xr.* = @floatFromInt(rng.uintLessThan(usize, xrows(shape)));
+        }
+        if (fill == .nonfinite) self.plant();
+        const rig = &self.rig;
+        rig.reset();
+        self.args[0] = try rig.input(self.dt, &.{ @intCast(xrows(shape)), @intCast(k) }, self.x);
+        const b = try self.bank.bind(rig, self.dt, E, shape.n, k);
+        self.args[1] = b[0];
+        self.args[2] = b[1];
+        self.args[3] = b[2];
+        self.args[4] = try rig.input(.uint32, &.{@intCast(shape.rows)}, self.eid);
+        self.args[5] = try rig.input(.uint32, &.{@intCast(shape.rows)}, self.xrow);
+        return true;
+    }
+
+    /// NaN and both infinities into the scales and biases of three routes' expert rows.
+    fn plant(self: *Rows) void {
+        const b = &self.bank.aff;
+        const groups = self.shape.k / b.gs;
+        const n = self.shape.n;
+        const last = self.shape.rows - 1;
+        const row = [3]usize{ @as(usize, @intFromFloat(self.eid[0])) * n + 1, @as(usize, @intFromFloat(self.eid[last / 2])) * n + 2, @as(usize, @intFromFloat(self.eid[last])) * n + 3 };
+        b.scales[row[0] * groups] = std.math.nan(f64);
+        b.scales[row[1] * groups + groups - 1] = std.math.inf(f64);
+        b.biases[row[2] * groups] = -std.math.inf(f64);
+    }
+
+    pub fn run(self: *Rows) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const Rows) usize {
+        return self.shape.rows * self.shape.n;
+    }
+
+    /// Every route's exact dots (`dv`) and their magnitudes (`dm`); `acc` set: the dots summed in it instead.
+    fn dots(self: *Rows, dv: []f64, dm: []f64, acc: ?spec.Accum, order: spec.Order) !void {
+        const a = self.rig.a;
+        const k = self.shape.k;
+        const n = self.shape.n;
+        const w = try a.alloc(f64, 3 * k);
+        defer a.free(w);
+        for (0..self.shape.rows) |r| for (0..n) |j| {
+            self.bank.aff.row(@as(usize, @intFromFloat(self.eid[r])) * n + j, w[0..k], w[k .. 2 * k]);
+            const xr = self.x[@as(usize, @intFromFloat(self.xrow[r])) * k ..][0..k];
+            for (w[2 * k ..], xr) |*o, v| o.* = @abs(v);
+            dm[r * n + j] = host.dot(w[2 * k ..], w[k .. 2 * k])[0];
+            if (acc) |ac| {
+                for (w[0..k], xr) |*o, v| o.* *= v;
+                dv[r * n + j] = spec.sumIn(ac, order, w[0..k]);
+            } else dv[r * n + j] = host.dot(xr, w[0..k])[0];
+        };
+    }
+
+    pub fn reference(self: *Rows, want: []f64, mag: []f64) !void {
+        try self.dots(want, mag, null, .sequential);
+    }
+
+    pub fn simulate(self: *Rows, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        const m = try self.rig.a.alloc(f64, out.len);
+        defer self.rig.a.free(m);
+        try self.dots(out, m, if (acc == .f32) null else acc, order);
+        if (acc == .f32) for (m) |v| if (v >= 0x1p24) return error.StressPastExact;
+    }
+
+    pub fn check(self: *Rows, at: spec.Gate) !?[]const u8 {
+        const a = self.rig.a;
+        const n = self.count();
+        const buf = try a.alloc(f64, 3 * n);
+        defer a.free(buf);
+        try self.dots(buf[0..n], buf[n .. 2 * n], null, .sequential);
+        for (buf[0..n], buf[n .. 2 * n]) |w, *l| l.* = spec.bound(self.sp, self.sp.out, self.shape, w, l.*);
+        const out = self.rig.outputBytes();
+        for (buf[2 * n ..], 0..) |*g, i| g.* = spec.read(self.sp.out, out, i);
+        return host.within(&self.msg, at, buf[2 * n ..], buf[0..n], buf[n .. 2 * n]);
+    }
+
+    /// The shipped wrapper on the same inputs.
+    fn wrapper(self: *Rows) ![]const u8 {
+        const b = self.bank.aff;
+        const y = (try grows.gatherRows(self.rig.stream(), self.args[0], self.args[1], self.args[2], self.args[3], self.args[4], self.args[5], b.bits, @intCast(b.gs))) orelse return error.Declined;
+        defer _ = mlx.mlx_array_free(y);
+        return self.rig.bytesOf(&.{y});
+    }
+};
+
+fn registerRows(set: *kc.Set) !void {
+    // DeepSeek-V4.1's banks (gate|up over 5120, down over 2304) and GLM's, N cut to a few hundred.
+    const served: []const Shape = &.{ .{ .rows = 24, .n = 256, .k = 2304 }, .{ .rows = 40, .n = 128, .k = 5120 } };
+    inline for (.{ .{ 2, 64 }, .{ 3, 64 }, .{ 4, 64 }, .{ 5, 32 }, .{ 6, 128 }, .{ 8, 32 } }) |bg| {
+        var r = Rows.init(set.a, bg[0], bg[1]);
+        r.sp = rowsSpec(std.fmt.comptimePrint("gather_rows bf16 ({d}-bit g{d})", .{ bg[0], bg[1] }), served);
+        try set.add(Rows, r, r.sp, null);
+    }
+    var r = Rows.init(set.a, 4, 64);
+    r.dt = .float16;
+    r.sp = rowsSpec("gather_rows f16 (4-bit g64)", served);
+    r.sp.out = host.elemOf(.float16);
+    try set.add(Rows, r, r.sp, null);
+}
+
+fn rowsSpec(comptime name: []const u8, served: []const Shape) spec.Spec {
+    return .{
+        .name = name,
+        .accum = .f32,
+        .depth = depthK,
+        .out = .bf16,
+        // rows: a threadgroup's 4 routes of a run; n: 32 rows a threadgroup; k: one pass of the lanes (8 values each).
+        .tiles = .{ .{ .size = 4, .step = 1, .min = 1 }, .{ .size = 32, .step = 32, .min = 32 }, .{ .size = 256, .step = 256, .min = 256 } },
+        .served = served,
+    };
+}
+
 pub fn register(set: *kc.Set) !void {
     try registerGathers(set);
     try registerFp4(set);
@@ -2786,6 +2975,7 @@ pub fn register(set: *kc.Set) !void {
     try registerVerify(set);
     try registerNax(set);
     try registerStream(set);
+    try registerRows(set);
 }
 
 fn registerGathers(set: *kc.Set) !void {
@@ -3163,4 +3353,20 @@ test "kernel contract moe: NAX gather kernels pass gates 1-4" {
     try std.testing.expectEqual(@as(usize, 0), t.skipped);
     try std.testing.expectEqual(mine.items.len, t.passed);
     try std.testing.expectEqual(@as(usize, 0), t.problems());
+}
+
+test "kernel contract moe: the gather_rows launch is gatherRows's bytes" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try registerRows(&set);
+    for (set.kernels.items) |k| {
+        const t: *Rows = @ptrCast(@alignCast(k.ctx));
+        try std.testing.expect(try t.prepare(k.spec.served[0], .random, 7));
+        try t.run();
+        const ours = try a.dupe(u8, t.rig.outputBytes());
+        defer a.free(ours);
+        try std.testing.expectEqualSlices(u8, try t.wrapper(), ours);
+    }
 }

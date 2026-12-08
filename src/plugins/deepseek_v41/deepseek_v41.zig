@@ -22,6 +22,7 @@ const gather_qmv = @import("../../sdk/blocks/moe/gather_qmv.zig");
 const params = @import("../../sdk/quant/params.zig");
 const gguf_kernels = @import("../../sdk/quant/gguf/kernels.zig");
 const gather_nax = @import("../../sdk/blocks/moe/gather_qmm_nax.zig");
+const gather_rows = @import("../../sdk/blocks/moe/gather_rows.zig");
 const log = @import("../../sdk/util/log.zig");
 const clampedSwiGLU = @import("../../sdk/blocks/mlp/activations.zig").clampedSwiGLU;
 const engram = @import("engram.zig");
@@ -4284,6 +4285,11 @@ pub fn moeKernel(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, ins: []const A, sh
 }
 
 pub fn routed(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, wts: A) !A {
+    if (dim(x, 0) >= ROWS_SORTED_MIN) if (try routedRows(sc, m, &ly.experts, x, idx, wts)) |y| return y;
+    return routedGather(sc, m, ly, x, idx, wts);
+}
+
+fn routedGather(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, wts: A) !A {
     const L = dim(x, 0);
     const k = dim(idx, 1);
     const d = dim(x, 1);
@@ -4296,6 +4302,54 @@ pub fn routed(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, 
     const act = try sc.astype(try sc.mul(try clampedSwiglu(sc, gt, up, limit), try sc.reshape(wts, &.{ ci(L), ci(k), 1, 1 })), m.act);
     const dn = try gatherMm(sc, act, &e.down, if (one) m.lhs_dn else none, uidx, false); // [L, k, 1, d]
     return sc.sum(try sc.astype(try sc.reshape(dn, &.{ ci(L), ci(k), ci(d) }), .float32), 1, false);
+}
+
+/// Rows from which `routed` sorts its routes by expert (`routedRows`).
+pub const ROWS_SORTED_MIN = 32;
+
+fn rowsBankOk(b: *const Bank, k: usize) bool {
+    return b.qp.mode == .affine and b.b.ctx != null and gather_rows.serves(b.qp.bits, b.qp.group_size, @intCast(dim(b.w, 1)), k);
+}
+
+fn bankRows(sc: *Scope, b: *const Bank, x: A, eid: A, xrow: A) !A {
+    return sc.keep((try gather_rows.gatherRows(sc.s, x, b.w, b.s, b.b, eid, xrow, b.qp.bits, b.qp.group_size)) orelse return error.MlxError);
+}
+
+/// `routed` over routes sorted by expert (`gather_rows`): a wide batch reads each expert once for up to four of its
+/// routes, where `gather_qmm` reads it once a route; null where a bank is not an affine width it serves.
+fn routedRows(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x: A, idx: A, wts: A) !?A {
+    const L = dim(x, 0);
+    const k = dim(idx, 1);
+    const d = dim(x, 1);
+    const R = L * k;
+    if (!mlx.streamIsGpu(sc.s)) return null;
+    const ups: []const Bank = if (e.gu) |*g| g[0..1] else &.{ e.gate, e.up };
+    for (ups) |*b| if (!rowsBankOk(b, d)) return null;
+    if (!rowsBankOk(&e.down, dim(e.down.w, 2) * 32 / e.down.qp.bits)) return null;
+    const flat = try sc.reshape(try sc.astype(idx, .uint32), &.{ci(R)});
+    var o = mlx.mlx_array_new();
+    const order = try sc.res(mlx.mlx_argsort_axis(&o, flat, 0, sc.s), &o);
+    const eid = try sc.take(flat, order, 0);
+    const of_row = try sc.reshape(try sc.broadcast(try sc.reshape(try sc.arange(0, L), &.{ ci(L), 1 }), &.{ ci(L), ci(k) }), &.{ci(R)});
+    const xrow = try sc.astype(try sc.take(of_row, order, 0), .uint32);
+    const x2 = try sc.reshape(x, &.{ ci(L), ci(d) });
+    var gt: A = undefined;
+    var up: A = undefined;
+    if (e.gu) |*g| {
+        const y = try bankRows(sc, g, x2, eid, xrow);
+        const n = dim(y, -1) / 2;
+        gt = try sc.slice(y, -1, 0, n);
+        up = try sc.slice(y, -1, n, 2 * n);
+    } else {
+        gt = try bankRows(sc, &e.gate, x2, eid, xrow);
+        up = try bankRows(sc, &e.up, x2, eid, xrow);
+    }
+    const ws = try sc.reshape(try sc.take(try sc.reshape(wts, &.{ci(R)}), order, 0), &.{ ci(R), 1 });
+    const act = try sc.astype(try sc.mul(try clampedSwiglu(sc, gt, up, m.cfg.dsv4_swiglu_limit), ws), m.act);
+    const dn = try bankRows(sc, &e.down, act, eid, try sc.astype(try sc.arange(0, R), .uint32)); // [R, d] sorted
+    var o2 = mlx.mlx_array_new();
+    const inv = try sc.res(mlx.mlx_argsort_axis(&o2, order, 0, sc.s), &o2);
+    return try sc.sum(try sc.astype(try sc.reshape(try sc.take(dn, inv, 0), &.{ ci(L), ci(k), ci(d) }), .float32), 1, false);
 }
 
 /// A slot bank's projection over `in_dim` inputs: MXFP4 when it carries no biases, else the pack's affine width and
@@ -8948,6 +9002,61 @@ const FfnFixture = struct {
         return hcExpand(&f.sc, x1, try withShared(&f.sc, &f.m, &f.ly, h, try routed(&f.sc, &f.m, &f.ly, h, idx, wts)), sp);
     }
 };
+
+// Bar: a wide batch's routes sorted through `gather_rows` are as close to f32 truth as `gather_qmm`'s, every width.
+test "dsv41 routed rows: sorted routes match the gathered path's distance from f32 truth, every routed width" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const L = 40;
+    const k = 6;
+    const d = 512;
+    const inter = 512;
+    for ([_]u32{ 2, 3, 4, 8 }) |bits| {
+        const f = try FfnFixture.init(gpa, 16, d, inter, bits, .affine);
+        defer f.deinit(gpa);
+        const sc = &f.sc;
+        var key = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(key);
+        try mlx.check(mlx.mlx_random_key(&key, 5));
+        var hx = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_random_normal(&hx, &[_]c_int{ L, d }, 2, .bfloat16, 0, 1, key, sc.s));
+        const h = try sc.keep(hx);
+        var ids: [L * k]u32 = undefined;
+        var ws: [L * k]f32 = undefined;
+        for (0..L) |r| for (0..k) |j| { // distinct experts a row, runs of every length
+            ids[r * k + j] = @intCast((r * 5 + j * 2 + r / 4) % 16);
+            ws[r * k + j] = 0.5 / @as(f32, @floatFromInt(j + 1));
+        };
+        const idx = try sc.keep(mlx.mlx_array_new_data(&ids, &[_]c_int{ L, k }, 2, .uint32));
+        const wts = try sc.keep(mlx.mlx_array_new_data(&ws, &[_]c_int{ L, k }, 2, .float32));
+        const rows = (try routedRows(sc, &f.m, &f.ly.experts, h, idx, wts)).?;
+        const gath = try routedGather(sc, &f.m, &f.ly, h, idx, wts);
+        const flat = try sc.reshape(idx, &.{L * k});
+        const hf = try sc.reshape(try sc.astype(h, .float32), &.{ L, 1, d, 1 });
+        const hb = try sc.reshape(try sc.broadcast(hf, &.{ L, k, d, 1 }), &.{ L * k, d, 1 });
+        const hu = try sc.reshape(try sc.matmul(try sc.take(f.dq[0], flat, 0), hb), &.{ L * k, 2 * inter });
+        const a32 = try sc.mul(try clampedSwiglu(sc, try sc.slice(hu, 1, 0, inter), try sc.slice(hu, 1, inter, 2 * inter), 10), try sc.reshape(wts, &.{ L * k, 1 }));
+        const dn = try sc.matmul(try sc.take(f.dq[1], flat, 0), try sc.reshape(a32, &.{ L * k, inter, 1 }));
+        const truth = try sc.sum(try sc.reshape(dn, &.{ L, k, d }), 1, false);
+        const ro = try hostF32(rows);
+        defer gpa.free(ro);
+        const go = try hostF32(gath);
+        defer gpa.free(go);
+        const t = try hostF32(truth);
+        defer gpa.free(t);
+        var er: f64 = 0;
+        var eg: f64 = 0;
+        var tt: f64 = 0;
+        for (ro, go, t) |a, b, r| {
+            er += (a - r) * (a - r);
+            eg += (b - r) * (b - r);
+            tt += r * r;
+        }
+        std.debug.print("bits {d}: rows-truth {e:.2}, gather-truth {e:.2} (rel rms)\n", .{ bits, @sqrt(er / tt), @sqrt(eg / tt) });
+        try testing.expect(@sqrt(er / tt) < 1e-2);
+        try testing.expect(@sqrt(er) <= 1.25 * @sqrt(eg) + 1e-4 * @sqrt(tt));
+    }
+}
 
 test "dsv41 ffn decode: the two kernels are no further from f32 truth than the composed path, every routed width, affine and mxfp8 shared" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;

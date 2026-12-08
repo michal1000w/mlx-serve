@@ -34,7 +34,7 @@ Ling 3.0 (`plugins/bailing_hybrid`) run on the KDA-hybrid base, `sdk/bases/kda_h
   `Forward.positions`; captures = the stream MEAN; a batched tick is one forward of up to `BATCH_ROWS_MAX` rows: the KDA and
   DSA projections run once over every row, each slot's DSA cache and attention by its own call, the KDA step four
   slots a launch (`kda_recurrence.decodeSlots`); the MoE takes its fused kernel up to 16 rows and the block's
-  gathered kernels past it. With streamed experts rows go in groups of 16 (the fused MoE's width, so a 16-row batch is the in-memory forward), each evaluated before the next fetches (its
+  gathered kernels past it (`gather_rows` while experts average under 8 routes). With streamed experts rows go in groups of 16 (the fused MoE's width, so a 16-row batch is the in-memory forward), each evaluated before the next fetches (its
   misses rewrite the slot rows the group's last layer reads).
 - Spec: `trunk_weight` (embedding table and head, both KDA hybrids); `SpecHooks.head` = `head.zig`, the `mtp.0` layer
   read with the trunk and made resident by `load`, its block over the head's one-layer cache at the cache's OWN length (`CacheOps.len`),
