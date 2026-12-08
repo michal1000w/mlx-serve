@@ -114,6 +114,11 @@ pub fn hidden(m: *Model, st: *const Step, token_ids: Array) !Array {
         };
         if (is_prefill and st.eval_every > 0 and ((li + 1) % st.eval_every == 0 or li + 1 == n_layers)) {
             try st.slots.evalWith(stream, @intCast(li + 1));
+        } else if (st.batched and deferred == null and li + 1 < n_layers) {
+            // The GPU runs this layer while the next one is built.
+            const vec = mlx.mlx_vector_array_new_data(&[_]Array{stream}, 1);
+            defer _ = mlx.mlx_vector_array_free(vec);
+            try mlx.check(mlx.mlx_async_eval(vec));
         }
     }
     if (deferred) |*df| {
