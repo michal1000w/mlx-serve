@@ -162,7 +162,9 @@ pub const Caps = packed struct(u64) {
     /// costs one forward fewer, and its rows then agree with a restore of it in the order class, not bit for bit. The
     /// host honors it only where the NAX verify kernels are available (M5 and later): a parse cannot ask the device.
     folds_prompt_tail: bool = false,
-    _: u28 = 0,
+    /// A `.prefill` forward takes several slots' prompts laid end to end (`Forward.row_counts`).
+    prefill_rows: bool = false,
+    _: u27 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -814,6 +816,15 @@ pub const Forward = extern struct {
     /// bidirectional prompt); recurrent layers stay causal. Read it only when `size` reaches it. Aligned past the
     /// older struct's end: in `mask_add_global_only`'s padding an older host's `size` would already reach it.
     bidirectional: bool align(8) = false,
+    /// A `.prefill` over several slots (`Caps.prefill_rows`): slot i's rows, laid end to end in `ids` `[1, sum]`
+    /// (`rows` is the sum). `.last_row` logits are each slot's last row, `[1, slots, vocab]`; hidden rows are every
+    /// row. Empty = one slot. Read it only when `size` reaches it.
+    row_counts: Span(u32) = .{},
+
+    pub fn rowCounts(f: *const Forward) []const u32 {
+        if (f.size < @offsetOf(Forward, "row_counts") + @sizeOf(Span(u32))) return &.{};
+        return f.row_counts.slice();
+    }
 
     pub fn maskAddGlobalOnly(f: *const Forward) bool {
         return f.size >= @offsetOf(Forward, "mask_add_global_only") + @sizeOf(bool) and f.mask_add_global_only;
@@ -1446,9 +1457,23 @@ test "abi plugin: caps fit one word with the generic defaults" {
 // runs its chunks and the tail span), and no bit after it is a cap.
 test "abi plugin: an older plugin's caps word ends at lora, and reads folds_prompt_tail unset" {
     try testing.expectEqual(@bitOffsetOf(Caps, "lora") + 1, @bitOffsetOf(Caps, "folds_prompt_tail"));
-    try testing.expectEqual(@bitOffsetOf(Caps, "folds_prompt_tail") + 1, @bitOffsetOf(Caps, "_"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "folds_prompt_tail")) - 1);
     try testing.expect(older.lora and !older.folds_prompt_tail);
+}
+
+test "abi plugin: an older plugin's caps word ends at folds_prompt_tail, and reads prefill_rows unset" {
+    try testing.expectEqual(@bitOffsetOf(Caps, "folds_prompt_tail") + 1, @bitOffsetOf(Caps, "prefill_rows"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "prefill_rows") + 1, @bitOffsetOf(Caps, "_"));
+    const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "prefill_rows")) - 1);
+    try testing.expect(older.folds_prompt_tail and !older.prefill_rows);
+}
+
+test "abi plugin: a Forward of an older size reads no row counts" {
+    const counts = [_]u32{ 3, 4 };
+    var f: Forward = .{ .mode = .prefill, .rows = 7, .tokens = .{}, .row_counts = .of(&counts) };
+    try testing.expectEqualSlices(u32, &counts, f.rowCounts());
+    f.size = @offsetOf(Forward, "row_counts");
+    try testing.expectEqual(@as(usize, 0), f.rowCounts().len);
 }
 
 test "abi plugin: an older plugin's caps word ends before prompt_last_row, which it reads unset" {

@@ -45,13 +45,15 @@ fn headMm(m: *const Model, x: Array, q: *const trunk.Linear, transpose: bool) !A
 
 /// The rows a batched tick carries per trunk forward, so that many slots share one read of every weight; the MoE takes
 /// its one-kernel decode up to `glm5.MOE_DECODE_MAX_ROWS` rows and the block's gathered kernels past it.
-pub const BATCH_ROWS_MAX = 128;
+pub const BATCH_ROWS_MAX = 256;
 
 /// One forward's inputs beyond the token ids.
 pub const Step = struct {
     slots: Slots,
     /// A batched tick: `ids` holds one next token per slot as rows of one window.
     batched: bool = false,
+    /// A joined prefill: slot i's prompt rows, laid end to end in `ids`; empty = one slot.
+    spans: []const u32 = &.{},
     /// Per-row KDA state capture (a speculative verify).
     capture: bool = false,
     /// Layers whose stream mean is published (DFlash), and where.
@@ -162,6 +164,7 @@ fn sublayer(m: *Model, st: *const Step, stream: *Array, deferred: *?glm5.Deferre
 
 fn branch(m: *Model, st: *const Step, normed: Array, lw: *const Layer, attn: bool, li: usize, batch: c_int, seq_len: c_int, is_prefill: bool) !Array {
     if (st.batched) return branchSlots(m, st.slots, normed, lw, attn, li);
+    if (attn and st.spans.len > 0) return branchSpans(m, st, normed, lw, li);
     return if (attn) switch (lw.mixer) {
         .kda => |*la| try slots_mod.kda(m, st.slots, 0, normed, la, @intCast(li), batch, seq_len, is_prefill, st.capture),
         .dsa => |*d| try dsaAttn(m, st.slots, 0, normed, d, @intCast(li), batch, seq_len),
@@ -170,6 +173,32 @@ fn branch(m: *Model, st: *const Step, normed: Array, lw: *const Layer, attn: boo
         .moe => |*mw| try glm_moe.forward(mw, m.s, normed),
         .dense => |*dw| try m.denseMlp(dw, normed),
     };
+}
+
+/// A joined prefill's attention branch: each slot's mixer over its own rows and state.
+fn branchSpans(m: *Model, st: *const Step, normed: Array, lw: *const Layer, li: usize) !Array {
+    var parts: [BATCH_ROWS_MAX]Array = undefined;
+    var built: usize = 0;
+    defer for (parts[0..built]) |p| {
+        _ = mlx.mlx_array_free(p);
+    };
+    const hidden_w = mlx.getShape(normed)[2];
+    var start: c_int = 0;
+    for (st.spans, 0..) |cnt, i| {
+        const len: c_int = @intCast(cnt);
+        var x = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x);
+        try mlx.check(mlx.mlx_slice(&x, normed, &[_]c_int{ 0, start, 0 }, 3, &[_]c_int{ 1, start + len, hidden_w }, 3, &[_]c_int{ 1, 1, 1 }, 3, m.s));
+        const one: Slots = .{ .ops = st.slots.ops, .caches = st.slots.caches[i .. i + 1], .positions = st.slots.positions[i .. i + 1] };
+        parts[built] = switch (lw.mixer) {
+            .kda => |*la| try slots_mod.kda(m, one, 0, x, la, @intCast(li), 1, len, len > 1, false),
+            .dsa => |*d| try dsaAttn(m, one, 0, x, d, @intCast(li), 1, len),
+            .mla => return error.GlmLayerIsMla,
+        };
+        built += 1;
+        start += len;
+    }
+    return concatAxis1(m.s, parts[0..built]);
 }
 
 /// One batched tick's branch: `normed` `[1, N, H]` holds N slots' next-token rows. The MLP and the projections read
@@ -183,6 +212,7 @@ fn branchSlots(m: *Model, sl: Slots, normed: Array, lw: *const Layer, attn: bool
         .kda => |*la| return kdaSlots(m, sl, normed, la, @intCast(li)),
         .mla => return error.GlmLayerIsMla,
         .dsa => |*d| {
+            if (sl.len() >= DSA_JOINED_MIN_ROWS) return dsaSlots(m, sl, normed, d, @intCast(li));
             var rows: [BATCH_ROWS_MAX]Array = undefined;
             var built: usize = 0;
             defer for (rows[0..built]) |r| {
@@ -411,30 +441,7 @@ fn dsaCore(m: *const Model, sl: Slots, slot: usize, x: Array, p: *const DsaProj,
     const lat4 = p.lat4;
     const idx_new = p.idx_new;
 
-    // A row that completes a pool stores the pool's key (`glm5.withPooledKeys`).
-    const idx_rows = blk: {
-        var rows3 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(rows3);
-        try mlx.check(mlx.mlx_reshape(&rows3, idx_new, &[_]c_int{ batch, seq_len, 2 * ihd }, 3, s));
-        const kpool: c_int = @intCast(cfg.dsa_index_kpool);
-        const n_prev: c_int = @min(@as(c_int, @intCast(offset)), kpool - 1);
-        var prev = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(prev);
-        if (n_prev > 0) {
-            var cached = try sl.view(slot, layer, s);
-            defer cached.deinit();
-            const vsh = mlx.getShape(cached.v);
-            var tail = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(tail);
-            try mlx.check(mlx.mlx_slice(&tail, cached.v, &[_]c_int{ 0, 0, vsh[2] - n_prev, 0 }, 4, &[_]c_int{ vsh[0], vsh[1], vsh[2], vsh[3] }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
-            try mlx.check(mlx.mlx_reshape(&prev, tail, &[_]c_int{ batch, n_prev, 2 * ihd }, 3, s));
-        } else _ = mlx.mlx_array_set(&prev, rows3);
-        const pooled = try glm5.withPooledKeys(s, prev, rows3, d.idx_ape, @intCast(offset), .{ .topk = @intCast(cfg.dsa_index_topk), .kpool = kpool, .heads = ih, .head_dim = ihd });
-        defer _ = mlx.mlx_array_free(pooled);
-        var r4 = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_reshape(&r4, pooled, &[_]c_int{ batch, 1, seq_len, 2 * ihd }, 4, s));
-        break :blk r4;
-    };
+    const idx_rows = try pooledIdxRows(m, sl, slot, idx_new, d, layer, offset, batch, seq_len);
     defer _ = mlx.mlx_array_free(idx_rows);
     var view = try sl.append(slot, layer, lat4, idx_rows, s);
     defer view.deinit();
@@ -555,6 +562,134 @@ fn dsaCore(m: *const Model, sl: Slots, slot: usize, x: Array, p: *const DsaProj,
     defer _ = mlx.mlx_array_free(flat);
     try mlx.check(mlx.mlx_reshape(&flat, ot, &[_]c_int{ batch, seq_len, heads * hd }, 3, s));
     return glm5.withDependency(flat, view.v);
+}
+
+/// From this many slots a batched tick's DSA reads its per-head and indexer weights once for every slot (`dsaSlots`);
+/// below it each slot's call projects its own row, bit for bit the legacy row groups.
+const DSA_JOINED_MIN_ROWS = 16;
+
+/// DSA over N slots' rows `x` `[1, N, H]`: the absorbed queries, the indexer's queries and weights and the value
+/// unembedding over every row at once; each slot's cache append, selection and latent attention its own.
+fn dsaSlots(m: *const Model, sl: Slots, x: Array, d: *const trunk.Dsa, layer: u32) !Array {
+    const cfg = m.c;
+    const s = m.s;
+    const n: c_int = @intCast(sl.len());
+    const heads: c_int = @intCast(cfg.num_attention_heads);
+    const hd: c_int = @intCast(cfg.dsa_head_dim);
+    const r: c_int = @intCast(cfg.dsa_kv_lora_rank);
+    const ihd: c_int = @intCast(cfg.dsa_index_head_dim);
+    const ih: c_int = @intCast(cfg.dsa_index_heads);
+    const ix = glm5.Indexer{ .topk = @intCast(cfg.dsa_index_topk), .kpool = @intCast(cfg.dsa_index_kpool), .heads = ih, .head_dim = ihd };
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+    var p = try dsaProject(m, x, d, 1, n);
+    defer p.deinit();
+    const q_abs = try headMm(m, p.qh, &d.embed_q, true); // [1, H, N, r]
+    defer _ = mlx.mlx_array_free(q_abs);
+    var sparse = false;
+    for (0..sl.len()) |i| sparse = sparse or !glm5.selectsAll(@intCast(sl.positions[i] + 1), ix);
+    var q_idx = mlx.mlx_array_new(); // [1, N, ih, ihd]
+    defer _ = mlx.mlx_array_free(q_idx);
+    var wts = mlx.mlx_array_new(); // f32 [1, N, ih], scaled by ih^-0.5
+    defer _ = mlx.mlx_array_free(wts);
+    if (sparse) {
+        const q_idx_flat = try m.mm(&d.idx_wq_b, p.q_resid);
+        defer _ = mlx.mlx_array_free(q_idx_flat);
+        try mlx.check(mlx.mlx_reshape(&q_idx, q_idx_flat, &[_]c_int{ 1, n, ih, ihd }, 4, s));
+        const wp = try m.mm(&d.idx_wproj, x);
+        defer _ = mlx.mlx_array_free(wp);
+        var wpf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wpf);
+        try mlx.check(mlx.mlx_astype(&wpf, wp, .float32, s));
+        const hscale = mlx.mlx_array_new_float(1.0 / @sqrt(@as(f32, @floatFromInt(ih))));
+        defer _ = mlx.mlx_array_free(hscale);
+        try mlx.check(mlx.mlx_multiply(&wts, wpf, hscale, s));
+    }
+    var rows: [BATCH_ROWS_MAX]Array = undefined;
+    var built: usize = 0;
+    defer for (rows[0..built]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    for (0..sl.len()) |i| {
+        const offset: usize = sl.positions[i];
+        const t: c_int = @intCast(offset + 1);
+        const idx_new = try contiguousRow(p.idx_new, 2, i, s);
+        defer _ = mlx.mlx_array_free(idx_new);
+        const idx_rows = try pooledIdxRows(m, sl, i, idx_new, d, layer, offset, 1, 1);
+        defer _ = mlx.mlx_array_free(idx_rows);
+        const lat4 = try contiguousRow(p.lat4, 2, i, s);
+        defer _ = mlx.mlx_array_free(lat4);
+        var view = try sl.append(i, layer, lat4, idx_rows, s);
+        defer view.deinit();
+        const q = try contiguousRow(q_abs, 2, i, s); // [1, H, 1, r]
+        defer _ = mlx.mlx_array_free(q);
+        const o = if (glm5.selectsAll(t, ix)) blk: {
+            var keys = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(keys);
+            try mlx.check(mlx.mlx_reshape(&keys, view.k, &[_]c_int{ 1, t, r }, 3, s));
+            break :blk try glm5.latentAttendFolded(s, q, keys, null, scale);
+        } else blk: {
+            const qi = try contiguousRow(q_idx, 1, i, s);
+            defer _ = mlx.mlx_array_free(qi);
+            const wi = try contiguousRow(wts, 1, i, s);
+            defer _ = mlx.mlx_array_free(wi);
+            var idx_cache = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(idx_cache);
+            try mlx.check(mlx.mlx_reshape(&idx_cache, view.v, &[_]c_int{ 1, t, 2 * ihd }, 3, s));
+            const sel = try glm5.selectTokens(s, qi, wi, idx_cache, ix);
+            defer _ = mlx.mlx_array_free(sel);
+            break :blk try glm5.sparseLatentAttention(s, q, view.k, sel, scale, 64);
+        };
+        defer _ = mlx.mlx_array_free(o);
+        rows[i] = try glm5.withDependency(o, view.v);
+        built += 1;
+    }
+    var o_lat = mlx.mlx_array_new(); // [1, H, N, r]
+    defer _ = mlx.mlx_array_free(o_lat);
+    {
+        const vec = mlx.mlx_vector_array_new_data(&rows, built);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        try mlx.check(mlx.mlx_concatenate_axis(&o_lat, vec, 2, s));
+    }
+    const o = try headMm(m, o_lat, &d.unembed, true); // [1, H, N, hd]
+    defer _ = mlx.mlx_array_free(o);
+    var ot = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ot);
+    try mlx.check(mlx.mlx_transpose_axes(&ot, o, &[_]c_int{ 0, 2, 1, 3 }, 4, s));
+    var flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(flat);
+    try mlx.check(mlx.mlx_reshape(&flat, ot, &[_]c_int{ 1, n, heads * hd }, 3, s));
+    return m.mm(&d.o, flat);
+}
+
+/// Slot `slot`'s indexer rows for the new rows `idx_new` at `offset`: a row that completes a pool stores the pool's key
+/// (`glm5.withPooledKeys`).
+fn pooledIdxRows(m: *const Model, sl: Slots, slot: usize, idx_new: Array, d: *const trunk.Dsa, layer: u32, offset: usize, batch: c_int, seq_len: c_int) !Array {
+    const cfg = m.c;
+    const s = m.s;
+    const ihd: c_int = @intCast(cfg.dsa_index_head_dim);
+    const ih: c_int = @intCast(cfg.dsa_index_heads);
+
+    var rows3 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(rows3);
+    try mlx.check(mlx.mlx_reshape(&rows3, idx_new, &[_]c_int{ batch, seq_len, 2 * ihd }, 3, s));
+    const kpool: c_int = @intCast(cfg.dsa_index_kpool);
+    const n_prev: c_int = @min(@as(c_int, @intCast(offset)), kpool - 1);
+    var prev = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(prev);
+    if (n_prev > 0) {
+        var cached = try sl.view(slot, layer, s);
+        defer cached.deinit();
+        const vsh = mlx.getShape(cached.v);
+        var tail = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(tail);
+        try mlx.check(mlx.mlx_slice(&tail, cached.v, &[_]c_int{ 0, 0, vsh[2] - n_prev, 0 }, 4, &[_]c_int{ vsh[0], vsh[1], vsh[2], vsh[3] }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+        try mlx.check(mlx.mlx_reshape(&prev, tail, &[_]c_int{ batch, n_prev, 2 * ihd }, 3, s));
+    } else _ = mlx.mlx_array_set(&prev, rows3);
+    const pooled = try glm5.withPooledKeys(s, prev, rows3, d.idx_ape, @intCast(offset), .{ .topk = @intCast(cfg.dsa_index_topk), .kpool = kpool, .heads = ih, .head_dim = ihd });
+    defer _ = mlx.mlx_array_free(pooled);
+    var r4 = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_reshape(&r4, pooled, &[_]c_int{ batch, 1, seq_len, 2 * ihd }, 4, s));
+    return r4;
 }
 
 /// `a` from index `from` on along `axis`, a new reference.

@@ -1,14 +1,16 @@
-//! Batched prefill (qwen4_exp): prompts admitted together forward as one (`Trunk.forwardQwen4PrefillRows`). Each slot's
-//! prefill runs as usual until its chunk loop, where it arrives here and the scheduler prefills the next slot; the last
-//! arrival runs the joint forwards (chunk spans, each checkpoint, tail spans), and every prefill then reads its own
-//! rows (`Row.take`) and checkpoint (`Row.takeCheckpoint`) in place of forwarding. Until it runs, a request that
-//! arrived meanwhile joins it from `pending` (the scheduler's `BatchRun.recruit`).
+//! Batched prefill (qwen4_exp, and a served model with `Caps.prefill_rows`): prompts admitted together forward as one
+//! (`Trunk.forwardQwen4PrefillRows`, `driver.forwardPrefillRows`). Each slot's prefill runs as usual until its chunk
+//! loop, where it arrives here and the scheduler prefills the next slot; the last arrival runs the joint forwards
+//! (chunk spans, each checkpoint, tail spans), and every prefill then reads its own rows (`Row.take`) and checkpoint
+//! (`Row.takeCheckpoint`) in place of forwarding. Until it runs, a request that arrived meanwhile joins it from
+//! `pending` (the scheduler's `BatchRun.recruit`).
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../../sdk/util/log.zig");
 const modules = @import("../modules/call.zig");
 const intree = @import("../plugin/intree.zig");
+const plugin_driver = @import("../plugin/driver.zig");
 const checkpoint = @import("../ssm/checkpoint.zig");
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
 const Transformer = @import("../transformer.zig").Transformer;
@@ -27,11 +29,19 @@ pub const Fact = struct { model: usize, eligible: bool };
 /// What the grouping reads off a slot: a text-only qwen4_exp prompt whose spec wiring forwards nothing of its own.
 pub fn factOf(slot: *Slot, no_batched_decode: bool) Fact {
     const xfm = slot.model.transformer orelse return .{ .model = 0, .eligible = false };
-    const eligible = !no_batched_decode and intree.inner(xfm) != null and !slot.warm and
+    const eligible = !no_batched_decode and (intree.inner(xfm) != null or joinsPrefill(xfm, slot)) and !slot.warm and
         slot.vision_embeddings == null and slot.mrope_pos == null and slot.media.len == 0 and
         !slot.prompt_logprobs and slot.speech == null and slot.dflash == null and
         !(slot.enable_drafter and slot.drafter != null) and slotUncachedTail(slot) <= GROUP_MAX_TAIL;
     return .{ .model = @intFromPtr(slot.model), .eligible = eligible };
+}
+
+/// A served model that takes several prompts in one prefill forward (`Caps.prefill_rows`), for a request that
+/// changes nothing about the model's state.
+fn joinsPrefill(xfm: *const Transformer, slot: *const Slot) bool {
+    if (xfm.plugin == null or slot.cache_variant != 0) return false;
+    const caps = xfm.config.plugin.?.parsed.caps;
+    return caps.prefill_rows and !caps.owns_decode_state;
 }
 
 /// `order` = the group first (the eligible slots of the first eligible one's model, at most `MAX_BATCH_ROWS`), then
@@ -157,7 +167,8 @@ pub const Group = struct {
     }
 
     fn joint(g: *Group) !void {
-        const t = intree.inner(g.xfm) orelse return error.PrefillRowsUnsupported;
+        const t = intree.inner(g.xfm);
+        if (t == null and g.xfm.plugin == null) return error.PrefillRowsUnsupported;
         for (g.rows[0..g.n]) |*row| try g.xfm.ssmGroupRelease(row.ctx);
         const chunk_tokens = try g.forwardSpans(t, .chunk);
         // The snapshot a chunk loop takes at its end, before the tails move the state on.
@@ -208,7 +219,9 @@ pub const Group = struct {
         }
         if (m == 0) return 0;
         var out: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
-        try modules.call("qwen4_prefill_rows", .{ t, tokens[0..m], ctxs[0..m], out[0..m] });
+        if (t) |trunk| {
+            try modules.call("qwen4_prefill_rows", .{ trunk, tokens[0..m], ctxs[0..m], out[0..m] });
+        } else try plugin_driver.forwardPrefillRows(g.xfm, g.xfm.plugin.?, tokens[0..m], ctxs[0..m], out[0..m]);
         for (spans[0..m], out[0..m]) |span, logits| span.logits = logits;
         return total;
     }

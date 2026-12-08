@@ -143,6 +143,7 @@ fn glmFacts(c: *const Config, p: *abi.Parsed) void {
         .batches_decode = true,
         // Each slot's DSA cache is advanced by its own call: a batched tick never pads or stacks KV.
         .batch_pads_kv = false,
+        .prefill_rows = true,
         .moe = c.num_experts > 0,
         .experts_stream = c.num_experts > 0,
         .dflash_capture = true,
@@ -186,7 +187,7 @@ test "glm5_next config: the mlx-community pack parses into the shell, its facts 
     try testing.expectEqual(@as(u32, 45), p.shell.num_hidden_layers);
     try testing.expectEqual(@as(u32, 256), p.shell.head_dim);
     try testing.expectEqual(@as(u32, 11), c.attnLayerCount());
-    try testing.expect(p.caps.batches_decode and !p.caps.batch_pads_kv and p.caps.moe and p.caps.images);
+    try testing.expect(p.caps.batches_decode and p.caps.prefill_rows and !p.caps.batch_pads_kv and p.caps.moe and p.caps.images);
     try testing.expectEqualStrings("glm5-pooled-keys-v2", p.cache.layout_namespace.slice());
     try testing.expectEqualStrings("language_model.model", c.weight_prefix);
     try testing.expectEqual(@as(f32, -5.0), c.kda_gate_lower_bound);
@@ -202,7 +203,7 @@ test "glm5_next config: a streaming pack beside its bank parses streamed, serial
     var p: abi.Parsed = .{};
     try testing.expect(parse(&dir, abi.Str.of(json), .{}, null, true, &p).isOk());
     defer freeParsed(&p);
-    try testing.expect(of(&p).streamed_bank and p.caps.streamed_weights and !p.caps.batches_decode and !p.caps.images);
+    try testing.expect(of(&p).streamed_bank and p.caps.streamed_weights and !p.caps.batches_decode and !p.caps.prefill_rows and !p.caps.images);
     // Ling's facts stream the bank too (bailing_hybrid shares this trunk): the same block parses streamed.
     const ling_cfg = @import("../bailing_hybrid/config.zig");
     const ling_base = @embedFile("../../fixtures/model-configs/bailing_hybrid-ling-3.0-tiny-4bit.json");

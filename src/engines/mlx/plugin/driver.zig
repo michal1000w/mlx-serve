@@ -2377,6 +2377,118 @@ pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ct
     return perSlot(xfm, logits, n);
 }
 
+/// The most prompt rows one joined prefill forward carries; a wider group forwards in parts.
+const PREFILL_ROWS_BUDGET: usize = 4096;
+
+/// Several slots' prompt spans as joined prefill forwards (`Caps.prefill_rows`): `out_logits[i]` is span i's
+/// last-row logits `[1, 1, vocab]`, and each ctx's `capture_hidden` / `capture_hidden_all` is filled as `forward`
+/// fills it. Each slot's position moves past its span.
+pub fn forwardPrefillRows(xfm: *Transformer, b: *Bound, tokens: []const Array, ctxs: []const *ForwardCtx, out_logits: []Array) !void {
+    var made: usize = 0;
+    errdefer for (out_logits[0..made]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    var lo: usize = 0;
+    while (lo < tokens.len) {
+        var hi = lo + 1;
+        var rows: usize = @intCast(mlx.getShape(tokens[lo])[1]);
+        while (hi < tokens.len) : (hi += 1) {
+            const r: usize = @intCast(mlx.getShape(tokens[hi])[1]);
+            if (rows + r > PREFILL_ROWS_BUDGET) break;
+            rows += r;
+        }
+        try prefillRowsPart(xfm, b, tokens[lo..hi], ctxs[lo..hi], out_logits[lo..hi]);
+        made = hi;
+        lo = hi;
+    }
+}
+
+fn prefillRowsPart(xfm: *Transformer, b: *Bound, tokens: []const Array, ctxs: []const *ForwardCtx, out_logits: []Array) !void {
+    const n = tokens.len;
+    if (n > MAX_BATCH_ROWS) return error.PluginForwardUnsupported;
+    var slots: [MAX_BATCH_ROWS]cache_ops.Slot = undefined;
+    var handles: [MAX_BATCH_ROWS]abi.Handle = undefined;
+    var positions: [MAX_BATCH_ROWS]u32 = undefined;
+    var slot_ids: [MAX_BATCH_ROWS]u32 = undefined;
+    var counts: [MAX_BATCH_ROWS]u32 = undefined;
+    var total: u32 = 0;
+    var kv_end: u64 = 0;
+    for (ctxs, tokens, 0..) |c, t, i| {
+        if (unservedFeature(xfm, c)) |what| {
+            log.err("[plugin] {s}: {s} is not served on the plugin path yet\n", .{ b.table.name.slice(), what });
+            return error.PluginForwardUnsupported;
+        }
+        if (c.ablation != null or c.vision_embeddings != null or c.mrope_pos != null) return error.PluginForwardUnsupported;
+        slots[i] = slotFor(xfm, c);
+        handles[i] = slots[i].handle();
+        const base: usize = if (b.positions == .kv_step) c.cache.step else c.moe_seq_offset.*;
+        positions[i] = ropePosition(c, base, false);
+        slot_ids[i] = settle.slotId(b, c);
+        counts[i] = @intCast(mlx.getShape(t)[1]);
+        total += counts[i];
+        kv_end = @max(kv_end, base + counts[i]);
+    }
+    const vec = mlx.mlx_vector_array_new_data(tokens.ptr, n);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var ids = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ids);
+    try mlx.check(mlx.mlx_concatenate_axis(&ids, vec, 1, xfm.s));
+    var want_hidden = false;
+    for (ctxs) |c| want_hidden = want_hidden or c.capture_hidden != null or c.capture_hidden_all != null;
+    const f: abi.Forward = .{
+        .mode = .prefill,
+        .logits = .last_row,
+        .want_hidden = want_hidden,
+        .rows = total,
+        .tokens = .{},
+        .ids = .{ .ctx = ids.ctx },
+        .slots = .of(slot_ids[0..n]),
+        .positions = .of(positions[0..n]),
+        .caches = .of(handles[0..n]),
+        .cache_ops = &cache_ops.ops,
+        .eval_every = evalEvery(&xfm.config, b.positions, total, kv_end, ctxs[0].cache.config.scheme != .off),
+        .prefill = true,
+        .adapter_id = batchAdapter(ctxs),
+        .row_counts = .of(counts[0..n]),
+    };
+    var out: abi.ForwardOut = .{};
+    intree.enterBatch(ctxs);
+    const v = b.table.forward(b.model, &f, &out);
+    intree.leaveBatch();
+    if (!v.isOk()) {
+        freeOut(&out, &.{});
+        log.err("[plugin] {s}: joined prefill failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
+        return error.PluginForwardFailed;
+    }
+    const hidden: Array = .{ .ctx = out.hidden.ctx };
+    defer if (hidden.ctx != null) {
+        _ = mlx.mlx_array_free(hidden);
+    };
+    const logits: Array = .{ .ctx = out.logits.ctx };
+    defer _ = mlx.mlx_array_free(logits);
+    if (want_hidden and hidden.ctx == null) return error.PluginForwardFailed;
+    const rows = try perSlot(xfm, logits, n);
+    defer xfm.allocator.free(rows);
+    @memcpy(out_logits, rows);
+    var start: c_int = 0;
+    for (ctxs, counts[0..n]) |c, cnt| {
+        const len: c_int = @intCast(cnt);
+        if (c.capture_hidden_all) |target| try sliceRows(hidden, start, len, target, xfm.s);
+        if (c.capture_hidden) |target| try sliceRows(hidden, start + len - 1, 1, target, xfm.s);
+        start += len;
+        c.moe_seq_offset.* += cnt;
+    }
+}
+
+/// Rows `start..start+len` of `x` `[1, R, W]` into `dst`.
+fn sliceRows(x: Array, start: c_int, len: c_int, dst: *Array, s: mlx.mlx_stream) !void {
+    const w = mlx.getShape(x)[2];
+    var part = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(part);
+    try mlx.check(mlx.mlx_slice(&part, x, &[_]c_int{ 0, start, 0 }, 3, &[_]c_int{ 1, start + len, w }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    _ = mlx.mlx_array_set(dst, part);
+}
+
 /// `forwardMoeBatchedVerify` for a served model: every slot's `[t1, drafts…]` row of `token_arr` `[N, S]` at its own
 /// position, each recurrent row's state captured for the slot's own rollback; logits `[N, S, vocab]`, the final-normed
 /// hidden at every row (`hidden_all` `[N, S, hidden]`) and at the last (`hidden_last` `[N, 1, hidden]`).

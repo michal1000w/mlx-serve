@@ -885,7 +885,7 @@ fn sortedDown(w: *const Moe.Weights, g: *Graph, x_flat: Array, lhs: Array, gate:
 }
 
 /// Below this many routes an expert on average a sorted call runs `gather_rows` (`fewRowsDown`).
-pub const FEW_ROWS_PER_EXPERT = 8;
+pub const FEW_ROWS_PER_EXPERT = 5;
 
 fn fewRowsBank(b: *const Bank, k: c_int) bool {
     return b.qp.mode == .affine and b.b.ctx != null and gather_rows.serves(b.qp.bits, b.qp.group_size, @intCast(ops.shape(b.w)[1]), @intCast(k));

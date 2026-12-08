@@ -91,6 +91,15 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
         };
         return host.settleBank(m, f, out);
     }
+    if (f.mode == .prefill and f.rowCounts().len > 0) {
+        if (f.rowCounts().len != f.caches.len or f.positions.len != f.caches.len or f.capture_layers.len > 0 or f.media.ctx != null or f.logits == .all_rows)
+            return Verdict.refuse(.unsupported, "glm5_next: joined prefill takes each slot's rows and last-row logits");
+        prefillRows(m, ops, f, out) catch |e| {
+            host.clear(out, 0);
+            return Verdict.named(.failed, @errorName(e));
+        };
+        return host.settleBank(m, f, out);
+    }
     const v = host.forwardOne(plugin.name, fwd, m, ops, f, out);
     return if (v.isOk()) host.settleBank(m, f, out) else v;
 }
@@ -133,6 +142,39 @@ pub fn batched(m: *host.Model, ops: *const abi.CacheOps, f: *const abi.Forward, 
     }
     out.logits = .{ .ctx = (try joinRows(m, parts[0..made], 0)).ctx };
     if (f.want_hidden) out.hidden = .{ .ctx = (try joinRows(m, parts[0..made], 1)).ctx };
+}
+
+/// Several slots' prompt rows laid end to end as one forward: logits `[1, N, V]` at each slot's last row and, when
+/// asked, the final-normed hidden at every row.
+fn prefillRows(m: *host.Model, ops: *const abi.CacheOps, f: *const abi.Forward, out: *abi.ForwardOut) !void {
+    const counts = f.rowCounts();
+    if (counts.len > fwd.BATCH_ROWS_MAX) return error.TooManyPrefillRows;
+    const ids = try host.tokenIds(f);
+    defer _ = mlx.mlx_array_free(ids);
+    const st: fwd.Step = .{
+        .slots = .{ .ops = ops, .caches = f.caches.slice(), .positions = f.positions.slice() },
+        .spans = counts,
+        .eval_every = f.eval_every,
+    };
+    const hidden = try fwd.hidden(m, &st, ids);
+    defer _ = mlx.mlx_array_free(hidden);
+    var last: [fwd.BATCH_ROWS_MAX]i32 = undefined;
+    var end: i32 = 0;
+    for (counts, 0..) |c, i| {
+        end += @intCast(c);
+        last[i] = end - 1;
+    }
+    const idx = mlx.mlx_array_new_data(&last, &[_]c_int{@intCast(counts.len)}, 1, .int32);
+    defer _ = mlx.mlx_array_free(idx);
+    var lasts = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(lasts);
+    try mlx.check(mlx.mlx_take_axis(&lasts, hidden, idx, 1, m.s));
+    if (f.logits != .none) out.logits = .{ .ctx = (try m.lmHead(lasts)).ctx };
+    if (f.want_hidden) {
+        var h = mlx.mlx_array_new();
+        _ = mlx.mlx_array_set(&h, hidden);
+        out.hidden = .{ .ctx = h.ctx };
+    }
 }
 
 fn evalParts(p: *const [2]Array) !void {

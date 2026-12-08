@@ -484,6 +484,7 @@ pub fn bankFacts(p: *abi.Parsed) void {
     // The bank bills its rows to the host's context (`LoadCtx.stream_grow_*`): no limit of its own to report.
     p.caps.served_context = true;
     p.caps.batches_decode = false;
+    p.caps.prefill_rows = false;
     p.caps.images = false;
 }
 

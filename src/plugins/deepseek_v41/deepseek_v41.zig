@@ -4311,8 +4311,19 @@ fn rowsBankOk(b: *const Bank, k: usize) bool {
     return b.qp.mode == .affine and b.b.ctx != null and gather_rows.serves(b.qp.bits, b.qp.group_size, @intCast(dim(b.w, 1)), k);
 }
 
-fn bankRows(sc: *Scope, b: *const Bank, x: A, eid: A, xrow: A) !A {
-    return sc.keep((try gather_rows.gatherRows(sc.s, x, b.w, b.s, b.b, eid, xrow, b.qp.bits, b.qp.group_size)) orelse return error.MlxError);
+/// From this many routes an expert on average `routedRows` runs `gather_qmm` on its sorted rows: its matrix tiles,
+/// padded to 16 rows an expert, outrun `gather_rows` once every expert has several routes.
+pub const ROUTES_SORTED_QMM = 5;
+
+/// Sorted routes `eid` through bank `b`: `gather_rows` reading each route's row `xrow` of `x`, or with `tiled` the
+/// matrix kernel over `x` already in route order.
+fn bankRows(sc: *Scope, b: *const Bank, x: A, eid: A, xrow: A, tiled: bool) !A {
+    if (!tiled) return sc.keep((try gather_rows.gatherRows(sc.s, x, b.w, b.s, b.b, eid, xrow, b.qp.bits, b.qp.group_size)) orelse return error.MlxError);
+    const R = dim(eid, 0);
+    const xs = try sc.reshape(if (dim(x, 0) == R and xrow.ctx == null) x else try sc.take(x, xrow, 0), &.{ ci(R), 1, ci(dim(x, 1)) });
+    var o = mlx.mlx_array_new();
+    const y = try sc.res(mlx.mlx_gather_qmm(&o, xs, b.w, b.s, b.b, none, eid, true, mlx.mlx_optional_int.some(@intCast(b.qp.group_size)), mlx.mlx_optional_int.some(@intCast(b.qp.bits)), "affine", none, true, sc.s), &o);
+    return sc.reshape(y, &.{ ci(R), -1 });
 }
 
 /// `routed` over routes sorted by expert (`gather_rows`): a wide batch reads each expert once for up to four of its
@@ -4333,20 +4344,23 @@ fn routedRows(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x: A, idx: A,
     const of_row = try sc.reshape(try sc.broadcast(try sc.reshape(try sc.arange(0, L), &.{ ci(L), 1 }), &.{ ci(L), ci(k) }), &.{ci(R)});
     const xrow = try sc.astype(try sc.take(of_row, order, 0), .uint32);
     const x2 = try sc.reshape(x, &.{ ci(L), ci(d) });
+    const tiled = R >= ROUTES_SORTED_QMM * dim(e.down.w, 0);
+    const xin = if (tiled) try sc.take(x2, xrow, 0) else x2;
+    const xr = if (tiled) none else xrow;
     var gt: A = undefined;
     var up: A = undefined;
     if (e.gu) |*g| {
-        const y = try bankRows(sc, g, x2, eid, xrow);
+        const y = try bankRows(sc, g, xin, eid, xr, tiled);
         const n = dim(y, -1) / 2;
         gt = try sc.slice(y, -1, 0, n);
         up = try sc.slice(y, -1, n, 2 * n);
     } else {
-        gt = try bankRows(sc, &e.gate, x2, eid, xrow);
-        up = try bankRows(sc, &e.up, x2, eid, xrow);
+        gt = try bankRows(sc, &e.gate, xin, eid, xr, tiled);
+        up = try bankRows(sc, &e.up, xin, eid, xr, tiled);
     }
     const ws = try sc.reshape(try sc.take(try sc.reshape(wts, &.{ci(R)}), order, 0), &.{ ci(R), 1 });
     const act = try sc.astype(try sc.mul(try clampedSwiglu(sc, gt, up, m.cfg.dsv4_swiglu_limit), ws), m.act);
-    const dn = try bankRows(sc, &e.down, act, eid, try sc.astype(try sc.arange(0, R), .uint32)); // [R, d] sorted
+    const dn = try bankRows(sc, &e.down, act, eid, if (tiled) none else try sc.astype(try sc.arange(0, R), .uint32), tiled); // [R, d] sorted
     var o2 = mlx.mlx_array_new();
     const inv = try sc.res(mlx.mlx_argsort_axis(&o2, order, 0, sc.s), &o2);
     return try sc.sum(try sc.astype(try sc.reshape(try sc.take(dn, inv, 0), &.{ ci(L), ci(k), ci(d) }), .float32), 1, false);
@@ -6535,7 +6549,7 @@ pub fn compiledAt(m: *const Dsv41Model, rows: usize) bool {
 
 /// States one `extendBatched` advances: a batch past `region_rows` rows runs the regions' wide arms, compiled per
 /// width; a tensor split's peer takes `region_rows` at most.
-pub const batch_states = 128;
+pub const batch_states = 256;
 
 fn batchStates(m: *const Dsv41Model) usize {
     return if (m.tp != null) region_rows else batch_states;
@@ -9004,14 +9018,14 @@ const FfnFixture = struct {
 };
 
 // Bar: a wide batch's routes sorted through `gather_rows` are as close to f32 truth as `gather_qmm`'s, every width.
+// Bar: 12 rows (under `ROUTES_SORTED_QMM` routes an expert: gather_rows) and 40 (the matrix kernel) alike.
 test "dsv41 routed rows: sorted routes match the gathered path's distance from f32 truth, every routed width" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
-    const L = 40;
     const k = 6;
     const d = 512;
     const inter = 512;
-    for ([_]u32{ 2, 3, 4, 8 }) |bits| {
+    for ([_]c_int{ 12, 40 }) |L| for ([_]u32{ 2, 3, 4, 8 }) |bits| {
         const f = try FfnFixture.init(gpa, 16, d, inter, bits, .affine);
         defer f.deinit(gpa);
         const sc = &f.sc;
@@ -9021,14 +9035,16 @@ test "dsv41 routed rows: sorted routes match the gathered path's distance from f
         var hx = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_random_normal(&hx, &[_]c_int{ L, d }, 2, .bfloat16, 0, 1, key, sc.s));
         const h = try sc.keep(hx);
-        var ids: [L * k]u32 = undefined;
-        var ws: [L * k]f32 = undefined;
-        for (0..L) |r| for (0..k) |j| { // distinct experts a row, runs of every length
+        var ids_buf: [40 * k]u32 = undefined;
+        var ws_buf: [40 * k]f32 = undefined;
+        const ids = ids_buf[0..@intCast(L * k)];
+        const ws = ws_buf[0..@intCast(L * k)];
+        for (0..@intCast(L)) |r| for (0..k) |j| { // distinct experts a row, runs of every length
             ids[r * k + j] = @intCast((r * 5 + j * 2 + r / 4) % 16);
             ws[r * k + j] = 0.5 / @as(f32, @floatFromInt(j + 1));
         };
-        const idx = try sc.keep(mlx.mlx_array_new_data(&ids, &[_]c_int{ L, k }, 2, .uint32));
-        const wts = try sc.keep(mlx.mlx_array_new_data(&ws, &[_]c_int{ L, k }, 2, .float32));
+        const idx = try sc.keep(mlx.mlx_array_new_data(ids.ptr, &[_]c_int{ L, k }, 2, .uint32));
+        const wts = try sc.keep(mlx.mlx_array_new_data(ws.ptr, &[_]c_int{ L, k }, 2, .float32));
         const rows = (try routedRows(sc, &f.m, &f.ly.experts, h, idx, wts)).?;
         const gath = try routedGather(sc, &f.m, &f.ly, h, idx, wts);
         const flat = try sc.reshape(idx, &.{L * k});
@@ -9052,10 +9068,10 @@ test "dsv41 routed rows: sorted routes match the gathered path's distance from f
             eg += (b - r) * (b - r);
             tt += r * r;
         }
-        std.debug.print("bits {d}: rows-truth {e:.2}, gather-truth {e:.2} (rel rms)\n", .{ bits, @sqrt(er / tt), @sqrt(eg / tt) });
+        std.debug.print("L {d} bits {d}: rows-truth {e:.2}, gather-truth {e:.2} (rel rms)\n", .{ L, bits, @sqrt(er / tt), @sqrt(eg / tt) });
         try testing.expect(@sqrt(er / tt) < 1e-2);
         try testing.expect(@sqrt(er) <= 1.25 * @sqrt(eg) + 1e-4 * @sqrt(tt));
-    }
+    };
 }
 
 test "dsv41 ffn decode: the two kernels are no further from f32 truth than the composed path, every routed width, affine and mxfp8 shared" {

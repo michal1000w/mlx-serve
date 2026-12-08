@@ -537,6 +537,132 @@ fn expectOneForwardEquals(group: usize) !void {
     try ops.expectBitEqual(got[1], got[0]);
 }
 
+// Bar: a tick wide enough to join the DSA projections (dense and indexed slots) tracks one-row forwards to bf16 noise.
+test "glm5_next plugin: a wide batched tick's joined attention tracks one-row forwards" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const t = try Twin(glm).open(try fixture.glmFiles(arena.allocator(), 7), null);
+    defer t.close();
+    const N = 18;
+    var arms: [2][N]Slot = undefined;
+    var made: [2]usize = .{ 0, 0 };
+    defer for (&arms, made) |*arm, m| for (arm[0..m]) |*sl| sl.deinit();
+    var got: [2]Array = .{ .{ .ctx = null }, .{ .ctx = null } };
+    defer freeAll(&got);
+    for (&arms, &made, 0..) |*arm, *m, one| {
+        for (arm, 0..) |*sl, i| {
+            try sl.init(t.layers());
+            m.* += 1;
+            var c: [2]Array = undefined;
+            freeAll(&.{try t.plugin(sl, .prefill, long_prompt[0 .. 3 + i], &c)});
+            freeAll(&c);
+        }
+        var toks: [N]u32 = undefined;
+        for (&toks, 0..) |*tk, i| tk.* = @intCast((i * 7 + 5) % fixture.glm.V);
+        got[one] = try pluginTick(t, arm, &toks, if (one == 1) null else 1);
+        try mlx.check(mlx.mlx_array_eval(got[one]));
+    }
+    var sc = ops.Graph.init(testing.allocator, t.s);
+    defer sc.deinit();
+    const a = try sc.astype(.{ .ctx = got[1].ctx }, .float32);
+    const b = try sc.astype(.{ .ctx = got[0].ctx }, .float32);
+    const err = try maxAbs(&sc, try sc.sub(a, b));
+    const ref = try maxAbs(&sc, b);
+    try testing.expect(err <= 0.03 * ref);
+}
+
+// Bar: a joined prefill (`Forward.row_counts`) leaves each slot where its own prefill would: its last row's logits
+// and the next decode agree within the MoE's row-count numerics, a slot with a cached prefix and a one-row span too.
+test "glm5_next plugin: a joined prefill tracks each slot's own prefill" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const t = try Twin(glm).open(try fixture.glmFiles(arena.allocator(), 7), null);
+    defer t.close();
+    const spans = [_][]const u32{ long_prompt[4..13], long_prompt[0..17], long_prompt[0..1], long_prompt[5..22] };
+    const N = spans.len;
+    var arms: [2][N]Slot = undefined;
+    var made: [2]usize = .{ 0, 0 };
+    defer for (&arms, made) |*arm, m| for (arm[0..m]) |*sl| sl.deinit();
+    var last: [2][N]Array = undefined;
+    var n_last: [2]usize = .{ 0, 0 };
+    defer for (last, n_last) |l, k| freeAll(l[0..k]);
+    for (&arms, &made, 0..) |*arm, *m, joined| {
+        for (arm) |*sl| {
+            try sl.init(t.layers());
+            m.* += 1;
+        }
+        freeAll(&.{try plainStep(t, &arm[0], long_prompt[0..4], .{ .ctx = null }, 0)});
+        if (joined == 0) {
+            for (arm, spans, 0..) |*sl, ids, i| {
+                const all = try plainStep(t, sl, ids, .{ .ctx = null }, 0);
+                defer _ = mlx.mlx_array_free(all);
+                last[0][i] = try lastRow(t, all);
+                n_last[0] += 1;
+            }
+            continue;
+        }
+        var toks: [64]u32 = undefined;
+        var counts: [N]u32 = undefined;
+        var handles: [N]abi.Handle = undefined;
+        var positions: [N]u32 = undefined;
+        var total: usize = 0;
+        for (arm, spans, 0..) |*sl, ids, i| {
+            @memcpy(toks[total .. total + ids.len], ids);
+            total += ids.len;
+            counts[i] = @intCast(ids.len);
+            handles[i] = sl.adapter.handle();
+            positions[i] = @intCast(sl.off);
+        }
+        var out: abi.ForwardOut = .{};
+        try testing.expect(glm.table.forward(t.m, &.{ .mode = .prefill, .rows = @intCast(total), .tokens = .of(toks[0..total]), .positions = .of(&positions), .caches = .of(&handles), .cache_ops = &cache_ops.ops, .row_counts = .of(&counts) }, &out).isOk());
+        const got: Array = .{ .ctx = out.logits.ctx };
+        defer _ = mlx.mlx_array_free(got);
+        try testing.expectEqualSlices(c_int, &.{ 1, N, fixture.glm.V }, mlx.getShape(got));
+        for (arm, spans, 0..) |*sl, ids, i| {
+            sl.off += ids.len;
+            try settle(sl, &.{got});
+            var row = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&row, got, &[_]c_int{ 0, @intCast(i), 0 }, 3, &[_]c_int{ 1, @intCast(i + 1), fixture.glm.V }, 3, &[_]c_int{ 1, 1, 1 }, 3, t.s));
+            last[1][i] = row;
+            n_last[1] += 1;
+        }
+    }
+    var sc = ops.Graph.init(testing.allocator, t.s);
+    defer sc.deinit();
+    for (0..2) |step| for (0..N) |i| {
+        if (step == 1) for (&arms, 0..) |*arm, k| {
+            const next = try plainStep(t, &arm[i], &.{@intCast((i * 13 + 2) % fixture.glm.V)}, .{ .ctx = null }, 0);
+            defer _ = mlx.mlx_array_free(next);
+            _ = mlx.mlx_array_free(last[k][i]);
+            last[k][i] = try lastRow(t, next);
+        };
+        const a = try sc.astype(.{ .ctx = last[1][i].ctx }, .float32);
+        const b = try sc.astype(.{ .ctx = last[0][i].ctx }, .float32);
+        try testing.expect(try maxAbs(&sc, try sc.sub(a, b)) <= 0.03 * try maxAbs(&sc, b));
+    };
+}
+
+/// The last row of logits `[.., rows, V]` as `[1, 1, V]`.
+fn lastRow(t: *Twin(glm), x: Array) !Array {
+    var x3 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x3);
+    try mlx.check(mlx.mlx_reshape(&x3, x, &[_]c_int{ 1, -1, fixture.glm.V }, 3, t.s));
+    const rows = mlx.getShape(x3)[1];
+    var row = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_slice(&row, x3, &[_]c_int{ 0, rows - 1, 0 }, 3, &[_]c_int{ 1, rows, fixture.glm.V }, 3, &[_]c_int{ 1, 1, 1 }, 3, t.s));
+    return row;
+}
+
+fn maxAbs(sc: *ops.Graph, x: Array) !f32 {
+    const m = try sc.call(mlx.mlx_max, .{ try sc.abs(x), false });
+    try mlx.check(mlx.mlx_array_eval(m));
+    var v: f32 = 0;
+    try mlx.check(mlx.mlx_array_item_float32(&v, m));
+    return v;
+}
+
 test "glm5_next plugin: a decode token on the device equals the host token's decode" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
