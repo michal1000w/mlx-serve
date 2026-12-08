@@ -32,7 +32,9 @@ Ling 3.0 (`plugins/bailing_hybrid`) run on the KDA-hybrid base, `sdk/bases/kda_h
 - Forward (`table_forward.zig`): the [B,S,4,D] stream through KDA / DSA sublayers inside mHC; KV and recurrent state
   only through `CacheOps` (`slots.kda` writes conv, ssm and a verify's per-row capture back); positions from
   `Forward.positions`; captures = the stream MEAN; a batched tick is one forward of up to `BATCH_ROWS_MAX` rows: the KDA and
-  DSA projections run once over every row, each slot's DSA cache and attention by its own call, the KDA step four
+  DSA projections run once over every row, each slot's DSA cache append by its own call; when every slot reads all its
+  rows, the pooled indexer keys and the latent attention take one dispatch per 24 slots (`latentDecode`,
+  `withPooledKeysSlots`: a key buffer per slot, under Metal's 31 bound buffers), else each slot attends alone; the KDA step four
   slots a launch (`kda_recurrence.decodeSlots`); the MoE takes its fused kernel up to 16 rows and the block's
   gathered kernels past it (`gather_rows` while experts average under 5 routes);
   a joined prefill (`Forward.row_counts`) lays several slots' prompts end to end: MoE, norms and projections over

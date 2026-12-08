@@ -540,6 +540,24 @@ fn expectOneForwardEquals(group: usize) !void {
 // Bar: a tick wide enough to join the DSA projections (dense and indexed slots) tracks one-row forwards to bf16 noise.
 test "glm5_next plugin: a wide batched tick's joined attention tracks one-row forwards" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    try wideTick(struct {
+        fn f(i: usize) usize {
+            return 3 + i;
+        }
+    }.f);
+}
+
+// Bar: slots that all read every cached row (the batched latent kernel), across pool boundaries, track one-row forwards.
+test "glm5_next plugin: a wide batched tick of short slots tracks one-row forwards" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    try wideTick(struct {
+        fn f(i: usize) usize {
+            return 1 + i % 10;
+        }
+    }.f);
+}
+
+fn wideTick(comptime prompt_len: fn (usize) usize) !void {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const t = try Twin(glm).open(try fixture.glmFiles(arena.allocator(), 7), null);
@@ -555,7 +573,7 @@ test "glm5_next plugin: a wide batched tick's joined attention tracks one-row fo
             try sl.init(t.layers());
             m.* += 1;
             var c: [2]Array = undefined;
-            freeAll(&.{try t.plugin(sl, .prefill, long_prompt[0 .. 3 + i], &c)});
+            freeAll(&.{try t.plugin(sl, .prefill, long_prompt[0..prompt_len(i)], &c)});
             freeAll(&c);
         }
         var toks: [N]u32 = undefined;

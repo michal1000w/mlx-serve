@@ -494,6 +494,70 @@ pub fn withPooledKeys(s: mlx.mlx_stream, prev: mlx.mlx_array, chunk: mlx.mlx_arr
     return applyOne(s, kern, cfg, &.{ prev, chunk, ape, dims });
 }
 
+const POOLED_SLOTS_SOURCE = kernelSource("plugins/glm5_next/kernels/pooled_slots.metal");
+var pooled_slots_kernel: ?mlx.mlx_fast_metal_kernel = null;
+const POOLED_SLOTS_INPUTS = blk: {
+    var nm: [3 + LATENT_DECODE_SLOTS][*:0]const u8 = undefined;
+    nm[0] = "rows";
+    nm[1] = "ape";
+    nm[2] = "meta";
+    for (0..LATENT_DECODE_SLOTS) |i| nm[3 + i] = std.fmt.comptimePrint("prev{d}", .{i});
+    break :blk nm;
+};
+
+/// `withPooledKeys` for one new row per slot: `rows` [N, 2*Dh] (contiguous), row i at `positions[i]` after slot i's
+/// cached indexer rows `prevs[i]` [.., positions[i], 2*Dh] (any array where the position is 0). The result for slots
+/// `c0 .. c0 + 24` is `out[c0 / 24]` [<= 24, 2*Dh]; returns how many arrays it wrote.
+pub fn withPooledKeysSlots(s: mlx.mlx_stream, rows: mlx.mlx_array, prevs: []const mlx.mlx_array, positions: []const u32, ape: mlx.mlx_array, ix: Indexer, out: []mlx.mlx_array) !usize {
+    const dt = mlx.mlx_array_dtype(rows);
+    const n = prevs.len;
+    const kern = pooled_slots_kernel orelse blk: {
+        const iv = mlx.mlx_vector_string_new_data(&POOLED_SLOTS_INPUTS, POOLED_SLOTS_INPUTS.len);
+        defer _ = mlx.mlx_vector_string_free(iv);
+        const outs = [_][*:0]const u8{"out"};
+        const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+        defer _ = mlx.mlx_vector_string_free(ov);
+        const k = mlx.mlx_fast_metal_kernel_new("glm5_dsa_pooled_slots", iv, ov, POOLED_SLOTS_SOURCE, "", false, false);
+        if (k.ctx == null) return error.MetalKernelCompileFailed;
+        pooled_slots_kernel = k;
+        break :blk k;
+    };
+    var made: usize = 0;
+    errdefer for (out[0..made]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    var c0: usize = 0;
+    while (c0 < n) : (c0 += LATENT_DECODE_SLOTS) {
+        if (made == out.len) return error.Glm5HcShape;
+        const c: usize = @min(LATENT_DECODE_SLOTS, n - c0);
+        var meta: [1 + LATENT_DECODE_SLOTS]i32 = @splat(0);
+        meta[0] = @intCast(c0);
+        var ins: [3 + LATENT_DECODE_SLOTS]mlx.mlx_array = undefined;
+        ins[0] = rows;
+        ins[1] = ape;
+        for (0..LATENT_DECODE_SLOTS) |i| {
+            const j = c0 + @min(i, c - 1);
+            ins[3 + i] = if (positions[j] == 0) rows else prevs[j];
+            if (i < c) meta[1 + i] = @intCast(positions[j]);
+        }
+        const meta_a = mlx.mlx_array_new_data(&meta, &[_]c_int{meta.len}, 1, .int32);
+        defer _ = mlx.mlx_array_free(meta_a);
+        ins[2] = meta_a;
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ @intCast(c), 2 * ix.head_dim }, 2, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ix.head_dim, @intCast(c), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ix.head_dim, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+        inline for (.{ .{ "KPOOL", ix.kpool }, .{ "DH", ix.head_dim } }) |kv| {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
+        }
+        out[made] = try applyOne(s, kern, cfg, &ins);
+        made += 1;
+    }
+    return made;
+}
+
 /// `withPooledKeys` as MLX ops: every row pools the `kpool` rows ending at it (rows before
 /// the cache read as zeros), and only a pool's completing row keeps the result.
 fn withPooledKeysOps(s: mlx.mlx_stream, prev: mlx.mlx_array, chunk: mlx.mlx_array, ape: mlx.mlx_array, pos0: c_int, prev_len: c_int, ix: Indexer) !mlx.mlx_array {
@@ -628,9 +692,14 @@ fn expandSelectionOps(s: mlx.mlx_stream, sel: mlx.mlx_array, q_start: c_int, p: 
 /// `x` that also evaluates `dep`: a cache row nothing in this forward reads (the indexer below
 /// its budget) would otherwise stay a lazy chain across tokens until the first read.
 pub fn withDependency(x: mlx.mlx_array, dep: mlx.mlx_array) !mlx.mlx_array {
+    return withDependencies(x, &.{dep});
+}
+
+/// `x` that also evaluates every array of `deps`.
+pub fn withDependencies(x: mlx.mlx_array, deps: []const mlx.mlx_array) !mlx.mlx_array {
     const iv = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{x}, 1);
     defer _ = mlx.mlx_vector_array_free(iv);
-    const dv = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{dep}, 1);
+    const dv = mlx.mlx_vector_array_new_data(deps.ptr, deps.len);
     defer _ = mlx.mlx_vector_array_free(dv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
@@ -1003,6 +1072,101 @@ pub fn latentAttendFolded(s: mlx.mlx_stream, q: mlx.mlx_array, keys: mlx.mlx_arr
     try mlx.check(mlx.mlx_reshape(&out, o, &[_]c_int{ n, h, 1, r }, 4, s));
     return out;
 }
+
+const LATENT_DECODE_SOURCE = kernelSource("plugins/glm5_next/kernels/latent_decode.metal");
+var latent_decode_kernel: ?mlx.mlx_fast_metal_kernel = null;
+/// Slots one `latentDecode` dispatch reads: a key buffer each, under Metal's 31 bound buffers.
+pub const LATENT_DECODE_SLOTS = 24;
+const LATENT_DECODE_INPUTS = blk: {
+    var nm: [2 + LATENT_DECODE_SLOTS][*:0]const u8 = undefined;
+    nm[0] = "q";
+    nm[1] = "meta";
+    for (0..LATENT_DECODE_SLOTS) |i| nm[2 + i] = std.fmt.comptimePrint("k{d}", .{i});
+    break :blk nm;
+};
+
+/// Whether `latentDecode` serves queries `q_abs` [1, H, N, R].
+pub fn latentDecodeServes(s: mlx.mlx_stream, q_abs: mlx.mlx_array) bool {
+    const sh = mlx.getShape(q_abs);
+    const dt = mlx.mlx_array_dtype(q_abs);
+    return mlx.streamIsGpu(s) and sh.len == 4 and sh[0] == 1 and @rem(sh[1], 16) == 0 and sh[3] == 512 and
+        (dt == .bfloat16 or dt == .float16);
+}
+
+/// Each slot's one decode query over every latent row it holds: `q_abs` [1, H, N, R], `keys[i]` slot i's rows
+/// [.., len_i, R] (row-contiguous, keys are the values). Returns [1, H, N, R], what `latentAttendFolded` gives per slot.
+pub fn latentDecode(s: mlx.mlx_stream, q_abs: mlx.mlx_array, keys: []const mlx.mlx_array, scale: f32) !mlx.mlx_array {
+    const sh = mlx.getShape(q_abs);
+    const h = sh[1];
+    const n = sh[2];
+    const r = sh[3];
+    const dt = mlx.mlx_array_dtype(q_abs);
+    std.debug.assert(keys.len == @as(usize, @intCast(n)));
+    const kern = latent_decode_kernel orelse blk: {
+        const iv = mlx.mlx_vector_string_new_data(&LATENT_DECODE_INPUTS, LATENT_DECODE_INPUTS.len);
+        defer _ = mlx.mlx_vector_string_free(iv);
+        const outs = [_][*:0]const u8{"out"};
+        const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+        defer _ = mlx.mlx_vector_string_free(ov);
+        const k = mlx.mlx_fast_metal_kernel_new("glm5_latent_decode", iv, ov, LATENT_DECODE_SOURCE, "", false, false);
+        if (k.ctx == null) return error.MetalKernelCompileFailed;
+        latent_decode_kernel = k;
+        break :blk k;
+    };
+    var q = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q);
+    try mlx.check(mlx.mlx_contiguous(&q, q_abs, false, s));
+    var parts: [MAX_LATENT_CHUNKS]mlx.mlx_array = undefined;
+    var made: usize = 0;
+    defer for (parts[0..made]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const nn: usize = @intCast(n);
+    if (nn > MAX_LATENT_CHUNKS * LATENT_DECODE_SLOTS) return error.Glm5HcShape;
+    var c0: usize = 0;
+    while (c0 < nn) : (c0 += LATENT_DECODE_SLOTS) {
+        const c: usize = @min(LATENT_DECODE_SLOTS, nn - c0);
+        var meta: [3 + LATENT_DECODE_SLOTS]i32 = @splat(0);
+        meta[0] = @bitCast(scale);
+        meta[1] = n;
+        meta[2] = @intCast(c0);
+        var ins: [2 + LATENT_DECODE_SLOTS]mlx.mlx_array = undefined;
+        ins[0] = q;
+        for (0..LATENT_DECODE_SLOTS) |i| {
+            const k = keys[c0 + @min(i, c - 1)];
+            ins[2 + i] = k;
+            if (i < c) {
+                const ks = mlx.getShape(k);
+                meta[3 + i] = ks[ks.len - 2];
+            }
+        }
+        const meta_a = mlx.mlx_array_new_data(&meta, &[_]c_int{meta.len}, 1, .int32);
+        defer _ = mlx.mlx_array_free(meta_a);
+        ins[1] = meta_a;
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ h, @intCast(c), r }, 3, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 128 * @divExact(h, 16), @intCast(c), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "R", r));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "C", @intCast(c)));
+        parts[made] = try applyOne(s, kern, cfg, &ins);
+        made += 1;
+    }
+    var o = mlx.mlx_array_new(); // [H, N, R]
+    defer _ = mlx.mlx_array_free(o);
+    if (made == 1) _ = mlx.mlx_array_set(&o, parts[0]) else {
+        const vec = mlx.mlx_vector_array_new_data(&parts, made);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        try mlx.check(mlx.mlx_concatenate_axis(&o, vec, 1, s));
+    }
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_reshape(&out, o, &[_]c_int{ 1, h, n, r }, 4, s));
+    return out;
+}
+const MAX_LATENT_CHUNKS = 16;
 
 /// Attention of absorbed queries over the latent rows each query selects.
 /// `q_abs` [B, H, S, R], `latent` [B, 1, T, R], `idx` int32 [B, S, W] (-1 = unused).
@@ -2008,6 +2172,68 @@ test "glm5 head-folded latent attention matches sdpa with the keys broadcast to 
     }
 }
 
+test "glm5 batched latent decode equals each slot's folded latent attention, over two dispatches" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const had_error = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(had_error);
+    const s = mlx.gpuStream();
+    const alloc = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(11);
+    const rand = prng.random();
+    const h: c_int = 64;
+    const r: c_int = 512;
+    const n = 27;
+    const cap: c_int = 320;
+    const lens = [n]c_int{ 1, 15, 16, 17, 300, 40, 2, 31, 33, 64, 65, 7, 8, 9, 100, 255, 256, 257, 1, 3, 5, 120, 77, 18, 19, 290, 11 };
+    const qv = try alloc.alloc(f32, @intCast(h * n * r));
+    defer alloc.free(qv);
+    for (qv) |*x| x.* = rand.floatNorm(f32);
+    const qf = mlx.mlx_array_new_data(qv.ptr, &[_]c_int{ 1, h, n, r }, 4, .float32);
+    defer _ = mlx.mlx_array_free(qf);
+    var q = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q);
+    try mlx.check(mlx.mlx_astype(&q, qf, .bfloat16, s));
+    const kv = try alloc.alloc(f32, @intCast(cap * r));
+    defer alloc.free(kv);
+    var bufs: [n]mlx.mlx_array = undefined;
+    var keys: [n]mlx.mlx_array = undefined;
+    defer for (0..n) |i| {
+        _ = mlx.mlx_array_free(bufs[i]);
+        _ = mlx.mlx_array_free(keys[i]);
+    };
+    for (0..n) |i| {
+        for (kv) |*x| x.* = rand.floatNorm(f32);
+        const kf = mlx.mlx_array_new_data(kv.ptr, &[_]c_int{ 1, 1, cap, r }, 4, .float32);
+        defer _ = mlx.mlx_array_free(kf);
+        bufs[i] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_astype(&bufs[i], kf, .bfloat16, s));
+        keys[i] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_slice(&keys[i], bufs[i], &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, 1, lens[i], r }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+    }
+    const got = try latentDecode(s, q, &keys, 0.0625);
+    defer _ = mlx.mlx_array_free(got);
+    const a = try readF32(got, s, alloc);
+    defer alloc.free(a);
+    for (0..n) |i| {
+        var qi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qi);
+        const ic: c_int = @intCast(i);
+        try mlx.check(mlx.mlx_slice(&qi, q, &[_]c_int{ 0, 0, ic, 0 }, 4, &[_]c_int{ 1, h, ic + 1, r }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+        var k3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k3);
+        try mlx.check(mlx.mlx_reshape(&k3, keys[i], &[_]c_int{ 1, lens[i], r }, 3, s));
+        const want = try latentAttendFolded(s, qi, k3, null, 0.0625);
+        defer _ = mlx.mlx_array_free(want);
+        const b = try readF32(want, s, alloc);
+        defer alloc.free(b);
+        for (0..@intCast(h)) |hh| for (0..@intCast(r)) |d| {
+            const x = a[(hh * n + i) * @as(usize, @intCast(r)) + d];
+            const y = b[hh * @as(usize, @intCast(r)) + d];
+            try testing.expectApproxEqAbs(y, x, 0.03 + 0.02 * @abs(y));
+        };
+    }
+}
+
 test "glm5 one-query indexer scores match the NAX scorer over the pooled keys" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const had_error = mlx.errorPending();
@@ -2213,6 +2439,80 @@ test "glm5 an output tied to a cache update evaluates the update with it" {
     var done = false;
     try mlx.check(mlx._mlx_array_is_available(&done, side));
     try testing.expect(done);
+}
+
+test "glm5 one new row per slot pools as each slot's own withPooledKeys, over two dispatches" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const had_error = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(had_error);
+    const s = mlx.gpuStream();
+    const alloc = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(53);
+    const rand = prng.random();
+    const ix: Indexer = .{ .topk = 8, .kpool = 4, .heads = 2, .head_dim = 128 };
+    const w = 2 * ix.head_dim;
+    const n = 27;
+    var positions: [n]u32 = undefined;
+    for (&positions, 0..) |*p, i| p.* = @intCast(if (i == 0) 0 else (i * 5) % 41);
+    const av = try alloc.alloc(f32, @intCast(ix.kpool * ix.head_dim));
+    defer alloc.free(av);
+    for (av) |*x| x.* = rand.floatNorm(f32);
+    const ape = mlx.mlx_array_new_data(av.ptr, &[_]c_int{ ix.kpool, ix.head_dim }, 2, .float32);
+    defer _ = mlx.mlx_array_free(ape);
+    const nv = try alloc.alloc(f32, @intCast(n * w));
+    defer alloc.free(nv);
+    for (nv) |*x| x.* = rand.floatNorm(f32);
+    const nf = mlx.mlx_array_new_data(nv.ptr, &[_]c_int{ n, w }, 2, .float32);
+    defer _ = mlx.mlx_array_free(nf);
+    var rows = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(rows);
+    try mlx.check(mlx.mlx_astype(&rows, nf, .bfloat16, s));
+    var prevs: [n]mlx.mlx_array = undefined;
+    defer for (prevs) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const pv = try alloc.alloc(f32, @intCast(64 * w));
+    defer alloc.free(pv);
+    for (&prevs, positions) |*a, pos| {
+        for (pv) |*x| x.* = rand.floatNorm(f32);
+        const pf = mlx.mlx_array_new_data(pv.ptr, &[_]c_int{ 1, 1, @intCast(@max(pos, 1)), w }, 4, .float32);
+        defer _ = mlx.mlx_array_free(pf);
+        a.* = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_astype(a, pf, .bfloat16, s));
+    }
+    var outs: [2]mlx.mlx_array = undefined;
+    const made = try withPooledKeysSlots(s, rows, &prevs, &positions, ape, ix, &outs);
+    defer for (outs[0..made]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    try testing.expectEqual(@as(usize, 2), made);
+    for (0..n) |i| {
+        const pos: c_int = @intCast(positions[i]);
+        const ic: c_int = @intCast(i);
+        var chunk = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(chunk);
+        try mlx.check(mlx.mlx_slice(&chunk, rows, &[_]c_int{ ic, 0 }, 2, &[_]c_int{ ic + 1, w }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        var chunk3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(chunk3);
+        try mlx.check(mlx.mlx_reshape(&chunk3, chunk, &[_]c_int{ 1, 1, w }, 3, s));
+        const n_prev: c_int = @min(pos, ix.kpool - 1);
+        var prev = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(prev);
+        if (n_prev > 0) {
+            var tail = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(tail);
+            try mlx.check(mlx.mlx_slice(&tail, prevs[i], &[_]c_int{ 0, 0, pos - n_prev, 0 }, 4, &[_]c_int{ 1, 1, pos, w }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+            try mlx.check(mlx.mlx_reshape(&prev, tail, &[_]c_int{ 1, n_prev, w }, 3, s));
+        } else _ = mlx.mlx_array_set(&prev, chunk3);
+        const want = try withPooledKeys(s, prev, chunk3, ape, pos, ix);
+        defer _ = mlx.mlx_array_free(want);
+        const b = try readF32(want, s, alloc);
+        defer alloc.free(b);
+        const a = try readF32(outs[i / LATENT_DECODE_SLOTS], s, alloc);
+        defer alloc.free(a);
+        const off = (i % LATENT_DECODE_SLOTS) * @as(usize, @intCast(w));
+        try testing.expectEqualSlices(f32, b, a[off .. off + @as(usize, @intCast(w))]);
+    }
 }
 
 test "glm5 a pool's completing row carries its pooled key, across a chunk boundary" {
