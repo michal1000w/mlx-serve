@@ -2,6 +2,15 @@
 >
 > - **Fusion engine (experimental), for agent fleets on Qwen4** (`qwen4_exp`, `qwen4`, `qwen4_moe`, and their `_text` variants). When several agents share a long system prompt, it is prefilled once and the other agents restore it, instead of every agent prefilling it again. To turn it on, open **Model Settings → Engine → "Fusion (experimental)"**. On an M2 Max with Qwen4-35B-A3B 8-bit and agents sharing a 4.4k-token prompt, total throughput went from 29–31 to 85–140 tok/s at 8–32 agents. The slowest first token went from 61–256 s to 8–15 s. Single-user speed is unchanged.
 > - **The Benchmark panel runs several agents at once.** It has 1 to 32 concurrent agents, a shared-prefix toggle and an engine picker, and reports total tokens per second and first-token times.
+> - **Agent fleets on GLM-5.3-Flash and DeepSeek-V4.1.** Up to 256 conversations share each decode step. Each expert's weights are read once for every agent routed to it. On GLM, prompts that arrive together prefill in one forward, and its sparse attention serves 24 agents per GPU kernel. Best measured total decode speed on a Mac Studio M3 Ultra (80-core GPU, 512 GB, macOS 27.2):
+>
+>   | Agents | GLM-5.3-Flash, tok/s | DeepSeek-V4.1-Flash, tok/s | Slowest first token, GLM / DeepSeek |
+>   |---:|---:|---:|---:|
+>   | 1 | 38.5 | 17.2 | 0.6 s / 1.3 s |
+>   | 128 | 181 | 177 | 41 s / 141 s |
+>   | 256 | 288 | 195 | 124 s / 327 s |
+>
+>   Packs: `GLM-5.3-Flash-MLX-mixed-4_8bit` and `DeepSeek-V4.1-Flash-1017-MLX-Serve-iQ-MLX-3.0bpw` (DSpark on). Every agent sends its own ~140-token prompt at once and generates 512 tokens (GLM) or 640 tokens (DeepSeek) with greedy sampling. Speed is the total while every agent is decoding. The 128-agent GLM run predates the batched sparse attention.
 
 ![MLX-Serve, a local LLM and media server for Apple Silicon](website/assets/mlx-serve-header.jpg)
 
