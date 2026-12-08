@@ -156,11 +156,9 @@ fn sublayer(m: *Model, st: *const Step, stream: *Array, deferred: *?glm5.Deferre
         deferred.* = pre.defer_(out, stream.*);
         return;
     }
-    var c = try glm5.collapse(m.s, stream.*, w.fn_rows, w.scale, w.base, cfg.dsv4_hc_sinkhorn_iters, cfg.dsv4_hc_eps, cfg.rms_norm_eps);
+    var c = try glm5.collapseNorm(m.s, stream.*, w.fn_rows, w.scale, w.base, norm_w, cfg.dsv4_hc_sinkhorn_iters, cfg.dsv4_hc_eps, cfg.rms_norm_eps);
     defer c.deinit();
-    const normed = try m.rmsNorm(c.x, norm_w);
-    defer _ = mlx.mlx_array_free(normed);
-    const out = try branch(m, st, normed, lw, attn, li, batch, seq_len, is_prefill);
+    const out = try branch(m, st, c.x, lw, attn, li, batch, seq_len, is_prefill);
     defer _ = mlx.mlx_array_free(out);
     const res = try glm5.expand(m.s, out, stream.*, &c);
     _ = mlx.mlx_array_free(stream.*);
@@ -260,10 +258,38 @@ fn kdaSlots(m: *Model, sl: Slots, x: Array, la: *const trunk.Kda, layer: u32) !A
         const all = try m.mm(&la.in.lin, x);
         defer _ = mlx.mlx_array_free(all);
         const w = la.in.widths;
+        const sh_all = mlx.getShape(all);
+        var a_pre: Array = .{ .ctx = null };
+        var gate_pre: Array = .{ .ctx = null };
+        defer if (a_pre.ctx != null) {
+            _ = mlx.mlx_array_free(a_pre);
+        };
+        defer if (gate_pre.ctx != null) {
+            _ = mlx.mlx_array_free(gate_pre);
+        };
+        if (sl.len() >= DSA_JOINED_MIN_ROWS) {
+            var ga_in = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ga_in);
+            try mlx.check(mlx.mlx_slice(&ga_in, all, &[_]c_int{ 0, 0, w[0] }, 3, &[_]c_int{ 1, sh_all[1], w[0] + w[1] }, 3, &[_]c_int{ 1, 1, 1 }, 3, m.s));
+            var fa_in = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(fa_in);
+            try mlx.check(mlx.mlx_slice(&fa_in, all, &[_]c_int{ 0, 0, w[0] + w[1] }, 3, &[_]c_int{ 1, sh_all[1], w[0] + w[1] + w[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, m.s));
+            a_pre = try m.mm(&la.a2, fa_in);
+            gate_pre = try m.mm(&la.z2, ga_in);
+        }
         const fb = kda.low(m, &la.a2);
         const gb = kda.low(m, &la.z2);
         var i: usize = 0;
         while (i < sl.len()) {
+            const g_pre = @min(kda_recurrence.SLOT_GROUP_PRE, sl.len() - i);
+            if (g_pre > 1 and a_pre.ctx != null and gate_pre.ctx != null) {
+                if (try kdaGroupPreAg(m, sl, all, a_pre, gate_pre, la, layer, i, g_pre)) |y| {
+                    rows[built] = y;
+                    built += 1;
+                    i += g_pre;
+                    continue;
+                }
+            }
             const g = @min(kda_recurrence.SLOT_GROUP, sl.len() - i);
             if (g > 1) {
                 if (try kdaGroup(m, sl, all, la, layer, i, g, fb, gb)) |y| {
@@ -315,6 +341,43 @@ fn kdaGroup(m: *Model, sl: Slots, all: Array, la: *const trunk.Kda, layer: u32, 
     var conv_out: [kda_recurrence.SLOT_GROUP]Array = undefined;
     var state_out: [kda_recurrence.SLOT_GROUP]Array = undefined;
     const y = (try kda_recurrence.decodeSlots(m.s, proj, w[0], w[0] + w[1], w[0] + w[1] + w[2], @intCast(m.c.linear_num_value_heads), convs[0..g], la.conv_w, la.a_log_h, la.dt_f32, states[0..g], la.norm_w, fb, gb, m.c.kda_gate_lower_bound, m.c.rms_norm_eps, conv_out[0..g], state_out[0..g])) orelse return null;
+    errdefer _ = mlx.mlx_array_free(y);
+    defer for (0..g) |j| {
+        _ = mlx.mlx_array_free(conv_out[j]);
+        _ = mlx.mlx_array_free(state_out[j]);
+    };
+    for (0..g) |j| {
+        try sl.setState(first + j, layer, .conv, conv_out[j]);
+        try sl.setState(first + j, layer, .ssm, state_out[j]);
+    }
+    return y;
+}
+
+/// Slots `first..first+g` stepped with pre-projected low-rank gates `a_pre`/`gate_pre` (`SLOT_GROUP_PRE = 9`).
+fn kdaGroupPreAg(m: *Model, sl: Slots, all: Array, a_pre: Array, gate_pre: Array, la: *const trunk.Kda, layer: u32, first: usize, g: usize) !?Array {
+    const w = la.in.widths;
+    var convs: [kda_recurrence.SLOT_GROUP_PRE]Array = undefined;
+    var states: [kda_recurrence.SLOT_GROUP_PRE]Array = undefined;
+    for (0..g) |j| {
+        convs[j] = sl.state(first + j, layer, .conv);
+        states[j] = sl.state(first + j, layer, .ssm);
+    }
+    const sh = mlx.getShape(all);
+    const ash = mlx.getShape(a_pre);
+    const lo: c_int = @intCast(first);
+    const hi: c_int = lo + @as(c_int, @intCast(g));
+    var proj = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(proj);
+    try mlx.check(mlx.mlx_slice(&proj, all, &[_]c_int{ 0, lo, 0 }, 3, &[_]c_int{ 1, hi, sh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, m.s));
+    var a_sl = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a_sl);
+    try mlx.check(mlx.mlx_slice(&a_sl, a_pre, &[_]c_int{ 0, lo, 0 }, 3, &[_]c_int{ 1, hi, ash[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, m.s));
+    var g_sl = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(g_sl);
+    try mlx.check(mlx.mlx_slice(&g_sl, gate_pre, &[_]c_int{ 0, lo, 0 }, 3, &[_]c_int{ 1, hi, ash[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, m.s));
+    var conv_out: [kda_recurrence.SLOT_GROUP_PRE]Array = undefined;
+    var state_out: [kda_recurrence.SLOT_GROUP_PRE]Array = undefined;
+    const y = (try kda_recurrence.decodeSlotsPreAg(m.s, proj, a_sl, g_sl, w[0] + w[1] + w[2], @intCast(m.c.linear_num_value_heads), convs[0..g], la.conv_w, la.a_log_h, la.dt_f32, states[0..g], la.norm_w, m.c.kda_gate_lower_bound, m.c.rms_norm_eps, conv_out[0..g], state_out[0..g])) orelse return null;
     errdefer _ = mlx.mlx_array_free(y);
     defer for (0..g) |j| {
         _ = mlx.mlx_array_free(conv_out[j]);
@@ -609,7 +672,8 @@ fn dsaSlots(m: *const Model, sl: Slots, x: Array, d: *const trunk.Dsa, layer: u3
         defer _ = mlx.mlx_array_free(hscale);
         try mlx.check(mlx.mlx_multiply(&wts, wpf, hscale, s));
     }
-    if (!sparse and glm5.latentDecodeServes(s, q_abs)) return dsaSlotsDense(m, sl, &p, q_abs, d, layer, scale);
+    if (glm5.latentDecodeServes(s, q_abs) and (!sparse or (ih == 32 and ihd == 128)))
+        return dsaSlotsBatched(m, sl, &p, q_abs, q_idx, wts, sparse, d, layer, scale);
     var rows: [BATCH_ROWS_MAX]Array = undefined;
     var built: usize = 0;
     defer for (rows[0..built]) |a| {
@@ -673,9 +737,9 @@ fn dsaOut(m: *const Model, o_lat: Array, d: *const trunk.Dsa, n: c_int, heads: c
     return m.mm(&d.o, flat);
 }
 
-/// `dsaSlots` when every slot reads all its rows: each slot appends its own rows, one dispatch per
-/// `glm5.LATENT_DECODE_SLOTS` slots attends.
-fn dsaSlotsDense(m: *const Model, sl: Slots, p: *const DsaProj, q_abs: Array, d: *const trunk.Dsa, layer: u32, scale: f32) !Array {
+/// `dsaSlots` when batched decode kernels serve the layer: appends pooled indexer keys and latent rows for all N
+/// slots, then partitions dense (`selectsAll`) slots to `latentDecode` and sparse slots to `sparseLatentDecodeSlots`.
+fn dsaSlotsBatched(m: *const Model, sl: Slots, p: *const DsaProj, q_abs: Array, q_idx: Array, wts: Array, has_sparse: bool, d: *const trunk.Dsa, layer: u32, scale: f32) !Array {
     const cfg = m.c;
     const s = m.s;
     const n: c_int = @intCast(sl.len());
@@ -710,6 +774,7 @@ fn dsaSlotsDense(m: *const Model, sl: Slots, p: *const DsaProj, q_abs: Array, d:
     }
     var views: [BATCH_ROWS_MAX]slots_mod.View = undefined;
     var keys: [BATCH_ROWS_MAX]Array = undefined;
+    var vs: [BATCH_ROWS_MAX]Array = undefined;
     var made: usize = 0;
     defer for (views[0..made]) |*v| v.deinit();
     for (0..sl.len()) |i| {
@@ -725,12 +790,74 @@ fn dsaSlotsDense(m: *const Model, sl: Slots, p: *const DsaProj, q_abs: Array, d:
         defer _ = mlx.mlx_array_free(lat4);
         views[i] = try sl.append(i, layer, lat4, idx_rows, s);
         keys[i] = views[i].k;
+        vs[i] = views[i].v;
         made += 1;
     }
-    const o = try glm5.latentDecode(s, q_abs, keys[0..made], scale);
+    const o = if (!has_sparse)
+        try glm5.latentDecode(s, q_abs, keys[0..made], scale)
+    else blk: {
+        var dense_idx: [BATCH_ROWS_MAX]i32 = undefined;
+        var sparse_idx: [BATCH_ROWS_MAX]i32 = undefined;
+        var dense_keys: [BATCH_ROWS_MAX]Array = undefined;
+        var sparse_keys: [BATCH_ROWS_MAX]Array = undefined;
+        var sparse_vs: [BATCH_ROWS_MAX]Array = undefined;
+        var sparse_pos: [BATCH_ROWS_MAX]u32 = undefined;
+        var inv_perm: [BATCH_ROWS_MAX]i32 = undefined;
+        var dn: usize = 0;
+        var sn: usize = 0;
+        for (0..made) |i| {
+            if (glm5.selectsAll(@intCast(sl.positions[i] + 1), ix)) {
+                dense_idx[dn] = @intCast(i);
+                dense_keys[dn] = keys[i];
+                dn += 1;
+            } else {
+                sparse_idx[sn] = @intCast(i);
+                sparse_keys[sn] = keys[i];
+                sparse_vs[sn] = vs[i];
+                sparse_pos[sn] = sl.positions[i];
+                sn += 1;
+            }
+        }
+        if (dn == 0) {
+            break :blk try glm5.sparseLatentDecodeSlots(s, q_abs, q_idx, wts, sparse_keys[0..sn], sparse_vs[0..sn], sparse_pos[0..sn], ix, scale);
+        }
+        for (0..dn) |j| inv_perm[@intCast(dense_idx[j])] = @intCast(j);
+        for (0..sn) |j| inv_perm[@intCast(sparse_idx[j])] = @intCast(dn + j);
+        const d_idx_a = mlx.mlx_array_new_data(&dense_idx, &[_]c_int{@intCast(dn)}, 1, .int32);
+        defer _ = mlx.mlx_array_free(d_idx_a);
+        const s_idx_a = mlx.mlx_array_new_data(&sparse_idx, &[_]c_int{@intCast(sn)}, 1, .int32);
+        defer _ = mlx.mlx_array_free(s_idx_a);
+        var q_d = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_d);
+        try mlx.check(mlx.mlx_take_axis(&q_d, q_abs, d_idx_a, 2, s));
+        const o_d = try glm5.latentDecode(s, q_d, dense_keys[0..dn], scale);
+        defer _ = mlx.mlx_array_free(o_d);
+
+        var q_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_s);
+        try mlx.check(mlx.mlx_take_axis(&q_s, q_abs, s_idx_a, 2, s));
+        var qi_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qi_s);
+        try mlx.check(mlx.mlx_take_axis(&qi_s, q_idx, s_idx_a, 1, s));
+        var w_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w_s);
+        try mlx.check(mlx.mlx_take_axis(&w_s, wts, s_idx_a, 1, s));
+        const o_s = try glm5.sparseLatentDecodeSlots(s, q_s, qi_s, w_s, sparse_keys[0..sn], sparse_vs[0..sn], sparse_pos[0..sn], ix, scale);
+        defer _ = mlx.mlx_array_free(o_s);
+
+        const parts = [_]Array{ o_d, o_s };
+        const pvec = mlx.mlx_vector_array_new_data(&parts, 2);
+        defer _ = mlx.mlx_vector_array_free(pvec);
+        var cat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cat);
+        try mlx.check(mlx.mlx_concatenate_axis(&cat, pvec, 2, s));
+        const inv_a = mlx.mlx_array_new_data(&inv_perm, &[_]c_int{@intCast(made)}, 1, .int32);
+        defer _ = mlx.mlx_array_free(inv_a);
+        var reordered = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_take_axis(&reordered, cat, inv_a, 2, s));
+        break :blk reordered;
+    };
     defer _ = mlx.mlx_array_free(o);
-    var vs: [BATCH_ROWS_MAX]Array = undefined;
-    for (views[0..made], 0..) |v, i| vs[i] = v.v;
     const o_lat = try glm5.withDependencies(o, vs[0..made]);
     defer _ = mlx.mlx_array_free(o_lat);
     return dsaOut(m, o_lat, d, n, @intCast(cfg.num_attention_heads), @intCast(cfg.dsa_head_dim));

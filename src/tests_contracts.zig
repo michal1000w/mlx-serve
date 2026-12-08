@@ -77,6 +77,7 @@ test {
     _ = @import("sdk/blocks/moe/moe_gather_ubench.zig");
     _ = @import("sdk/blocks/moe/moe_affine4.zig");
     _ = @import("sdk/blocks/moe/gather_rows.zig");
+    _ = @import("sdk/blocks/moe/rows_fused.zig");
     _ = @import("sdk/blocks/hc/hc_decode2.zig");
     _ = @import("sdk/blocks/hc/hc_cuda.zig");
     _ = @import("sdk/blocks/hc/hc_prefill.zig");

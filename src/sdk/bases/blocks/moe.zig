@@ -27,6 +27,7 @@ const gather_qmv = @import("../../blocks/moe/gather_qmv.zig");
 const gather_qmv_rows = @import("../../blocks/moe/gather_qmv_rows.zig");
 const gather_qmm_nax = @import("../../blocks/moe/gather_qmm_nax.zig");
 const gather_rows = @import("../../blocks/moe/gather_rows.zig");
+const rows_fused = @import("../../blocks/moe/rows_fused.zig");
 const down_reduce = @import("../../blocks/moe/down_reduce.zig");
 const verify_kernels = @import("../../blocks/moe/verify_kernels.zig");
 const gatherExpertMm = @import("../../blocks/moe/experts.zig").gatherExpertMm;
@@ -871,6 +872,9 @@ fn sortedDown(w: *const Moe.Weights, g: *Graph, x_flat: Array, lhs: Array, gate:
         const gscale: ?Array = if (gate.expert_scale.ctx != null) gate.expert_scale else null;
         if (try moe_prefill_cuda.gateUp(g.s, x_flat, row_map, idx, gate.w, gate.s, up.w, up.s, gscale, fmt)) |y| act = try g.adopt(y);
     }
+    if (act == null and mapped_gate == null and !nax and is_sorted and w.limit_out == 0 and w.clamp != null) {
+        if (try rowsFusedDown(w, g, x_flat, lhs, gate, up, down, idx)) |y| return y;
+    }
     if (act == null and mapped_gate == null) if (try fewRowsDown(w, g, x_flat, lhs, gate, up, down, idx)) |y| return y;
     const expert_act = act orelse blk: {
         const x_rep: ?Array = if (mapped_gate == null) try g.reshape(try g.take(x_flat, lhs, 0), &.{ n, 1, D }) else null;
@@ -882,6 +886,37 @@ fn sortedDown(w: *const Moe.Weights, g: *Graph, x_flat: Array, lhs: Array, gate:
         break :blk try geglu(w, g, gate_y, up_y);
     };
     return rows2(g, try expertMm(g, try g.expandDims(expert_act, -2), down, .{ .ctx = null }, idx, is_sorted), n);
+}
+
+/// Register-direct fused QMV-MMA Gate+Up+SwiGLU + Down over sorted affine routes on non-NAX GPUs.
+fn rowsFusedDown(w: *const Moe.Weights, g: *Graph, x_flat: Array, lhs: Array, gate: *const Bank, up: *const Bank, down: *const Bank, idx: Array) !?Array {
+    if (!mlx.streamIsGpu(g.s) or mlx.cudaAvailable()) return null;
+    if (gate.qp.mode != .affine or up.qp.mode != .affine or down.qp.mode != .affine) return null;
+    if (gate.b.ctx == null or up.b.ctx == null or down.b.ctx == null) return null;
+    if (gate.qp.bits != up.qp.bits or gate.qp.group_size != up.qp.group_size) return null;
+    const bank_e: usize = @intCast(ops.shape(gate.w)[0]);
+    if (bank_e == 0 or bank_e != @as(usize, @intCast(ops.shape(up.w)[0])) or bank_e != @as(usize, @intCast(ops.shape(down.w)[0]))) return null;
+    // Below 32 tokens, most experts hold <= 1 route so fewRowsDown avoids tile-builder overhead.
+    const x_rows: usize = @intCast(ops.shape(x_flat)[0]);
+    if (x_rows < 32) return null;
+    const D: usize = @intCast(ops.shape(x_flat)[1]);
+    const inter: usize = @intCast(ops.shape(gate.w)[1]);
+    if (!rows_fused.serves(gate.qp.bits, gate.qp.group_size, inter, D, bank_e)) return null;
+    if (!rows_fused.serves(down.qp.bits, down.qp.group_size, D, inter, bank_e)) return null;
+    const row = try g.astype(lhs, .uint32);
+    const eid = try g.astype(idx, .uint32);
+    var tiles = try rows_fused.buildTiles(g.s, eid, bank_e, rows_fused.TILE_BM);
+    defer tiles.deinit();
+    const gb: rows_fused.Bank = .{ .w = gate.w, .s = gate.s, .b = gate.b, .bits = gate.qp.bits, .gs = gate.qp.group_size, .expert_scale = gate.expert_scale };
+    const ub: rows_fused.Bank = .{ .w = up.w, .s = up.s, .b = up.b, .bits = up.qp.bits, .gs = up.qp.group_size, .expert_scale = up.expert_scale };
+    const db: rows_fused.Bank = .{ .w = down.w, .s = down.s, .b = down.b, .bits = down.qp.bits, .gs = down.qp.group_size };
+    const act = try g.adopt((try rows_fused.fusedGateUp(g.s, x_flat, gb, ub, row, tiles, .{ .clamp_limit = w.clamp_limit })) orelse return null);
+    const y = try g.adopt((try rows_fused.fusedDown(g.s, act, db, tiles, 4, 4)) orelse return null);
+    if (!rows_fused_logged) {
+        rows_fused_logged = true;
+        log.info("[moe] fused qmv-mma sorted gather engaged (routes={d})\n", .{ops.shape(idx)[0]});
+    }
+    return y;
 }
 
 /// Below this many routes an expert on average a sorted call runs `gather_rows` (`fewRowsDown`).
@@ -1287,6 +1322,7 @@ fn slotDown(w: *const Moe.Weights, g: *Graph, x_flat: Array, sl: *const Slots, p
 var route_pack_logged = false;
 var prefill_reduce_logged = false;
 var few_rows_logged = false;
+var rows_fused_logged = false;
 
 test "moe: swigluClampOut is min(silu(g), L) * clamp(u, -L, L) at Ling-3.1's L = 10, a NaN passing through" {
     const s = mlx.mlx_default_cpu_stream_new();

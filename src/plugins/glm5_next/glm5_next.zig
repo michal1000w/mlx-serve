@@ -21,8 +21,10 @@ const GATES_HEADER = kernelSource("plugins/glm5_next/kernels/gates_header.metal"
 
 /// The gates, then the pre-weighted collapse of the 4 streams, one row per threadgroup.
 const COLLAPSE_SOURCE = kernelSource("plugins/glm5_next/kernels/collapse.metal");
+const COLLAPSE_NORM_SOURCE = kernelSource("plugins/glm5_next/kernels/collapse_norm.metal");
 
 var collapse_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var collapse_norm_kernel: ?mlx.mlx_fast_metal_kernel = null;
 pub const Collapsed = struct {
     /// [B, S, D] in the stream's dtype: the sublayer input before its norm.
     x: mlx.mlx_array,
@@ -145,6 +147,66 @@ pub fn collapse(s: mlx.mlx_stream, stream: mlx.mlx_array, fn_rows: mlx.mlx_array
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", sh[3]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "EPS_INT", @intFromFloat(@round(hc_eps / 1e-9))));
     const inputs = [_]mlx.mlx_array{ stream, m, scale, base };
+    const iv = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kernel, iv, cfg, s));
+    var out: Collapsed = .{ .x = mlx.mlx_array_new(), .post = mlx.mlx_array_new(), .comb = mlx.mlx_array_new() };
+    errdefer out.deinit();
+    try mlx.check(mlx.mlx_vector_array_get(&out.x, ov, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&out.post, ov, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&out.comb, ov, 2));
+    return out;
+}
+
+/// Fused `collapse` + RMSNorm: computes the HC gates, collapses the 4 streams (rounding through the stream's dtype)
+/// and applies RMSNorm with `norm_w` in one kernel dispatch.
+pub fn collapseNorm(s: mlx.mlx_stream, stream: mlx.mlx_array, fn_rows: mlx.mlx_array, scale: mlx.mlx_array, base: mlx.mlx_array, norm_w: mlx.mlx_array, iters: u32, hc_eps: f32, norm_eps: f32) !Collapsed {
+    const sh = mlx.getShape(stream);
+    const dt = mlx.mlx_array_dtype(stream);
+    if (!mlx.streamIsGpu(s) or mlx.mlx_array_dtype(norm_w) != dt or sh.len != 4 or sh[2] != HC or @rem(sh[3], 4) != 0) {
+        var c = try collapse(s, stream, fn_rows, scale, base, iters, hc_eps, norm_eps);
+        errdefer c.deinit();
+        var normed = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(normed);
+        try mlx.check(mlx.mlx_fast_rms_norm(&normed, c.x, norm_w, norm_eps, s));
+        _ = mlx.mlx_array_free(c.x);
+        c.x = normed;
+        return c;
+    }
+    const m = try mixes(s, stream, fn_rows, norm_eps);
+    defer _ = mlx.mlx_array_free(m);
+    const kernel = collapse_norm_kernel orelse blk: {
+        const ins = [_][*:0]const u8{ "x_in", "mixes", "scale", "base", "nw", "norm_eps" };
+        const outs = [_][*:0]const u8{ "normed", "post", "comb" };
+        const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_string_free(iv);
+        const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+        defer _ = mlx.mlx_vector_string_free(ov);
+        const k = mlx.mlx_fast_metal_kernel_new("glm5_hc_collapse_norm", iv, ov, COLLAPSE_NORM_SOURCE, GATES_HEADER, true, false);
+        if (k.ctx == null) return error.MetalKernelCompileFailed;
+        collapse_norm_kernel = k;
+        break :blk k;
+    };
+    const rows = sh[0] * sh[1];
+    const nev = [1]f32{norm_eps};
+    const ne_a = mlx.mlx_array_new_data(&nev, &[_]c_int{1}, 1, .float32);
+    defer _ = mlx.mlx_array_free(ne_a);
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ sh[0], sh[1], sh[3] }, 3, dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ sh[0], sh[1], HC }, 3, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ sh[0], sh[1], HC, HC }, 4, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, rows * 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "U", dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HC", HC));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ITERS", @intCast(iters)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", sh[3]));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "EPS_INT", @intFromFloat(@round(hc_eps / 1e-9))));
+    const inputs = [_]mlx.mlx_array{ stream, m, scale, base, norm_w, ne_a };
     const iv = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
@@ -1113,9 +1175,12 @@ pub fn latentDecode(s: mlx.mlx_stream, q_abs: mlx.mlx_array, keys: []const mlx.m
         latent_decode_kernel = k;
         break :blk k;
     };
+    var qt = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(qt);
+    try mlx.check(mlx.mlx_transpose_axes(&qt, q_abs, &[_]c_int{ 0, 2, 1, 3 }, 4, s));
     var q = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(q);
-    try mlx.check(mlx.mlx_contiguous(&q, q_abs, false, s));
+    try mlx.check(mlx.mlx_contiguous(&q, qt, false, s));
     var parts: [MAX_LATENT_CHUNKS]mlx.mlx_array = undefined;
     var made: usize = 0;
     defer for (parts[0..made]) |a| {
@@ -1149,6 +1214,7 @@ pub fn latentDecode(s: mlx.mlx_stream, q_abs: mlx.mlx_array, keys: []const mlx.m
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 128 * @divExact(h, 16), @intCast(c), 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", h));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "R", r));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "C", @intCast(c)));
         parts[made] = try applyOne(s, kern, cfg, &ins);
@@ -1167,6 +1233,204 @@ pub fn latentDecode(s: mlx.mlx_stream, q_abs: mlx.mlx_array, keys: []const mlx.m
     return out;
 }
 const MAX_LATENT_CHUNKS = 16;
+
+/// Slots one batched sparse DSA dispatch handles (26/31 Metal bindings, zero shape/stride metadata buffers).
+pub const SPARSE_DECODE_SLOTS = 22;
+const DEC_SCORE_SLOTS_SOURCE = kernelSource("plugins/glm5_next/kernels/dec_score_slots.metal");
+const TOPK_EXPAND_SLOTS_SOURCE = kernelSource("plugins/glm5_next/kernels/topk_expand_slots.metal");
+const SPARSE_LATENT_DECODE_SOURCE = kernelSource("plugins/glm5_next/kernels/sparse_latent_decode.metal");
+var dec_score_slots_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var topk_expand_slots_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var sparse_latent_decode_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var sparse_decode_slots_engaged = false;
+
+const DEC_SCORE_SLOTS_INPUTS = blk: {
+    var nm: [3 + SPARSE_DECODE_SLOTS][*:0]const u8 = undefined;
+    nm[0] = "q";
+    nm[1] = "w";
+    nm[2] = "meta";
+    for (0..SPARSE_DECODE_SLOTS) |i| nm[3 + i] = std.fmt.comptimePrint("cache{d}", .{i});
+    break :blk nm;
+};
+const SPARSE_LATENT_INPUTS = blk: {
+    var nm: [3 + SPARSE_DECODE_SLOTS][*:0]const u8 = undefined;
+    nm[0] = "q";
+    nm[1] = "sel";
+    nm[2] = "meta";
+    for (0..SPARSE_DECODE_SLOTS) |i| nm[3 + i] = std.fmt.comptimePrint("k{d}", .{i});
+    break :blk nm;
+};
+
+/// Batched sparse DSA decode over `M` sparse slots (`!selectsAll`): scores pooled indexer keys, runs 4-pass radix
+/// top-k + token expansion, and attends directly from each slot's latent cache `keys[i]` without gathering.
+/// `q_abs` `[1, H, M, R]`, `q_idx` `[1, M, 32, 128]`, `wts` `[1, M, 32]` f32 (scaled by `ih^-0.5`).
+/// Returns `[1, H, M, R]`.
+pub fn sparseLatentDecodeSlots(s: mlx.mlx_stream, q_abs: mlx.mlx_array, q_idx: mlx.mlx_array, wts: mlx.mlx_array, keys: []const mlx.mlx_array, idx_caches: []const mlx.mlx_array, positions: []const u32, ix: Indexer, scale: f32) !mlx.mlx_array {
+    const qsh = mlx.getShape(q_abs);
+    const h = qsh[1];
+    const n = qsh[2];
+    const r = qsh[3];
+    const dt = mlx.mlx_array_dtype(q_abs);
+    const nn: usize = @intCast(n);
+    std.debug.assert(keys.len == nn and idx_caches.len == nn and positions.len == nn);
+    if (ix.heads != 32 or ix.head_dim != 128) return error.Glm5HcShape;
+
+    const sk = dec_score_slots_kernel orelse blk: {
+        const iv = mlx.mlx_vector_string_new_data(&DEC_SCORE_SLOTS_INPUTS, DEC_SCORE_SLOTS_INPUTS.len);
+        defer _ = mlx.mlx_vector_string_free(iv);
+        const outs = [_][*:0]const u8{"out"};
+        const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+        defer _ = mlx.mlx_vector_string_free(ov);
+        const k = mlx.mlx_fast_metal_kernel_new("glm5_dsa_dec_score_slots", iv, ov, DEC_SCORE_SLOTS_SOURCE, "", false, false);
+        if (k.ctx == null) return error.MetalKernelCompileFailed;
+        dec_score_slots_kernel = k;
+        break :blk k;
+    };
+    const tk = topk_expand_slots_kernel orelse blk: {
+        const ins = [_][*:0]const u8{ "scores", "meta" };
+        const outs = [_][*:0]const u8{"out"};
+        const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_string_free(iv);
+        const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+        defer _ = mlx.mlx_vector_string_free(ov);
+        const k = mlx.mlx_fast_metal_kernel_new("glm5_dsa_topk_expand_slots", iv, ov, TOPK_EXPAND_SLOTS_SOURCE, TOPK_EXPAND_HEADER, false, false);
+        if (k.ctx == null) return error.MetalKernelCompileFailed;
+        topk_expand_slots_kernel = k;
+        break :blk k;
+    };
+    const ak = sparse_latent_decode_kernel orelse blk: {
+        const iv = mlx.mlx_vector_string_new_data(&SPARSE_LATENT_INPUTS, SPARSE_LATENT_INPUTS.len);
+        defer _ = mlx.mlx_vector_string_free(iv);
+        const outs = [_][*:0]const u8{"out"};
+        const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+        defer _ = mlx.mlx_vector_string_free(ov);
+        const k = mlx.mlx_fast_metal_kernel_new("glm5_sparse_latent_decode", iv, ov, SPARSE_LATENT_DECODE_SOURCE, "", false, false);
+        if (k.ctx == null) return error.MetalKernelCompileFailed;
+        sparse_latent_decode_kernel = k;
+        break :blk k;
+    };
+
+    var qt = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(qt);
+    try mlx.check(mlx.mlx_transpose_axes(&qt, q_abs, &[_]c_int{ 0, 2, 1, 3 }, 4, s));
+    var q_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_c);
+    try mlx.check(mlx.mlx_contiguous(&q_c, qt, false, s));
+
+    var qi_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(qi_c);
+    try mlx.check(mlx.mlx_contiguous(&qi_c, q_idx, false, s));
+    const dh_scale = mlx.mlx_array_new_float(1.0 / @sqrt(@as(f32, @floatFromInt(ix.head_dim))));
+    defer _ = mlx.mlx_array_free(dh_scale);
+    var ws_raw = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ws_raw);
+    try mlx.check(mlx.mlx_multiply(&ws_raw, wts, dh_scale, s));
+    var ws_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ws_c);
+    try mlx.check(mlx.mlx_contiguous(&ws_c, ws_raw, false, s));
+
+    const out_w = ix.topk + ix.kpool - 1;
+    const select_k = @divTrunc(ix.topk, ix.kpool);
+    var parts: [MAX_LATENT_CHUNKS]mlx.mlx_array = undefined;
+    var made: usize = 0;
+    defer for (parts[0..made]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    if (nn > MAX_LATENT_CHUNKS * SPARSE_DECODE_SLOTS) return error.Glm5HcShape;
+
+    var c0: usize = 0;
+    while (c0 < nn) : (c0 += SPARSE_DECODE_SLOTS) {
+        const c: usize = @min(SPARSE_DECODE_SLOTS, nn - c0);
+        var p_max: i32 = 1;
+        var sc_meta: [3 + SPARSE_DECODE_SLOTS]i32 = @splat(0);
+        sc_meta[0] = @intCast(c0);
+        var tk_meta: [1 + SPARSE_DECODE_SLOTS]i32 = @splat(0);
+        var at_meta: [2 + SPARSE_DECODE_SLOTS]i32 = @splat(0);
+        at_meta[0] = @bitCast(scale);
+        at_meta[1] = @intCast(c0);
+        var sc_ins: [3 + SPARSE_DECODE_SLOTS]mlx.mlx_array = undefined;
+        var at_ins: [3 + SPARSE_DECODE_SLOTS]mlx.mlx_array = undefined;
+        sc_ins[0] = qi_c;
+        sc_ins[1] = ws_c;
+        at_ins[0] = q_c;
+        for (0..SPARSE_DECODE_SLOTS) |i| {
+            const j = c0 + @min(i, c - 1);
+            sc_ins[3 + i] = idx_caches[j];
+            at_ins[3 + i] = keys[j];
+            if (i < c) {
+                const qpos: i32 = @intCast(positions[j]);
+                sc_meta[3 + i] = qpos;
+                tk_meta[1 + i] = qpos;
+                const ks = mlx.getShape(keys[j]);
+                at_meta[2 + i] = ks[ks.len - 2];
+                p_max = @max(p_max, @divTrunc(qpos + 1, ix.kpool));
+            }
+        }
+        sc_meta[1] = p_max;
+        tk_meta[0] = p_max;
+
+        const sc_meta_a = mlx.mlx_array_new_data(&sc_meta, &[_]c_int{sc_meta.len}, 1, .int32);
+        defer _ = mlx.mlx_array_free(sc_meta_a);
+        sc_ins[2] = sc_meta_a;
+        const sc_cfg = mlx.mlx_fast_metal_kernel_config_new();
+        defer _ = mlx.mlx_fast_metal_kernel_config_free(sc_cfg);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(sc_cfg, &[_]c_int{ @intCast(c), p_max }, 2, .float32));
+        const per_tg = DEC_SCORE_SGS * DEC_SCORE_PPS;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(sc_cfg, DEC_SCORE_SGS * 32, @divTrunc(p_max + per_tg - 1, per_tg), @intCast(c)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(sc_cfg, DEC_SCORE_SGS * 32, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(sc_cfg, "T", dt));
+        inline for (.{ .{ "DH", ix.head_dim }, .{ "KPOOL", ix.kpool }, .{ "SGS", DEC_SCORE_SGS }, .{ "PPS", DEC_SCORE_PPS } }) |kv| {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(sc_cfg, kv[0], kv[1]));
+        }
+        const scores = try applyOne(s, sk, sc_cfg, &sc_ins);
+        defer _ = mlx.mlx_array_free(scores);
+
+        const tk_meta_a = mlx.mlx_array_new_data(&tk_meta, &[_]c_int{@intCast(1 + c)}, 1, .int32);
+        defer _ = mlx.mlx_array_free(tk_meta_a);
+        const tk_cfg = mlx.mlx_fast_metal_kernel_config_new();
+        defer _ = mlx.mlx_fast_metal_kernel_config_free(tk_cfg);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(tk_cfg, &[_]c_int{ @intCast(c), out_w }, 2, .int32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(tk_cfg, 256, @intCast(c), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(tk_cfg, 256, 1, 1));
+        inline for (.{ .{ "SEL_K", select_k }, .{ "KPOOL", ix.kpool }, .{ "TOPK_W", ix.topk }, .{ "TAIL_W", ix.kpool - 1 }, .{ "OUT_W", out_w } }) |kv| {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(tk_cfg, kv[0], kv[1]));
+        }
+        const sel = try applyOne(s, tk, tk_cfg, &.{ scores, tk_meta_a });
+        defer _ = mlx.mlx_array_free(sel);
+
+        const at_meta_a = mlx.mlx_array_new_data(&at_meta, &[_]c_int{at_meta.len}, 1, .int32);
+        defer _ = mlx.mlx_array_free(at_meta_a);
+        at_ins[1] = sel;
+        at_ins[2] = at_meta_a;
+        const at_cfg = mlx.mlx_fast_metal_kernel_config_new();
+        defer _ = mlx.mlx_fast_metal_kernel_config_free(at_cfg);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(at_cfg, &[_]c_int{ h, @intCast(c), r }, 3, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(at_cfg, 128 * @divExact(h, 16), @intCast(c), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(at_cfg, 128, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(at_cfg, "T", dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(at_cfg, "H", h));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(at_cfg, "R", r));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(at_cfg, "C", @intCast(c)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(at_cfg, "OUT_W", out_w));
+        parts[made] = try applyOne(s, ak, at_cfg, &at_ins);
+        made += 1;
+    }
+    if (!sparse_decode_slots_engaged) {
+        sparse_decode_slots_engaged = true;
+        @import("../../sdk/util/log.zig").info("[glm5] batched sparse DSA engaged (slots={d})\n", .{nn});
+    }
+    var o = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(o);
+    if (made == 1) _ = mlx.mlx_array_set(&o, parts[0]) else {
+        const vec = mlx.mlx_vector_array_new_data(&parts, made);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        try mlx.check(mlx.mlx_concatenate_axis(&o, vec, 1, s));
+    }
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_reshape(&out, o, &[_]c_int{ 1, h, n, r }, 4, s));
+    return out;
+}
 
 /// Attention of absorbed queries over the latent rows each query selects.
 /// `q_abs` [B, H, S, R], `latent` [B, 1, T, R], `idx` int32 [B, S, W] (-1 = unused).
@@ -2662,5 +2926,142 @@ test "hcRowsServes: a width the kernel's pairs cannot split stays on the compose
         defer _ = mlx.mlx_array_free(fn_rows);
         // Each threadgroup's slice (d/4) must be even: the h stores go in bf16/f16 pairs.
         try testing.expectEqual(c[1], hcRowsServes(s, &.{ 1, 1, HC, d }, .float16, fn_rows, nw));
+    }
+}
+
+test "glm5 collapseNorm matches collapse followed by rmsNorm across 64 rows" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const alloc = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(101);
+    const rand = prng.random();
+    const rows: c_int = 64;
+    const d: c_int = 1024;
+    const wv = try alloc.alloc(f32, @intCast(HC * d * MIX));
+    defer alloc.free(wv);
+    for (wv) |*x| x.* = 0.02 * rand.floatNorm(f32);
+    var bv: [MIX]f32 = undefined;
+    for (&bv) |*x| x.* = 0.5 * rand.floatNorm(f32);
+    const scv = [3]f32{ 0.8, 1.1, 0.9 };
+    const fn_rows = mlx.mlx_array_new_data(wv.ptr, &[_]c_int{ MIX, HC * d }, 2, .float32);
+    defer _ = mlx.mlx_array_free(fn_rows);
+    const base = mlx.mlx_array_new_data(&bv, &[_]c_int{MIX}, 1, .float32);
+    defer _ = mlx.mlx_array_free(base);
+    const scale = mlx.mlx_array_new_data(&scv, &[_]c_int{3}, 1, .float32);
+    defer _ = mlx.mlx_array_free(scale);
+    const mk = struct {
+        fn bf(st: mlx.mlx_stream, r: std.Random, a: std.mem.Allocator, shape: []const c_int) !mlx.mlx_array {
+            var n: usize = 1;
+            for (shape) |x| n *= @intCast(x);
+            const buf = try a.alloc(f32, n);
+            defer a.free(buf);
+            for (buf) |*x| x.* = r.floatNorm(f32);
+            const f = mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .float32);
+            defer _ = mlx.mlx_array_free(f);
+            var o = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_astype(&o, f, .bfloat16, st));
+            return o;
+        }
+    };
+    const stream = try mk.bf(s, rand, alloc, &.{ 1, rows, HC, d });
+    defer _ = mlx.mlx_array_free(stream);
+    const nw = try mk.bf(s, rand, alloc, &.{d});
+    defer _ = mlx.mlx_array_free(nw);
+    var ref_c = try collapse(s, stream, fn_rows, scale, base, 20, 1e-6, 1e-5);
+    defer ref_c.deinit();
+    var ref_n = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ref_n);
+    try mlx.check(mlx.mlx_fast_rms_norm(&ref_n, ref_c.x, nw, 1e-5, s));
+    var got_c = try collapseNorm(s, stream, fn_rows, scale, base, nw, 20, 1e-6, 1e-5);
+    defer got_c.deinit();
+    const want = try readF32(ref_n, s, alloc);
+    defer alloc.free(want);
+    const got = try readF32(got_c.x, s, alloc);
+    defer alloc.free(got);
+    var max_err: f32 = 0;
+    var max_ref: f32 = 0;
+    for (want, got) |w, g| {
+        max_err = @max(max_err, @abs(w - g));
+        max_ref = @max(max_ref, @abs(w));
+    }
+    if (max_err > 0.01 * max_ref) std.debug.print("collapseNorm max_err={d} max_ref={d}\n", .{ max_err, max_ref });
+    try testing.expect(max_err <= 0.01 * max_ref);
+}
+
+test "glm5 sparseLatentDecodeSlots matches per-slot selectTokens + sparseLatentAttention" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const alloc = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(202);
+    const rand = prng.random();
+    const ix = Indexer{ .topk = 32, .kpool = 4, .heads = 32, .head_dim = 128 };
+    const h: c_int = 64;
+    const r: c_int = 512;
+    const n_slots: usize = 5;
+    const lens = [n_slots]c_int{ 48, 63, 72, 55, 91 };
+    const mk = struct {
+        fn bf(st: mlx.mlx_stream, rn: std.Random, a: std.mem.Allocator, shape: []const c_int, sc: f32, dt: mlx.mlx_dtype) !mlx.mlx_array {
+            var n: usize = 1;
+            for (shape) |x| n *= @intCast(x);
+            const buf = try a.alloc(f32, n);
+            defer a.free(buf);
+            for (buf) |*x| x.* = rn.floatNorm(f32) * sc;
+            const f = mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .float32);
+            defer _ = mlx.mlx_array_free(f);
+            var o = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_astype(&o, f, dt, st));
+            return o;
+        }
+    };
+    const q_abs = try mk.bf(s, rand, alloc, &.{ 1, h, @intCast(n_slots), r }, 0.15, .bfloat16);
+    defer _ = mlx.mlx_array_free(q_abs);
+    const q_idx = try mk.bf(s, rand, alloc, &.{ 1, @intCast(n_slots), 32, 128 }, 0.2, .bfloat16);
+    defer _ = mlx.mlx_array_free(q_idx);
+    const wts = try mk.bf(s, rand, alloc, &.{ 1, @intCast(n_slots), 32 }, 0.2, .float32);
+    defer _ = mlx.mlx_array_free(wts);
+    var keys: [n_slots]mlx.mlx_array = undefined;
+    var caches: [n_slots]mlx.mlx_array = undefined;
+    var positions: [n_slots]u32 = undefined;
+    for (0..n_slots) |i| {
+        keys[i] = try mk.bf(s, rand, alloc, &.{ 1, 1, lens[i], r }, 0.15, .bfloat16);
+        caches[i] = try mk.bf(s, rand, alloc, &.{ 1, 1, lens[i], 256 }, 0.2, .bfloat16);
+        positions[i] = @intCast(lens[i] - 1);
+    }
+    defer for (0..n_slots) |i| {
+        _ = mlx.mlx_array_free(keys[i]);
+        _ = mlx.mlx_array_free(caches[i]);
+    };
+    const scale: f32 = 1.0 / @sqrt(256.0);
+    const got = try sparseLatentDecodeSlots(s, q_abs, q_idx, wts, &keys, &caches, &positions, ix, scale);
+    defer _ = mlx.mlx_array_free(got);
+    const got_f = try readF32(got, s, alloc);
+    defer alloc.free(got_f);
+    for (0..n_slots) |i| {
+        const ic: c_int = @intCast(i);
+        var qs = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qs);
+        try mlx.check(mlx.mlx_slice(&qs, q_abs, &[_]c_int{ 0, 0, ic, 0 }, 4, &[_]c_int{ 1, h, ic + 1, r }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+        var qi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qi);
+        try mlx.check(mlx.mlx_slice(&qi, q_idx, &[_]c_int{ 0, ic, 0, 0 }, 4, &[_]c_int{ 1, ic + 1, 32, 128 }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+        var wi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wi);
+        try mlx.check(mlx.mlx_slice(&wi, wts, &[_]c_int{ 0, ic, 0 }, 3, &[_]c_int{ 1, ic + 1, 32 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        var ic3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ic3);
+        try mlx.check(mlx.mlx_reshape(&ic3, caches[i], &[_]c_int{ 1, lens[i], 256 }, 3, s));
+        const sel = try selectTokens(s, qi, wi, ic3, ix);
+        defer _ = mlx.mlx_array_free(sel);
+        const want = try sparseLatentAttention(s, qs, keys[i], sel, scale, 64);
+        defer _ = mlx.mlx_array_free(want);
+        const want_f = try readF32(want, s, alloc);
+        defer alloc.free(want_f);
+        var max_err: f32 = 0;
+        for (0..@intCast(h)) |hh| for (0..@intCast(r)) |rr| {
+            const g = got_f[(hh * n_slots + i) * @as(usize, @intCast(r)) + rr];
+            const w = want_f[hh * @as(usize, @intCast(r)) + rr];
+            max_err = @max(max_err, @abs(g - w));
+        };
+        try testing.expect(max_err < 0.03);
     }
 }

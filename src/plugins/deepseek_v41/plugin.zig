@@ -496,6 +496,7 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     // Before any forward: a position-0 run would reset the live state for rows nobody reads.
     if (f.want_hidden) return Verdict.refuse(.unsupported, "deepseek_v41: no hidden-state output (embeddings)");
     if (f.mode == .batched_rows) return forwardBatched(m, f, out);
+    if (f.mode == .prefill and f.rowCounts().len > 1) return forwardPrefillRows(m, f, out);
     if (f.slots.len > 1 or f.rows == 0) return Verdict.refuse(.unsupported, "deepseek_v41: one slot's rows at a time");
     var spec: ?ablation.Spec = null;
     if (slotAblation(m, f, 0, &spec)) |refused| return refused;
@@ -569,6 +570,98 @@ fn forwardBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) Verdic
     const logits = if (alone) eachAlone(m, f, specs[0..n]) else dsv41.extendBatched(m.mdl, gpa, states[0..n], gens[0..n], chunks[0..n], false);
     out.logits = .{ .ctx = (logits catch return Verdict.refuse(.failed, "deepseek_v41: the batched forward failed")).ctx };
     return .ok;
+}
+
+/// Joined prefill across several slots (`Caps.prefill_rows`): forwards all spans through one weight-shared pass,
+/// or falls back to running each slot solo inside this call if runtime guards decline (never returns `.unsupported`).
+fn forwardPrefillRows(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) Verdict {
+    const counts = f.rowCounts();
+    const n = counts.len;
+    if (n == 0 or n > max_batch or f.slots.len != n or f.positions.len != n)
+        return Verdict.refuse(.failed, "deepseek_v41: joined prefill metadata mismatch");
+    const in = v4plugin.Ids.of(f) catch return Verdict.refuse(.failed, "deepseek_v41: joined prefill token ids unreadable");
+    defer in.deinit();
+    var total: usize = 0;
+    for (counts) |cnt| total += cnt;
+    if (total != in.host.len) return Verdict.refuse(.failed, "deepseek_v41: joined prefill row count sum mismatch");
+    for (in.host) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "deepseek_v41: token id past the vocabulary");
+
+    var chunks: [max_batch][]const u32 = undefined;
+    var off: usize = 0;
+    for (counts, 0..) |cnt, k| {
+        chunks[k] = in.host[off..][0..cnt];
+        off += cnt;
+    }
+
+    const solo_only = m.mdl.pair != null or m.mdl.tp != null or m.mdl.streamed != null or m.mdl.trace != null or
+        f.ablation != null or f.media.ctx != null or f.logits == .all_rows;
+    if (solo_only) {
+        const lg = prefillEachAlone(m, f, chunks[0..n]) catch return Verdict.refuse(.failed, "deepseek_v41: joined prefill solo fallback failed");
+        out.logits = .{ .ctx = lg.ctx };
+        return .ok;
+    }
+
+    // Initialize any cold (pos == 0) slots first so m.parked does not rehash after we take State pointers.
+    const slots = f.slots.slice();
+    const positions = f.positions.slice();
+    for (slots, positions) |slot, pos| {
+        if (pos == 0) {
+            activate(m, slot) catch return Verdict.refuse(.failed, "deepseek_v41: out of memory activating slot");
+            dsv41.reset(m.mdl, gpa) catch return Verdict.refuse(.failed, "deepseek_v41: failed resetting cold slot");
+        }
+    }
+    var states: [max_batch]*dsv41.State = undefined;
+    var gens: [max_batch]u64 = undefined;
+    var need_solo = false;
+    for (slots, positions, 0..) |slot, pos, k| {
+        const live = stateOf(m, slot) orelse {
+            need_solo = true;
+            break;
+        };
+        const mid_snap = if (live.st.snap_at) |at| at > pos and at < pos + chunks[k].len else false;
+        const mid_branch = if (live.st.branch_at) |at| at > pos and at < pos + chunks[k].len else false;
+        if (live.st.n != pos or live.st.verify != null or live.st.decoder_stale or
+            !ablation.fits(pos, live.st.variant, null) or mid_snap or mid_branch)
+        {
+            need_solo = true;
+            break;
+        }
+        states[k] = live.st;
+        gens[k] = live.gen;
+    }
+    if (need_solo) {
+        const lg = prefillEachAlone(m, f, chunks[0..n]) catch return Verdict.refuse(.failed, "deepseek_v41: joined prefill solo fallback failed");
+        out.logits = .{ .ctx = lg.ctx };
+        return .ok;
+    }
+    const logits = dsv41.extendBatchedPrefill(m.mdl, gpa, states[0..n], gens[0..n], chunks[0..n]) catch
+        return Verdict.refuse(.failed, "deepseek_v41: joined prefill failed");
+    out.logits = .{ .ctx = logits.ctx };
+    return .ok;
+}
+
+fn prefillEachAlone(m: *Model, f: *const abi.Forward, chunks: []const []const u32) !mlx.mlx_array {
+    var rows: [max_batch]mlx.mlx_array = undefined;
+    var done: usize = 0;
+    defer for (rows[0..done]) |r| {
+        _ = mlx.mlx_array_free(r);
+    };
+    const slots = f.slots.slice();
+    const positions = f.positions.slice();
+    for (slots, positions, chunks) |slot, pos, ch| {
+        try activate(m, slot);
+        rows[done] = try run(m, ch, pos, .last_row, null, .{ .ctx = null }, null, false);
+        done += 1;
+    }
+    var cat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cat);
+    const v = mlx.mlx_vector_array_new_data(&rows, done);
+    defer _ = mlx.mlx_vector_array_free(v);
+    try mlx.check(mlx.mlx_concatenate_axis(&cat, v, 0, m.s));
+    var out3 = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out3);
+    try mlx.check(mlx.mlx_reshape(&out3, cat, &[_]c_int{ 1, @intCast(done), @intCast(m.mdl.vocab) }, 3, m.s));
+    return out3;
 }
 
 const max_batch = dsv41.batch_states;

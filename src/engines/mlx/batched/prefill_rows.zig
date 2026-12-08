@@ -40,8 +40,7 @@ pub fn factOf(slot: *Slot, no_batched_decode: bool) Fact {
 /// changes nothing about the model's state.
 fn joinsPrefill(xfm: *const Transformer, slot: *const Slot) bool {
     if (xfm.plugin == null or slot.cache_variant != 0) return false;
-    const caps = xfm.config.plugin.?.parsed.caps;
-    return caps.prefill_rows and !caps.owns_decode_state;
+    return xfm.config.plugin.?.parsed.caps.prefill_rows;
 }
 
 /// `order` = the group first (the eligible slots of the first eligible one's model, at most `MAX_BATCH_ROWS`), then
@@ -196,12 +195,15 @@ pub const Group = struct {
         var tokens: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
         var ctxs: [MAX_BATCH_ROWS]*ForwardCtx = undefined;
         var spans: [MAX_BATCH_ROWS]*Span = undefined;
+        var saved_last: [MAX_BATCH_ROWS]?*mlx.mlx_array = undefined;
+        var saved_all: [MAX_BATCH_ROWS]?*mlx.mlx_array = undefined;
         var m: usize = 0;
         var total: usize = 0;
-        defer for (tokens[0..m], ctxs[0..m]) |a, ctx| {
+        const capture = t != null or !g.xfm.config.plugin.?.parsed.caps.owns_decode_state;
+        defer for (tokens[0..m], ctxs[0..m], saved_last[0..m], saved_all[0..m]) |a, ctx, sl, sa| {
             _ = mlx.mlx_array_free(a);
-            ctx.capture_hidden = null;
-            ctx.capture_hidden_all = null;
+            ctx.capture_hidden = sl;
+            ctx.capture_hidden_all = sa;
         };
         for (g.rows[0..g.n]) |*row| {
             const ids = if (which == .chunk) row.chunk else row.tail;
@@ -212,8 +214,12 @@ pub const Group = struct {
             tokens[m] = mlx.mlx_array_new_data(@ptrCast(ids.ptr), &[_]c_int{ 1, @intCast(ids.len) }, 2, .int32);
             ctxs[m] = row.ctx;
             spans[m] = span;
-            row.ctx.capture_hidden = &span.last;
-            row.ctx.capture_hidden_all = &span.all;
+            saved_last[m] = row.ctx.capture_hidden;
+            saved_all[m] = row.ctx.capture_hidden_all;
+            if (capture) {
+                row.ctx.capture_hidden = &span.last;
+                row.ctx.capture_hidden_all = &span.all;
+            }
             m += 1;
             total += ids.len;
         }

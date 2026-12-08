@@ -404,7 +404,9 @@ fn facts(c: *const Config) abi.Parsed {
     var p: abi.Parsed = .{
         .caps = .{
             .owns_decode_state = true,
+            .batch_pads_kv = false,
             .prefix_cache = false,
+            .prefill_rows = v41 and !c.dsv41_streamed,
             .moe = c.num_experts > 0,
             .images = c.dsv41_vision,
             // V4.1 re-reads a Thunderbolt pair's plan at load (`deepseek_v41/plugin.zig`).

@@ -2477,6 +2477,7 @@ fn prefillRowsPart(xfm: *Transformer, b: *Bound, tokens: []const Array, ctxs: []
         if (c.capture_hidden) |target| try sliceRows(hidden, start + len - 1, 1, target, xfm.s);
         start += len;
         c.moe_seq_offset.* += cnt;
+        if (xfm.config.plugin.?.parsed.caps.owns_decode_state) c.cache.step += cnt;
     }
 }
 

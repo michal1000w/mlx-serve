@@ -3,7 +3,12 @@
 // GATE5 is prepended by the caller.
 #define HAS_CONV_STATE 1
 #define HAS_STATE 1
+#ifndef PRE_AG
 #define PRE_AG 0
+#endif
+#ifndef NO_STATE_SEQ
+#define NO_STATE_SEQ 0
+#endif
 #define SIG_B_PRECISE 1
 #define SIG_G_PRECISE 1
 
@@ -224,6 +229,7 @@
         state[i] = state[i] + ks[t][s_idx] * delta;
         out += state[i] * qs[t][s_idx];
       }
+#if !NO_STATE_SEQ
       if (CAP) {
         // A spec verify keeps every row's state for the partial-accept rollback.
         for (int i = 0; i < n_per_t; ++i) {
@@ -231,6 +237,7 @@
           state_seq[((size_t(t) * (QKV / DK) + h) * DK + dv_idx) * DK + s_idx] = state[i];
         }
       }
+#endif
       out = simd_sum(out);
       if (thread_index_in_simdgroup == 0) {
         ys[t][dv_idx] = static_cast<T>(out);

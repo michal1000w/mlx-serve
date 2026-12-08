@@ -10,6 +10,7 @@ const log = @import("../../../sdk/util/log.zig");
 const outside_mod = @import("../outside.zig");
 const distributed_mod = @import("../../../engines/mlx/cluster/distributed.zig");
 const gather_qmm_nax = @import("../../../sdk/blocks/moe/gather_qmm_nax.zig");
+const rows_fused = @import("../../../sdk/blocks/moe/rows_fused.zig");
 const gather_qmv = @import("../../../sdk/blocks/moe/gather_qmv.zig");
 const gather_qmv_rows = @import("../../../sdk/blocks/moe/gather_qmv_rows.zig");
 const down_reduce = @import("../../../sdk/blocks/moe/down_reduce.zig");
@@ -616,78 +617,119 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             const gscale: ?mlx.mlx_array = if (mw.gate_expert_scale.ctx != null) mw.gate_expert_scale else null;
             fused_act = try @import("../../../sdk/blocks/moe/moe_prefill_cuda.zig").gateUp(self.s, x_flat, row_map, sorted_inds, mw.switch_gate_w, mw.switch_gate_s, mw.switch_up_w, mw.switch_up_s, gscale, fmt);
         }
-        var x_gathered = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(x_gathered);
-        if (fused_act == null and mapped_gate == null and input_view == null) try mlx.check(mlx.mlx_take_axis(&x_gathered, x_flat, lhs_idx, 0, self.s));
-        var x_rep = input_view orelse mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(x_rep);
-        if (fused_act == null and mapped_gate == null and input_view == null) try mlx.check(mlx.mlx_reshape(&x_rep, x_gathered, &.{ total_inds, 1, D }, 3, self.s));
-        const projection_lhs = if (input_view != null) indexed_lhs else no_idx;
-        if (input_view != null) {
-            verify_projection.mtp_verify_indexed_input_calls +%= 1;
-            const Once = struct {
-                var logged = false;
-            };
-            if (!Once.logged) {
-                Once.logged = true;
-                log.info("[mtp-verify] indexed expert verify inputs engaged (tokens={d})\n", .{B * S});
-            }
-        }
-
-        if (fused_act == null and mapped_gate == null and input_view == null) {
-            fused_act = (try self.ggufSwiGLU(x_rep, mw, gate_qp, up_qp, sorted_inds)) orelse
-                try ggufNaxSwiGLU(self, x_rep, mw, gate_qp, up_qp, sorted_inds);
-        }
-        const expert_act = if (fused_act) |act| act else blk: {
-            const use_mapped_gate = mapped_gate != null;
-            var gate_out_3d = mapped_gate orelse mlx.mlx_array_new();
-            mapped_gate = null;
-            defer _ = mlx.mlx_array_free(gate_out_3d);
-            if (!use_mapped_gate) try gatherExpertMm(&gate_out_3d, x_rep, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, projection_lhs, sorted_inds, gate_qp.bits, gate_qp.group_size, gate_qp.mode, true, self.s);
-            var gate_out = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(gate_out);
-            try mlx.check(mlx.mlx_squeeze(&gate_out, gate_out_3d, self.s));
-            try self.scaleExperts(&gate_out, mw.gate_expert_scale, sorted_inds);
-
-            const use_mapped_up = mapped_up != null;
-            var up_out_3d = mapped_up orelse mlx.mlx_array_new();
-            mapped_up = null;
-            defer _ = mlx.mlx_array_free(up_out_3d);
-            if (!use_mapped_up) try gatherExpertMm(&up_out_3d, x_rep, mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, projection_lhs, sorted_inds, up_qp.bits, up_qp.group_size, up_qp.mode, true, self.s);
-            var up_out = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(up_out);
-            try mlx.check(mlx.mlx_squeeze(&up_out, up_out_3d, self.s));
-            try self.scaleExperts(&up_out, mw.up_expert_scale, sorted_inds);
-
-            break :blk try self.computeGeglu(gate_out, up_out);
+        var fused_down: ?mlx.mlx_array = null;
+        errdefer if (fused_down) |value| {
+            _ = mlx.mlx_array_free(value);
         };
-        defer _ = mlx.mlx_array_free(expert_act);
-
-        // down: expand inner singleton → [N,1,intermediate] → gather_qmm → [N,1,hidden]
-        var act_exp = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(act_exp);
-        try mlx.check(mlx.mlx_expand_dims(&act_exp, expert_act, -2, self.s));
-        var down_3d = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(down_3d);
-        const paired = if (self.verifyFeatureEnabled(.down_reduce, skip_shared, B, S) and down_qp.bits == 4 and down_qp.group_size == 64 and down_qp.mode == .affine)
-            try verifyExpertReuse(self.s, act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, sorted_inds)
-        else
-            null;
-        if (paired) |value| {
-            _ = mlx.mlx_array_free(down_3d);
-            down_3d = value;
-            verify_projection.mtp_verify_expert_pairs_calls +%= 1;
-            const Once = struct {
-                var logged = false;
-            };
-            if (!Once.logged) {
-                Once.logged = true;
-                log.info("[mtp-verify] paired expert down verify engaged (assignments={d})\n", .{total_inds});
+        if (fused_act == null and mapped_gate == null and input_view == null and !nax_available and !mlx.cudaAvailable() and
+            !self.verifyFeatureEnabled(.routing, skip_shared, B, S) and cfg.hidden_act == .silu and
+            gate_qp.mode == .affine and up_qp.mode == .affine and down_qp.mode == .affine and
+            gate_qp.bits == up_qp.bits and gate_qp.group_size == up_qp.group_size and
+            mw.switch_gate_b.ctx != null and mw.switch_up_b.ctx != null and mw.switch_down_b.ctx != null)
+        {
+            const bank_e: usize = @intCast(gate_experts);
+            const inter_dim: usize = @intCast(mlx.getShape(mw.switch_gate_w)[1]);
+            const hidden_dim: usize = @intCast(D);
+            const clamp_lim: f32 = if (cfg.swiglu_clamp) cfg.swiglu_limit else 0.0;
+            if (rows_fused.serves(gate_qp.bits, gate_qp.group_size, inter_dim, hidden_dim, bank_e) and
+                rows_fused.serves(down_qp.bits, down_qp.group_size, hidden_dim, inter_dim, bank_e))
+            {
+                var row_map = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(row_map);
+                try mlx.check(mlx.mlx_astype(&row_map, lhs_idx, .uint32, self.s));
+                var eid_u = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(eid_u);
+                try mlx.check(mlx.mlx_astype(&eid_u, sorted_inds, .uint32, self.s));
+                var tiles = try rows_fused.buildTiles(self.s, eid_u, bank_e, rows_fused.TILE_BM);
+                defer tiles.deinit();
+                const gb: rows_fused.Bank = .{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b, .bits = gate_qp.bits, .gs = gate_qp.group_size, .expert_scale = mw.gate_expert_scale };
+                const ub: rows_fused.Bank = .{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b, .bits = up_qp.bits, .gs = up_qp.group_size, .expert_scale = mw.up_expert_scale };
+                const db: rows_fused.Bank = .{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b, .bits = down_qp.bits, .gs = down_qp.group_size };
+                if (try rows_fused.fusedGateUp(self.s, x_flat, gb, ub, row_map, tiles, .{ .clamp_limit = clamp_lim })) |act_f| {
+                    defer _ = mlx.mlx_array_free(act_f);
+                    if (try rows_fused.fusedDown(self.s, act_f, db, tiles, 4, 4)) |dn_f| {
+                        fused_down = dn_f;
+                    }
+                }
             }
-        } else try gatherExpertMm(&down_3d, act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, no_idx, sorted_inds, down_qp.bits, down_qp.group_size, down_qp.mode, true, self.s);
-        var down_squeezed = mlx.mlx_array_new();
+        }
+        const down_squeezed = if (fused_down) |fd| fd else blk_dn: {
+            var x_gathered = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x_gathered);
+            if (fused_act == null and mapped_gate == null and input_view == null) try mlx.check(mlx.mlx_take_axis(&x_gathered, x_flat, lhs_idx, 0, self.s));
+            var x_rep = input_view orelse mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x_rep);
+            if (fused_act == null and mapped_gate == null and input_view == null) try mlx.check(mlx.mlx_reshape(&x_rep, x_gathered, &.{ total_inds, 1, D }, 3, self.s));
+            const projection_lhs = if (input_view != null) indexed_lhs else no_idx;
+            if (input_view != null) {
+                verify_projection.mtp_verify_indexed_input_calls +%= 1;
+                const Once = struct {
+                    var logged = false;
+                };
+                if (!Once.logged) {
+                    Once.logged = true;
+                    log.info("[mtp-verify] indexed expert verify inputs engaged (tokens={d})\n", .{B * S});
+                }
+            }
+
+            if (fused_act == null and mapped_gate == null and input_view == null) {
+                fused_act = (try self.ggufSwiGLU(x_rep, mw, gate_qp, up_qp, sorted_inds)) orelse
+                    try ggufNaxSwiGLU(self, x_rep, mw, gate_qp, up_qp, sorted_inds);
+            }
+            const expert_act = if (fused_act) |act| act else blk: {
+                const use_mapped_gate = mapped_gate != null;
+                var gate_out_3d = mapped_gate orelse mlx.mlx_array_new();
+                mapped_gate = null;
+                defer _ = mlx.mlx_array_free(gate_out_3d);
+                if (!use_mapped_gate) try gatherExpertMm(&gate_out_3d, x_rep, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, projection_lhs, sorted_inds, gate_qp.bits, gate_qp.group_size, gate_qp.mode, true, self.s);
+                var gate_out = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(gate_out);
+                try mlx.check(mlx.mlx_squeeze(&gate_out, gate_out_3d, self.s));
+                try self.scaleExperts(&gate_out, mw.gate_expert_scale, sorted_inds);
+
+                const use_mapped_up = mapped_up != null;
+                var up_out_3d = mapped_up orelse mlx.mlx_array_new();
+                mapped_up = null;
+                defer _ = mlx.mlx_array_free(up_out_3d);
+                if (!use_mapped_up) try gatherExpertMm(&up_out_3d, x_rep, mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, projection_lhs, sorted_inds, up_qp.bits, up_qp.group_size, up_qp.mode, true, self.s);
+                var up_out = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(up_out);
+                try mlx.check(mlx.mlx_squeeze(&up_out, up_out_3d, self.s));
+                try self.scaleExperts(&up_out, mw.up_expert_scale, sorted_inds);
+
+                break :blk try self.computeGeglu(gate_out, up_out);
+            };
+            defer _ = mlx.mlx_array_free(expert_act);
+
+            // down: expand inner singleton → [N,1,intermediate] → gather_qmm → [N,1,hidden]
+            var act_exp = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(act_exp);
+            try mlx.check(mlx.mlx_expand_dims(&act_exp, expert_act, -2, self.s));
+            var down_3d = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(down_3d);
+            const paired = if (self.verifyFeatureEnabled(.down_reduce, skip_shared, B, S) and down_qp.bits == 4 and down_qp.group_size == 64 and down_qp.mode == .affine)
+                try verifyExpertReuse(self.s, act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, sorted_inds)
+            else
+                null;
+            if (paired) |value| {
+                _ = mlx.mlx_array_free(down_3d);
+                down_3d = value;
+                verify_projection.mtp_verify_expert_pairs_calls +%= 1;
+                const Once = struct {
+                    var logged = false;
+                };
+                if (!Once.logged) {
+                    Once.logged = true;
+                    log.info("[mtp-verify] paired expert down verify engaged (assignments={d})\n", .{total_inds});
+                }
+            } else try gatherExpertMm(&down_3d, act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, no_idx, sorted_inds, down_qp.bits, down_qp.group_size, down_qp.mode, true, self.s);
+            var ds = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(ds);
+            try mlx.check(mlx.mlx_squeeze(&ds, down_3d, self.s)); // [N, hidden]
+            break :blk_dn ds;
+        };
+        fused_down = null;
         defer _ = mlx.mlx_array_free(down_squeezed);
-        try mlx.check(mlx.mlx_squeeze(&down_squeezed, down_3d, self.s)); // [N, hidden]
 
         const verify_reduce = self.verifyFeatureEnabled(.down_reduce, skip_shared, B, S);
         const fused_sum = if (verify_reduce)

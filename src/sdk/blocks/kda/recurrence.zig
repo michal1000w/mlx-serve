@@ -400,6 +400,148 @@ pub fn decodeSlots(s: mlx.mlx_stream, proj: mlx.mlx_array, off_ga: c_int, off_fa
     return y;
 }
 
+/// Slots one `decodeSlotsPreAg` launch steps: pre-projected low-rank gates + stacked conv states fit 9 slots in 29
+/// Metal buffers (under the 31-buffer cap, with zero shape/stride metadata buffers).
+pub const SLOT_GROUP_PRE = 9;
+var slots_preag_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var preag_launchable: ?bool = null;
+var preag_engaged = false;
+
+/// One token of each of `states.len` (2 to `SLOT_GROUP_PRE`) sequences with pre-projected low-rank gates
+/// `a_pre` / `gate_pre` `[1, G, H*Dk]`: avoids repeating the low-rank gate projections inside the per-slot kernel and
+/// steps up to 9 slots per launch. Has its own threadgroup launchability probe independent of `decodeStep`.
+pub fn decodeSlotsPreAg(s: mlx.mlx_stream, proj: mlx.mlx_array, a_pre: mlx.mlx_array, gate_pre: mlx.mlx_array, off_b: c_int, heads: c_int, conv_states: []const mlx.mlx_array, conv_w: mlx.mlx_array, a_log: mlx.mlx_array, dt_bias: mlx.mlx_array, states: []const mlx.mlx_array, norm_w: mlx.mlx_array, lower_bound: f32, norm_eps: f32, conv_out: []mlx.mlx_array, state_out: []mlx.mlx_array) !?mlx.mlx_array {
+    if (!mlx.streamIsGpu(s)) return null;
+    if (preag_launchable == false) return null;
+    const g: c_int = @intCast(states.len);
+    if (g < 2 or g > SLOT_GROUP_PRE or conv_states.len != states.len) return null;
+    const ps = mlx.getShape(proj);
+    const dt = mlx.mlx_array_dtype(proj);
+    const qkv = heads * 128;
+    if (ps.len != 3 or ps[0] != 1 or ps[1] != g or (dt != .bfloat16 and dt != .float16)) return null;
+    if (!std.mem.eql(c_int, mlx.getShape(a_pre), &[_]c_int{ 1, g, qkv }) or mlx.mlx_array_dtype(a_pre) != dt) return null;
+    if (!std.mem.eql(c_int, mlx.getShape(gate_pre), &[_]c_int{ 1, g, qkv }) or mlx.mlx_array_dtype(gate_pre) != dt) return null;
+    if (mlx.mlx_array_dtype(conv_w) != dt or mlx.mlx_array_dtype(norm_w) != dt or mlx.mlx_array_size(norm_w) != 128) return null;
+    if (mlx.mlx_array_dtype(a_log) != .float32 or mlx.mlx_array_size(a_log) != @as(usize, @intCast(heads))) return null;
+    if (mlx.mlx_array_dtype(dt_bias) != .float32 or mlx.mlx_array_size(dt_bias) != @as(usize, @intCast(qkv))) return null;
+    for (conv_states, states) |c, st| {
+        if (!std.mem.eql(c_int, mlx.getShape(c), &[_]c_int{ 1, 3, 3 * qkv }) or mlx.mlx_array_dtype(c) != dt) return null;
+        if (!std.mem.eql(c_int, mlx.getShape(st), &[_]c_int{ 1, heads, 128, 128 }) or mlx.mlx_array_dtype(st) != .float32) return null;
+    }
+    const gi: usize = @intCast(g);
+    const kern = slots_preag_kernel orelse blk: {
+        const ins = [_][*:0]const u8{
+            "proj_all",     "conv_w",      "a_log",       "dt_bias",      "norm_w",     "consts",
+            "a_pre_all",    "gate_pre_all", "conv_state_all",
+            "state_in_0",   "state_in_1",  "state_in_2",  "state_in_3",   "state_in_4",
+            "state_in_5",   "state_in_6",  "state_in_7",  "state_in_8",
+        };
+        const outs = [_][*:0]const u8{
+            "y_all",        "conv_state_out_all",
+            "state_out_0",  "state_out_1", "state_out_2", "state_out_3",  "state_out_4",
+            "state_out_5",  "state_out_6", "state_out_7", "state_out_8",
+        };
+        const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_string_free(iv);
+        const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+        defer _ = mlx.mlx_vector_string_free(ov);
+        const source = kernelSource("kernels/kda/kda_decode_slots_preag.metal") ++ kernelSource("kernels/kda/kda_decode.metal");
+        const k = mlx.mlx_fast_metal_kernel_new("msv_kda_decode_slots_preag", iv, ov, source, kernelSource("kernels/kda/qmv_header.metal"), false, false);
+        if (k.ctx == null) return error.MetalKernelCompileFailed;
+        slots_preag_kernel = k;
+        break :blk k;
+    };
+
+    var proj_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(proj_c);
+    try mlx.check(mlx.mlx_contiguous(&proj_c, proj, false, s));
+    var a_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a_c);
+    try mlx.check(mlx.mlx_contiguous(&a_c, a_pre, false, s));
+    var g_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(g_c);
+    try mlx.check(mlx.mlx_contiguous(&g_c, gate_pre, false, s));
+    var conv_all = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(conv_all);
+    {
+        const cv_vec = mlx.mlx_vector_array_new_data(conv_states.ptr, gi);
+        defer _ = mlx.mlx_vector_array_free(cv_vec);
+        try mlx.check(mlx.mlx_concatenate_axis(&conv_all, cv_vec, 0, s));
+    }
+    var st_c: [SLOT_GROUP_PRE]mlx.mlx_array = undefined;
+    var st_made: usize = 0;
+    defer for (st_c[0..st_made]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    for (0..gi) |j| {
+        st_c[j] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_contiguous(&st_c[j], states[j], false, s));
+        st_made += 1;
+    }
+
+    const cv = [5]f32{ 1.0 / @sqrt(128.0), 1e-6, norm_eps, lower_bound, 1.0 / 128.0 };
+    const consts = mlx.mlx_array_new_data(&cv, &[_]c_int{5}, 1, .float32);
+    defer _ = mlx.mlx_array_free(consts);
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, g, qkv }, 3, dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ g, 3, 3 * qkv }, 3, dt));
+    for (0..SLOT_GROUP_PRE) |j| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, if (j < gi) &[_]c_int{ 1, heads, 128, 128 } else &[_]c_int{ 1, 1, 1, 1 }, 4, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, decode_threads * heads, g, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, decode_threads, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    inline for (.{ .{ "TOK", 1 }, .{ "DK", 128 }, .{ "QKV", qkv }, .{ "PROJ_W", ps[2] }, .{ "OFF_B", off_b }, .{ "CAP", 0 } }) |ta| {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, ta[0], ta[1]));
+    }
+    var inputs: [9 + SLOT_GROUP_PRE]mlx.mlx_array = undefined;
+    const fixed = [_]mlx.mlx_array{ proj_c, conv_w, a_log, dt_bias, norm_w, consts, a_c, g_c, conv_all };
+    @memcpy(inputs[0..fixed.len], &fixed);
+    for (0..SLOT_GROUP_PRE) |j| inputs[fixed.len + j] = st_c[if (j < gi) j else 0];
+    const iv = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
+    var y = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(y);
+    var conv_out_all = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(conv_out_all);
+    try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&conv_out_all, ov, 1));
+    var got: usize = 0;
+    errdefer for (0..got) |j| {
+        _ = mlx.mlx_array_free(conv_out[j]);
+        _ = mlx.mlx_array_free(state_out[j]);
+    };
+    for (0..gi) |j| {
+        const jc: c_int = @intCast(j);
+        conv_out[j] = mlx.mlx_array_new();
+        state_out[j] = mlx.mlx_array_new();
+        got += 1;
+        try mlx.check(mlx.mlx_slice(&conv_out[j], conv_out_all, &[_]c_int{ jc, 0, 0 }, 3, &[_]c_int{ jc + 1, 3, 3 * qkv }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        try mlx.check(mlx.mlx_vector_array_get(&state_out[j], ov, 2 + j));
+    }
+    if (preag_launchable == null) {
+        mlx.check(mlx.mlx_array_eval(state_out[0])) catch |e| {
+            if (e != error.MlxError or !mlx.takeErrorIf("Thread group size")) return e;
+            preag_launchable = false;
+            _ = mlx.mlx_array_free(y);
+            for (0..gi) |j| {
+                _ = mlx.mlx_array_free(conv_out[j]);
+                _ = mlx.mlx_array_free(state_out[j]);
+            }
+            @import("../../util/log.zig").info("[kda] pre-ag batched slots declined: this GPU launches fewer than {d} threads per threadgroup\n", .{decode_threads});
+            return null;
+        };
+        preag_launchable = true;
+    }
+    if (!preag_engaged) {
+        preag_engaged = true;
+        @import("../../util/log.zig").info("[kda] pre-ag batched slots engaged (group={d})\n", .{SLOT_GROUP_PRE});
+    }
+    return y;
+}
+
 // ── tests ──────────────────────────────────────────────────────────────
 
 const testing = std.testing;
@@ -734,4 +876,140 @@ test "kda decode step in two launches (9 and 16 rows) equals the one-row steps, 
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     try kdaRowsCase(9);
     try kdaRowsCase(16);
+}
+
+test "kda decodeSlotsPreAg (9 slots) matches per-slot decodeStep" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    const s = mlx.gpuStream();
+    const heads: c_int = 64;
+    const qkv: c_int = heads * 128;
+    const off_ga: c_int = 3 * qkv;
+    const off_fa: c_int = off_ga + 128;
+    const off_b: c_int = off_fa + 128;
+    const w_cols = off_b + heads;
+    const g: usize = SLOT_GROUP_PRE;
+    const gi: c_int = @intCast(g);
+    var prng = std.Random.DefaultPrng.init(29);
+    const rand = prng.random();
+    const alloc = testing.allocator;
+    const mk = struct {
+        fn f32s(a: std.mem.Allocator, r: std.Random, shape: []const c_int, scale: f32, dt: mlx.mlx_dtype, st: mlx.mlx_stream) !mlx.mlx_array {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const buf = try a.alloc(f32, n);
+            defer a.free(buf);
+            for (buf) |*v| v.* = r.floatNorm(f32) * scale;
+            const f = mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .float32);
+            defer _ = mlx.mlx_array_free(f);
+            var o = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_astype(&o, f, dt, st));
+            return o;
+        }
+        fn quant(a: std.mem.Allocator, r: std.Random, st: mlx.mlx_stream, qkv_w: c_int) !Low {
+            const dense = try f32s(a, r, &.{ qkv_w, 128 }, 0.1, .bfloat16, st);
+            defer _ = mlx.mlx_array_free(dense);
+            var qv = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(qv);
+            try mlx.check(mlx.mlx_quantize(&qv, dense, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{ .ctx = null }, st));
+            var w = mlx.mlx_array_new();
+            var sc = mlx.mlx_array_new();
+            var b = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_vector_array_get(&w, qv, 0));
+            try mlx.check(mlx.mlx_vector_array_get(&sc, qv, 1));
+            try mlx.check(mlx.mlx_vector_array_get(&b, qv, 2));
+            return .{ .w = w, .s = sc, .b = b, .bits = 4, .gs = 64 };
+        }
+    };
+    const proj = try mk.f32s(alloc, rand, &.{ 1, gi, w_cols }, 0.2, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(proj);
+    const conv_w = try mk.f32s(alloc, rand, &.{ 3 * qkv, 4 }, 0.2, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(conv_w);
+    const a_log = try mk.f32s(alloc, rand, &.{heads}, 0.5, .float32, s);
+    defer _ = mlx.mlx_array_free(a_log);
+    const dt_bias = try mk.f32s(alloc, rand, &.{qkv}, 0.1, .float32, s);
+    defer _ = mlx.mlx_array_free(dt_bias);
+    const norm_w = try mk.f32s(alloc, rand, &.{128}, 0.5, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(norm_w);
+    const f_b = try mk.quant(alloc, rand, s, qkv);
+    defer inline for (.{ f_b.w, f_b.s, f_b.b }) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const g_b = try mk.quant(alloc, rand, s, qkv);
+    defer inline for (.{ g_b.w, g_b.s, g_b.b }) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    var convs: [SLOT_GROUP_PRE]mlx.mlx_array = undefined;
+    var states: [SLOT_GROUP_PRE]mlx.mlx_array = undefined;
+    for (0..g) |j| {
+        convs[j] = try mk.f32s(alloc, rand, &.{ 1, 3, 3 * qkv }, 0.2, .bfloat16, s);
+        states[j] = try mk.f32s(alloc, rand, &.{ 1, heads, 128, 128 }, 0.05, .float32, s);
+    }
+    defer for (0..g) |j| {
+        _ = mlx.mlx_array_free(convs[j]);
+        _ = mlx.mlx_array_free(states[j]);
+    };
+    var ga_in = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ga_in);
+    try mlx.check(mlx.mlx_slice(&ga_in, proj, &[_]c_int{ 0, 0, off_ga }, 3, &[_]c_int{ 1, gi, off_fa }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    var fa_in = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(fa_in);
+    try mlx.check(mlx.mlx_slice(&fa_in, proj, &[_]c_int{ 0, 0, off_fa }, 3, &[_]c_int{ 1, gi, off_b }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    var a_pre = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a_pre);
+    try mlx.check(mlx.mlx_quantized_matmul(&a_pre, fa_in, f_b.w, f_b.s, f_b.b, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", s));
+    var gate_pre = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gate_pre);
+    try mlx.check(mlx.mlx_quantized_matmul(&gate_pre, ga_in, g_b.w, g_b.s, g_b.b, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", s));
+
+    var conv_out: [SLOT_GROUP_PRE]mlx.mlx_array = undefined;
+    var state_out: [SLOT_GROUP_PRE]mlx.mlx_array = undefined;
+    const y = (try decodeSlotsPreAg(s, proj, a_pre, gate_pre, off_b, heads, convs[0..g], conv_w, a_log, dt_bias, states[0..g], norm_w, -5.0, 1e-6, conv_out[0..g], state_out[0..g])) orelse return error.SkipZigTest;
+    defer _ = mlx.mlx_array_free(y);
+    defer for (0..g) |j| {
+        _ = mlx.mlx_array_free(conv_out[j]);
+        _ = mlx.mlx_array_free(state_out[j]);
+    };
+    for (0..g) |j| {
+        const jc: c_int = @intCast(j);
+        var p1 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(p1);
+        try mlx.check(mlx.mlx_slice(&p1, proj, &[_]c_int{ 0, jc, 0 }, 3, &[_]c_int{ 1, jc + 1, w_cols }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        const one = (try decodeStep(s, p1, off_ga, off_fa, off_b, heads, convs[j], conv_w, a_log, dt_bias, states[j], norm_w, f_b, g_b, -5.0, 1e-6, false)) orelse return error.SkipZigTest;
+        defer inline for (.{ one.y, one.conv_state, one.state }) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        var y_row = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(y_row);
+        try mlx.check(mlx.mlx_slice(&y_row, y, &[_]c_int{ 0, jc, 0 }, 3, &[_]c_int{ 1, jc + 1, qkv }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        try testing.expect(try arraysEqual(conv_out[j], one.conv_state, s));
+        var diff_y = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(diff_y);
+        var y_f = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(y_f);
+        var o_f = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(o_f);
+        try mlx.check(mlx.mlx_astype(&y_f, y_row, .float32, s));
+        try mlx.check(mlx.mlx_astype(&o_f, one.y, .float32, s));
+        try mlx.check(mlx.mlx_subtract(&diff_y, y_f, o_f, s));
+        var abs_y = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(abs_y);
+        try mlx.check(mlx.mlx_abs(&abs_y, diff_y, s));
+        var mx_y = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(mx_y);
+        try mlx.check(mlx.mlx_max(&mx_y, abs_y, false, s));
+        try mlx.check(mlx.mlx_array_eval(mx_y));
+        try testing.expect(mlx.mlx_array_data_float32(mx_y).?[0] < 0.02);
+        var diff_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(diff_s);
+        try mlx.check(mlx.mlx_subtract(&diff_s, state_out[j], one.state, s));
+        var abs_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(abs_s);
+        try mlx.check(mlx.mlx_abs(&abs_s, diff_s, s));
+        var mx_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(mx_s);
+        try mlx.check(mlx.mlx_max(&mx_s, abs_s, false, s));
+        try mlx.check(mlx.mlx_array_eval(mx_s));
+        try testing.expect(mlx.mlx_array_data_float32(mx_s).?[0] < 1e-4);
+    }
 }

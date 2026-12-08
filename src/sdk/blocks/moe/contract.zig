@@ -43,6 +43,7 @@ const experts = @import("experts.zig");
 const vp = @import("../linear/verify_projection.zig");
 const moe_affine4 = @import("moe_affine4.zig");
 const grows = @import("gather_rows.zig");
+const rfused = @import("rows_fused.zig");
 const QuantMode = @import("../../quant/params.zig").QuantMode;
 
 const spec = kc.spec;
@@ -2968,6 +2969,526 @@ fn rowsSpec(comptime name: []const u8, served: []const Shape) spec.Spec {
     };
 }
 
+// ── rows_fused: tile descriptor scan, register-direct QMV-MMA Gate+Up+SwiGLU, Down, f32 reduce, scatter_order ──
+
+const rf_tiles_in = [_][*:0]const u8{ "eid", "params" };
+const rf_tiles_out = [_][*:0]const u8{ "tiles", "tile_count" };
+const rf_tiles_launch: metal.Launch = .{ .name = "msv_moe_rows_tiles", .inputs = &rf_tiles_in, .outputs = &rf_tiles_out, .source = rfused.TILES_SOURCE, .tg_bytes = rfused.MAX_EXPERTS * 3 * 4, .m1 = 1024, .m2 = 1024 };
+
+const rf_gu_in = [_][*:0]const u8{ "x", "gw", "gs", "gb", "uw", "us", "ub", "xrow", "tiles", "tile_count", "wts", "gscale", "uscale", "lim_arr" };
+const rf_gu_launch: metal.Launch = .{ .name = "msv_moe_rows_fused_gu", .inputs = &rf_gu_in, .outputs = &.{"y"}, .source = rfused.GU_SOURCE, .header = rfused.HEADER_SOURCE, .tg_bytes = 3 * 2 * 4 * 2 * 2 * 32 * 4, .m1 = 512, .m2 = 512 };
+
+const rf_dn_in = [_][*:0]const u8{ "x", "w", "scales", "biases", "tiles", "tile_count" };
+const rf_dn_launch: metal.Launch = .{ .name = "msv_moe_rows_fused_dn", .inputs = &rf_dn_in, .outputs = &.{"y"}, .source = rfused.DN_SOURCE, .header = rfused.HEADER_SOURCE, .tg_bytes = 3 * 4 * 2 * 2 * 32 * 4, .m1 = 512, .m2 = 512 };
+
+const red_f32_in = [_][*:0]const u8{ "down", "inverse" };
+const red_f32_launch: metal.Launch = .{ .name = "msv_moe_expert_reduce_f32", .inputs = &red_f32_in, .outputs = &.{"y"}, .source = vk.EXPERT_REDUCE_F32_SOURCE, .tg_bytes = 0, .m1 = 1024, .m2 = 1024 };
+
+const scatter_order_in = [_][*:0]const u8{ "ids", "offsets" };
+const scatter_order_out = [_][*:0]const u8{ "inverse", "sorted", "lhs", "order" };
+const scatter_order_launch: metal.Launch = .{ .name = "prefill_route_scatter_order", .inputs = &scatter_order_in, .outputs = &scatter_order_out, .source = vk.PREFILL_ROUTE_SCATTER_ORDER_SOURCE, .tg_bytes = 256 * 4, .m1 = 1024, .m2 = 1024 };
+
+const RowsTiles = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch = &rf_tiles_launch,
+    shape: Shape = undefined,
+    eid: []u32 = &.{},
+    args: [2]mlx.mlx_array = undefined,
+    msg: [256]u8 = undefined,
+
+    fn init(a: std.mem.Allocator) RowsTiles {
+        return .{ .rig = metal.Rig.init(a) };
+    }
+    pub fn deinit(self: *RowsTiles) void {
+        self.rig.a.free(self.eid);
+        self.rig.deinit();
+    }
+    pub fn geometry(_: *const RowsTiles, shape: Shape) ?metal.Geometry {
+        if (shape.rows == 0) return null;
+        const max_t = rfused.maxTiles(shape.rows, E, 16);
+        var g: metal.Geometry = .{ .grid = .{ 256, 1, 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{@intCast(max_t * 4)}, .uint32);
+        g.out(&.{1}, .uint32);
+        g.int("BM", 16);
+        g.int("MAXE", rfused.MAX_EXPERTS);
+        return g;
+    }
+    pub fn prepare(self: *RowsTiles, shape: Shape, _: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        const a = self.rig.a;
+        self.shape = shape;
+        a.free(self.eid);
+        self.eid = try a.alloc(u32, shape.rows);
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        for (self.eid) |*v| v.* = rng.uintLessThan(u32, E);
+        std.mem.sort(u32, self.eid, {}, std.sort.asc(u32));
+        const max_t = rfused.maxTiles(shape.rows, E, 16);
+        const ef = try a.alloc(f64, shape.rows);
+        defer a.free(ef);
+        for (ef, self.eid) |*o, v| o.* = @floatFromInt(v);
+        const pf = [_]f64{ @floatFromInt(shape.rows), @floatFromInt(E), @floatFromInt(max_t) };
+        self.rig.reset();
+        self.args[0] = try self.rig.input(.uint32, &.{@intCast(shape.rows)}, ef);
+        self.args[1] = try self.rig.input(.int32, &.{3}, &pf);
+        return true;
+    }
+    pub fn run(self: *RowsTiles) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+    pub fn count(self: *const RowsTiles) usize {
+        return rfused.maxTiles(self.shape.rows, E, 16) * 4 + 1;
+    }
+    pub fn reference(_: *RowsTiles, _: []f64, _: []f64) !void {
+        return error.IntegerKernelHasNoFloat64Outputs;
+    }
+    pub fn check(self: *RowsTiles, _: spec.Gate) !?[]const u8 {
+        const max_t = rfused.maxTiles(self.shape.rows, E, 16);
+        const out = self.rig.outputBytes();
+        const cnt = std.mem.readInt(u32, out[max_t * 16 ..][0..4], .little);
+        var expect_t: u32 = 0;
+        var pos: usize = 0;
+        for (0..E) |e| {
+            var n: usize = 0;
+            while (pos + n < self.eid.len and self.eid[pos + n] == e) n += 1;
+            var off: usize = 0;
+            while (off < n) : (off += 16) {
+                const sz = @min(16, n - off);
+                const base = expect_t * 16;
+                const r0 = std.mem.readInt(u32, out[base..][0..4], .little);
+                const ex = std.mem.readInt(u32, out[base + 4 ..][0..4], .little);
+                const rn = std.mem.readInt(u32, out[base + 8 ..][0..4], .little);
+                if (r0 != pos + off or ex != e or rn != sz)
+                    return std.fmt.bufPrint(&self.msg, "tile {d}: got ({d},{d},{d}) want ({d},{d},{d})", .{ expect_t, r0, ex, rn, pos + off, e, sz }) catch &self.msg;
+                expect_t += 1;
+            }
+            pos += n;
+        }
+        if (cnt != expect_t) return std.fmt.bufPrint(&self.msg, "tile_count {d} != {d}", .{ cnt, expect_t }) catch &self.msg;
+        return null;
+    }
+};
+
+const RowsFused = struct {
+    const Mode = enum { gu, dn };
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    mode: Mode,
+    dt: mlx.mlx_dtype = .bfloat16,
+    sp: spec.Spec = undefined,
+    banks: [2]Bank,
+    shape: Shape = undefined,
+    x: []f64 = &.{},
+    eid: []f64 = &.{},
+    xrow: []f64 = &.{},
+    tiles_h: []f64 = &.{},
+    tcnt_h: [1]f64 = .{0},
+    max_t: usize = 0,
+    args: [14]mlx.mlx_array = undefined,
+    n_args: usize = 0,
+    msg: [256]u8 = undefined,
+
+    fn init(a: std.mem.Allocator, mode: Mode, bits: u32, gs: usize) RowsFused {
+        return .{
+            .rig = metal.Rig.init(a),
+            .launch = if (mode == .gu) &rf_gu_launch else &rf_dn_launch,
+            .mode = mode,
+            .banks = .{ Bank.init(.affine, bits, gs), Bank.init(.affine, bits, gs) },
+        };
+    }
+    pub fn deinit(self: *RowsFused) void {
+        const a = self.rig.a;
+        self.rig.deinit();
+        for (&self.banks) |*b| b.deinit(a);
+        for ([_][]f64{ self.x, self.eid, self.xrow, self.tiles_h }) |v| a.free(v);
+    }
+    fn xrows(self: *const RowsFused, shape: Shape) usize {
+        return if (self.mode == .dn) shape.rows else @max(1, shape.rows / 2);
+    }
+    pub fn geometry(self: *const RowsFused, shape: Shape) ?metal.Geometry {
+        const b = self.banks[0].aff;
+        if (shape.rows == 0 or !rfused.serves(b.bits, @intCast(b.gs), shape.n, shape.k, E)) return null;
+        const max_t = rfused.maxTiles(shape.rows, E, 16);
+        var g: metal.Geometry = .{ .grid = .{ @intCast(max_t * 128), @intCast(shape.n / 32), 1 }, .tg = .{ 128, 1, 1 } };
+        g.out(&.{ @intCast(shape.rows), @intCast(shape.n) }, self.dt);
+        g.dtype("T", self.dt);
+        g.int("BITS", b.bits);
+        g.int("GS", b.gs);
+        g.int("K", shape.k);
+        g.int("N", shape.n);
+        g.int("WK", 4);
+        g.int("TN", 4);
+        g.int("MAX_TM", 2);
+        if (self.mode == .gu) {
+            g.int("JOINED", 0);
+            g.int("HAS_CLAMP", 0);
+            g.int("HAS_WTS", 0);
+            g.int("HAS_GSCALE", 0);
+            g.int("HAS_USCALE", 0);
+        }
+        return g;
+    }
+    pub fn prepare(self: *RowsFused, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        const a = self.rig.a;
+        self.shape = shape;
+        for ([_]*[]f64{ &self.x, &self.eid, &self.xrow, &self.tiles_h }) |v| {
+            a.free(v.*);
+            v.* = &.{};
+        }
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const k = shape.k;
+        const stress = fill == .stress;
+        try self.banks[0].fill(a, rng, E * shape.n, k, self.dt, stress);
+        if (self.mode == .gu) try self.banks[1].fill(a, rng, E * shape.n, k, self.dt, stress);
+        const xr_n = self.xrows(shape);
+        self.x = try a.alloc(f64, xr_n * k);
+        if (stress) stressX(rng, self.x, k) else host.uniformInto(rng, self.x, -1.5, 1.5, self.dt);
+        self.eid = try a.alloc(f64, shape.rows);
+        self.xrow = try a.alloc(f64, shape.rows);
+        const e_raw = try a.alloc(u32, shape.rows);
+        defer a.free(e_raw);
+        for (e_raw) |*v| v.* = rng.uintLessThan(u32, E);
+        std.mem.sort(u32, e_raw, {}, std.sort.asc(u32));
+        for (self.eid, self.xrow, e_raw, 0..) |*ef, *xr, ev, idx| {
+            ef.* = @floatFromInt(ev);
+            xr.* = @floatFromInt(if (self.mode == .dn) idx else rng.uintLessThan(usize, xr_n));
+        }
+        self.max_t = rfused.maxTiles(shape.rows, E, 16);
+        self.tiles_h = try a.alloc(f64, self.max_t * 4);
+        @memset(self.tiles_h, 0);
+        var tc: usize = 0;
+        var pos: usize = 0;
+        for (0..E) |e| {
+            var n: usize = 0;
+            while (pos + n < shape.rows and e_raw[pos + n] == e) n += 1;
+            var off: usize = 0;
+            while (off < n) : (off += 16) {
+                const sz = @min(16, n - off);
+                self.tiles_h[tc * 4] = @floatFromInt(pos + off);
+                self.tiles_h[tc * 4 + 1] = @floatFromInt(e);
+                self.tiles_h[tc * 4 + 2] = @floatFromInt(sz);
+                tc += 1;
+            }
+            pos += n;
+        }
+        self.tcnt_h[0] = @floatFromInt(tc);
+        if (fill == .nonfinite) {
+            const b = &self.banks[0].aff;
+            const groups = k / b.gs;
+            const last = shape.rows - 1;
+            b.scales[(@as(usize, @intFromFloat(self.eid[0])) * shape.n + 1) * groups] = std.math.nan(f64);
+            b.scales[(@as(usize, @intFromFloat(self.eid[last / 2])) * shape.n + 2) * groups + groups - 1] = std.math.inf(f64);
+            b.biases[(@as(usize, @intFromFloat(self.eid[last])) * shape.n + 3) * groups] = -std.math.inf(f64);
+        }
+        const rig = &self.rig;
+        rig.reset();
+        const xa = try rig.input(self.dt, &.{ @intCast(xr_n), @intCast(k) }, self.x);
+        const b0 = try self.banks[0].bind(rig, self.dt, E, shape.n, k);
+        const ta = try rig.input(.uint32, &.{@intCast(self.max_t * 4)}, self.tiles_h);
+        const ca = try rig.input(.uint32, &.{1}, &self.tcnt_h);
+        if (self.mode == .dn) {
+            self.args[0..6].* = .{ xa, b0[0], b0[1], b0[2], ta, ca };
+            self.n_args = 6;
+        } else {
+            const b1 = try self.banks[1].bind(rig, self.dt, E, shape.n, k);
+            const xra = try rig.input(.uint32, &.{@intCast(shape.rows)}, self.xrow);
+            const z = [_]f64{0};
+            const dummy = try rig.input(.float32, &.{1}, &z);
+            self.args[0..14].* = .{ xa, b0[0], b0[1], b0[2], b1[0], b1[1], b1[2], xra, ta, ca, dummy, dummy, dummy, dummy };
+            self.n_args = 14;
+        }
+        return true;
+    }
+    pub fn run(self: *RowsFused) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, self.args[0..self.n_args]);
+    }
+    pub fn count(self: *const RowsFused) usize {
+        return self.shape.rows * self.shape.n;
+    }
+    fn compute(self: *RowsFused, want: []f64, lim: []f64, acc: ?spec.Accum, order: spec.Order) !void {
+        const a = self.rig.a;
+        const k = self.shape.k;
+        const n = self.shape.n;
+        const w = try a.alloc(f64, 3 * k);
+        defer a.free(w);
+        const u = try a.alloc(f64, 2 * k);
+        defer a.free(u);
+        const u_out: f64 = if (self.sp.out == .f16) 0x1p-11 else 0x1p-8;
+        for (0..self.shape.rows) |r| {
+            const e: usize = @intFromFloat(self.eid[r]);
+            const xr = self.x[@as(usize, @intFromFloat(self.xrow[r])) * k ..][0..k];
+            for (w[2 * k ..], xr) |*o, v| o.* = @abs(v);
+            for (0..n) |j| {
+                self.banks[0].aff.row(e * n + j, w[0..k], w[k .. 2 * k]);
+                for (w[0..k]) |*wv| wv.* = spec.roundTo(self.sp.out, wv.*);
+                const gmag = host.dot(w[2 * k ..], w[k .. 2 * k])[0];
+                const gv = blk: {
+                    if (acc) |ac| {
+                        for (w[0..k], xr) |*o, v| o.* *= v;
+                        break :blk spec.sumIn(ac, order, w[0..k]);
+                    }
+                    break :blk host.dot(xr, w[0..k])[0];
+                };
+                if (self.mode == .dn) {
+                    want[r * n + j] = gv;
+                    lim[r * n + j] = spec.bound(self.sp, self.sp.out, self.shape, gv, gmag);
+                } else {
+                    self.banks[1].aff.row(e * n + j, u[0..k], u[k .. 2 * k]);
+                    for (u[0..k]) |*uv| uv.* = spec.roundTo(self.sp.out, uv.*);
+                    const umag = host.dot(w[2 * k ..], u[k .. 2 * k])[0];
+                    const uv = blk: {
+                        if (acc) |ac| {
+                            for (u[0..k], xr) |*o, v| o.* *= v;
+                            break :blk spec.sumIn(ac, order, u[0..k]);
+                        }
+                        break :blk host.dot(xr, u[0..k])[0];
+                    };
+                    const sg = 1.0 / (1.0 + @exp(-gv));
+                    const silu = gv * sg;
+                    const y = silu * uv;
+                    want[r * n + j] = y;
+                    const eg = spec.bound(self.sp, .f32, self.shape, gv, gmag);
+                    const eu = spec.bound(self.sp, .f32, self.shape, uv, umag);
+                    const dsilu = @abs(sg * (1.0 + gv * (1.0 - sg))) + 1.0;
+                    lim[r * n + j] = dsilu * eg * (@abs(uv) + eu) + @abs(silu) * eu + u_out * @abs(y) * 2.0 + 1e-6;
+                }
+            }
+        }
+    }
+    pub fn reference(self: *RowsFused, want: []f64, mag: []f64) !void {
+        try self.compute(want, mag, null, .sequential);
+    }
+    pub fn simulate(self: *RowsFused, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        const m = try self.rig.a.alloc(f64, out.len);
+        defer self.rig.a.free(m);
+        try self.compute(out, m, if (acc == .f32) null else acc, order);
+    }
+    pub fn check(self: *RowsFused, at: spec.Gate) !?[]const u8 {
+        const a = self.rig.a;
+        const n = self.count();
+        const buf = try a.alloc(f64, 3 * n);
+        defer a.free(buf);
+        try self.compute(buf[0..n], buf[n .. 2 * n], null, .sequential);
+        const out = self.rig.outputBytes();
+        for (buf[2 * n ..], 0..) |*g, i| g.* = spec.read(self.sp.out, out, i);
+        return host.within(&self.msg, at, buf[2 * n ..], buf[0..n], buf[n .. 2 * n]);
+    }
+};
+
+const ExpertReduceF32 = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch = &red_f32_launch,
+    dt: mlx.mlx_dtype = .bfloat16,
+    sp: spec.Spec = undefined,
+    shape: Shape = undefined,
+    down: []f64 = &.{},
+    inv: []u32 = &.{},
+    args: [2]mlx.mlx_array = undefined,
+    msg: [256]u8 = undefined,
+
+    fn init(a: std.mem.Allocator) ExpertReduceF32 {
+        return .{ .rig = metal.Rig.init(a) };
+    }
+    pub fn deinit(self: *ExpertReduceF32) void {
+        self.rig.a.free(self.down);
+        self.rig.a.free(self.inv);
+        self.rig.deinit();
+    }
+    pub fn geometry(self: *const ExpertReduceF32, shape: Shape) ?metal.Geometry {
+        if (shape.rows == 0 or shape.k == 0 or shape.n == 0) return null;
+        const tot = shape.rows * shape.n;
+        var g: metal.Geometry = .{ .grid = .{ @intCast(((tot + 255) / 256) * 256), 1, 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{ @intCast(shape.rows), @intCast(shape.n) }, .float32);
+        g.dtype("T", self.dt);
+        g.int("L", shape.rows);
+        g.int("TOPK", shape.k);
+        g.int("H", shape.n);
+        return g;
+    }
+    pub fn prepare(self: *ExpertReduceF32, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        const a = self.rig.a;
+        self.shape = shape;
+        a.free(self.down);
+        a.free(self.inv);
+        const R = shape.rows * shape.k;
+        self.down = try a.alloc(f64, R * shape.n);
+        self.inv = try a.alloc(u32, R);
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        if (fill == .stress) {
+            for (0..shape.rows) |t| for (0..shape.n) |h| {
+                const big: f64 = 16384.0;
+                self.down[self.inv[t * shape.k + 0] * shape.n + h] = big;
+                self.down[self.inv[t * shape.k + 1] * shape.n + h] = 0.25;
+                self.down[self.inv[t * shape.k + 2] * shape.n + h] = -big;
+                for (3..shape.k) |j| self.down[self.inv[t * shape.k + j] * shape.n + h] = 0.0;
+            };
+        } else host.uniformInto(rng, self.down, -2, 2, self.dt);
+        for (self.inv, 0..) |*v, i| v.* = @intCast(i);
+        rng.shuffle(u32, self.inv);
+        if (fill == .nonfinite) {
+            self.down[0] = std.math.nan(f64);
+            self.down[1] = std.math.inf(f64);
+            self.down[2] = -std.math.inf(f64);
+        }
+        const ivf = try a.alloc(f64, R);
+        defer a.free(ivf);
+        for (ivf, self.inv) |*o, v| o.* = @floatFromInt(v);
+        self.rig.reset();
+        self.args[0] = try self.rig.input(self.dt, &.{ @intCast(R), @intCast(shape.n) }, self.down);
+        self.args[1] = try self.rig.input(.uint32, &.{@intCast(R)}, ivf);
+        return true;
+    }
+    pub fn run(self: *ExpertReduceF32) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+    pub fn count(self: *const ExpertReduceF32) usize {
+        return self.shape.rows * self.shape.n;
+    }
+    pub fn reference(self: *ExpertReduceF32, want: []f64, mag: []f64) !void {
+        const H = self.shape.n;
+        const K = self.shape.k;
+        for (0..self.shape.rows) |t| for (0..H) |h| {
+            var s: f64 = 0;
+            var m: f64 = 0;
+            for (0..K) |j| {
+                const v = self.down[self.inv[t * K + j] * H + h];
+                s += v;
+                m += @abs(v);
+            }
+            want[t * H + h] = s;
+            mag[t * H + h] = m;
+        };
+    }
+    pub fn simulate(self: *ExpertReduceF32, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        const H = self.shape.n;
+        const K = self.shape.k;
+        var vals: [32]f64 = undefined;
+        for (0..self.shape.rows) |t| for (0..H) |h| {
+            for (0..K) |j| vals[j] = self.down[self.inv[t * K + j] * H + h];
+            out[t * H + h] = spec.sumIn(acc, order, vals[0..K]);
+        };
+    }
+    pub fn check(self: *ExpertReduceF32, at: spec.Gate) !?[]const u8 {
+        const a = self.rig.a;
+        const n = self.count();
+        const buf = try a.alloc(f64, 3 * n);
+        defer a.free(buf);
+        try self.reference(buf[0..n], buf[n .. 2 * n]);
+        for (buf[0..n], buf[n .. 2 * n]) |w, *l| l.* = spec.bound(self.sp, .f32, self.shape, w, l.*);
+        const out = self.rig.outputBytes();
+        for (buf[2 * n ..], 0..) |*g, i| g.* = spec.read(.f32, out, i);
+        return host.within(&self.msg, at, buf[2 * n ..], buf[0..n], buf[n .. 2 * n]);
+    }
+};
+
+const RouteScatterOrder = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch = &scatter_order_launch,
+    ne: usize = 256,
+    shape: Shape = undefined,
+    ids: []u32 = &.{},
+    args: [2]mlx.mlx_array = undefined,
+    msg: [256]u8 = undefined,
+
+    fn init(a: std.mem.Allocator, ne: usize) RouteScatterOrder {
+        return .{ .rig = metal.Rig.init(a), .ne = ne };
+    }
+    pub fn deinit(self: *RouteScatterOrder) void {
+        self.rig.a.free(self.ids);
+        self.rig.deinit();
+    }
+    pub fn geometry(self: *const RouteScatterOrder, shape: Shape) ?metal.Geometry {
+        const n = shape.rows * shape.k;
+        if (n == 0) return null;
+        const nb = (n + 255) / 256;
+        var g: metal.Geometry = .{ .grid = .{ @intCast(nb * 256), 1, 1 }, .tg = .{ 256, 1, 1 } };
+        for (0..4) |_| g.out(&.{@intCast(n)}, .uint32);
+        g.int("E", self.ne);
+        g.int("TOPK", shape.k);
+        return g;
+    }
+    pub fn prepare(self: *RouteScatterOrder, shape: Shape, _: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        const a = self.rig.a;
+        self.shape = shape;
+        const n = shape.rows * shape.k;
+        const nb = (n + 255) / 256;
+        a.free(self.ids);
+        self.ids = try a.alloc(u32, n);
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        for (self.ids) |*v| v.* = rng.uintLessThan(u32, @intCast(self.ne));
+        const counts = try a.alloc(u32, nb * self.ne);
+        defer a.free(counts);
+        @memset(counts, 0);
+        for (self.ids, 0..) |id, i| counts[(i / 256) * self.ne + id] += 1;
+        const offs = try a.alloc(f64, nb * self.ne);
+        defer a.free(offs);
+        var at: u32 = 0;
+        for (0..self.ne) |e| for (0..nb) |b| {
+            offs[b * self.ne + e] = @floatFromInt(at);
+            at += counts[b * self.ne + e];
+        };
+        const idsf = try a.alloc(f64, n);
+        defer a.free(idsf);
+        for (idsf, self.ids) |*o, v| o.* = @floatFromInt(v);
+        self.rig.reset();
+        self.args[0] = try self.rig.input(.uint32, &.{@intCast(n)}, idsf);
+        self.args[1] = try self.rig.input(.uint32, &.{@intCast(nb * self.ne)}, offs);
+        return true;
+    }
+    pub fn run(self: *RouteScatterOrder) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+    pub fn count(self: *const RouteScatterOrder) usize {
+        return 4 * self.shape.rows * self.shape.k;
+    }
+    pub fn reference(_: *RouteScatterOrder, _: []f64, _: []f64) !void {
+        return error.IntegerKernelHasNoFloat64Outputs;
+    }
+    pub fn check(self: *RouteScatterOrder, _: spec.Gate) !?[]const u8 {
+        const a = self.rig.a;
+        const n = self.ids.len;
+        const idsf = try a.alloc(f64, n);
+        defer a.free(idsf);
+        for (idsf, self.ids) |*o, v| o.* = @floatFromInt(v);
+        const p = try stablePack(a, idsf, self.shape.k);
+        defer for (p) |v| a.free(v);
+        const out = self.rig.outputBytes();
+        for (0..3) |s| for (0..n) |i| {
+            const got = std.mem.readInt(u32, out[4 * (s * n + i) ..][0..4], .little);
+            if (got != p[s][i]) return std.fmt.bufPrint(&self.msg, "out {d}[{d}] got {d} want {d}", .{ s, i, got, p[s][i] }) catch &self.msg;
+        };
+        for (0..n) |i| {
+            const ord = std.mem.readInt(u32, out[4 * (3 * n + i) ..][0..4], .little);
+            if (ord >= n or p[0][ord] != i) return std.fmt.bufPrint(&self.msg, "order[{d}]={d} does not invert inverse", .{ i, ord }) catch &self.msg;
+        }
+        return null;
+    }
+};
+
+fn registerRowsFused(set: *kc.Set) !void {
+    const a = set.a;
+    try set.add(RowsTiles, RowsTiles.init(a), routeSpec("rows_tiles (BM 16)", &.{ .{ .rows = 48, .n = 1, .k = 1 }, .{ .rows = 256, .n = 1, .k = 1 } }, null), null);
+    const served: []const Shape = &.{ .{ .rows = 32, .n = 128, .k = 256 }, .{ .rows = 48, .n = 128, .k = 512 } };
+    inline for (.{ .{ 2, 64 }, .{ 3, 64 }, .{ 4, 64 }, .{ 5, 32 }, .{ 6, 128 }, .{ 8, 32 } }) |bg| {
+        var gu = RowsFused.init(a, .gu, bg[0], bg[1]);
+        gu.sp = .{ .name = std.fmt.comptimePrint("rows_fused_gu bf16 ({d}-bit g{d})", .{ bg[0], bg[1] }), .accum = .f32, .depth = depthK, .out = .bf16, .tiles = .{ .{ .size = 16, .step = 1, .min = 1 }, .{ .size = 32, .step = 32, .min = 32 }, .{ .size = 128, .step = 128, .min = 128 } }, .served = served };
+        try set.add(RowsFused, gu, gu.sp, null);
+        var dn = RowsFused.init(a, .dn, bg[0], bg[1]);
+        dn.sp = .{ .name = std.fmt.comptimePrint("rows_fused_dn bf16 ({d}-bit g{d})", .{ bg[0], bg[1] }), .accum = .f32, .depth = depthK, .out = .bf16, .tiles = .{ .{ .size = 16, .step = 1, .min = 1 }, .{ .size = 32, .step = 32, .min = 32 }, .{ .size = 128, .step = 128, .min = 128 } }, .served = served };
+        try set.add(RowsFused, dn, dn.sp, null);
+    }
+    var red = ExpertReduceF32.init(a);
+    red.sp = .{ .name = "expert_reduce_f32 bf16 (top-6, hidden 512)", .accum = .f32, .depth = depthK, .out = .f32, .served = &.{ .{ .rows = 32, .n = 512, .k = 6 }, .{ .rows = 64, .n = 512, .k = 8 } } };
+    try set.add(ExpertReduceF32, red, red.sp, null);
+    try set.add(RouteScatterOrder, RouteScatterOrder.init(a, 384), routeSpec("prefill_route_scatter_order (384 experts, top-6)", &.{ .{ .rows = 36, .n = 1, .k = 6 }, .{ .rows = 256, .n = 1, .k = 6 } }, null), null);
+}
+
 pub fn register(set: *kc.Set) !void {
     try registerGathers(set);
     try registerFp4(set);
@@ -2976,6 +3497,7 @@ pub fn register(set: *kc.Set) !void {
     try registerNax(set);
     try registerStream(set);
     try registerRows(set);
+    try registerRowsFused(set);
 }
 
 fn registerGathers(set: *kc.Set) !void {

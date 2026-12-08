@@ -205,6 +205,7 @@ test {
     _ = @import("sdk/blocks/moe/moe_gather_ubench.zig");
     _ = @import("sdk/blocks/moe/moe_affine4.zig");
     _ = @import("sdk/blocks/moe/gather_rows.zig");
+    _ = @import("sdk/blocks/moe/rows_fused.zig");
     _ = @import("sdk/blocks/hc/hc_decode2.zig");
     _ = @import("sdk/blocks/hc/hc_cuda.zig");
     _ = @import("sdk/blocks/hc/hc_prefill.zig");
@@ -280,6 +281,7 @@ test {
     _ = @import("engines/mlx/plugin/deepseek_test.zig");
     _ = @import("plugins/deepseek_v41/engram.zig");
     _ = @import("plugins/deepseek_v41/numerics.zig");
+    _ = @import("plugins/deepseek_v41/batched_slots.zig");
     _ = @import("sdk/weights/nocache_reader.zig");
     _ = @import("plugins/deepseek_v41/deepseek_v41.zig");
     _ = @import("plugins/qwen4_exp/qwen4_exp.zig");

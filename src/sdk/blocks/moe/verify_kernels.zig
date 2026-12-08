@@ -218,8 +218,25 @@ const PREFILL_ROUTE_BLOCK: c_int = 256;
 pub const PREFILL_ROUTE_HIST_SOURCE = kernelSource("kernels/moe/prefill_route_hist.metal");
 pub const PREFILL_ROUTE_SCAN_SOURCE = kernelSource("kernels/moe/prefill_route_scan.metal");
 pub const PREFILL_ROUTE_SCATTER_SOURCE = kernelSource("kernels/moe/prefill_route_scatter.metal");
-var prefill_route_kernels: [3]?mlx.mlx_fast_metal_kernel = .{ null, null, null };
+pub const PREFILL_ROUTE_SCATTER_ORDER_SOURCE = kernelSource("kernels/moe/prefill_route_scatter_order.metal");
+pub const EXPERT_REDUCE_F32_SOURCE = kernelSource("kernels/moe/expert_reduce_f32.metal");
+var prefill_route_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
 var prefill_route_configs = QsaCfgCache([3]c_int, 3){};
+var prefill_route_order_configs = QsaCfgCache([3]c_int, 3){};
+var expert_reduce_f32_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var expert_reduce_f32_configs = QsaCfgCache([4]c_int, 1){};
+
+pub const RoutePackOrder = struct {
+    inverse: mlx.mlx_array = .{},
+    sorted: mlx.mlx_array = .{},
+    lhs: mlx.mlx_array = .{},
+    order: mlx.mlx_array = .{},
+    pub fn deinit(self: *RoutePackOrder) void {
+        inline for (.{ "inverse", "sorted", "lhs", "order" }) |name| {
+            if (@field(self, name).ctx != null) _ = mlx.mlx_array_free(@field(self, name));
+        }
+    }
+};
 
 fn prefillRouteKernel(slot: usize, name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, source: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
     if (prefill_route_kernels[slot]) |kernel| return kernel;
@@ -288,6 +305,103 @@ pub fn moePrefillRoutePack(s: mlx.mlx_stream, ids: mlx.mlx_array, top_k: c_int, 
     errdefer result.deinit();
     try prefillRouteApply(s, scatter, &.{ ids, offsets }, cfgs[2], &.{ &result.inverse, &result.sorted, &result.lhs });
     return result;
+}
+
+/// Counting-sort route pack that also returns `order[pos] = original_route_index` for weight gathering.
+pub fn moeRoutePackOrder(s: mlx.mlx_stream, ids: mlx.mlx_array, top_k: c_int, experts: c_int) !?RoutePackOrder {
+    if (!mlx.streamIsGpu(s) or ids.ctx == null or mlx.mlx_array_dtype(ids) != .uint32) return null;
+    if (top_k < 1 or experts < 1 or experts > 1024) return null;
+    const shape = mlx.getShape(ids);
+    if (shape.len != 1 or shape[0] < top_k or @mod(shape[0], top_k) != 0 or @divTrunc(shape[0], top_k) < 32) return null;
+    const n = shape[0];
+    const blocks = @divTrunc(n + PREFILL_ROUTE_BLOCK - 1, PREFILL_ROUTE_BLOCK);
+    const hist = try prefillRouteKernel(0, "prefill_route_hist", &.{"ids"}, &.{"counts"}, PREFILL_ROUTE_HIST_SOURCE);
+    const scan = try prefillRouteKernel(1, "prefill_route_scan", &.{"counts"}, &.{"offsets"}, PREFILL_ROUTE_SCAN_SOURCE);
+    const scatter = try prefillRouteKernel(3, "prefill_route_scatter_order", &.{ "ids", "offsets" }, &.{ "inverse", "sorted", "lhs", "order" }, PREFILL_ROUTE_SCATTER_ORDER_SOURCE);
+    const cfgs = blk: {
+        const key = [3]c_int{ n, top_k, experts };
+        if (prefill_route_order_configs.get(key)) |hit| break :blk hit;
+        var made: [3]mlx.mlx_fast_metal_kernel_config = undefined;
+        var built: usize = 0;
+        errdefer for (made[0..built]) |cfg| {
+            _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        };
+        const table = [_]c_int{blocks * experts};
+        for (&made, 0..) |*cfg, i| {
+            cfg.* = mlx.mlx_fast_metal_kernel_config_new();
+            built += 1;
+            if (i < 2) {
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg.*, &table, 1, .uint32));
+            } else for (0..4) |_| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg.*, shape.ptr, 1, .uint32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg.*, if (i == 1) 256 else blocks * PREFILL_ROUTE_BLOCK, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg.*, 256, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg.*, "E", experts));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg.*, "TOPK", top_k));
+        }
+        prefill_route_order_configs.put(key, made);
+        break :blk made;
+    };
+    var counts = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(counts);
+    try prefillRouteApply(s, hist, &.{ids}, cfgs[0], &.{&counts});
+    var offsets = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(offsets);
+    try prefillRouteApply(s, scan, &.{counts}, cfgs[1], &.{&offsets});
+    var result: RoutePackOrder = .{ .inverse = mlx.mlx_array_new(), .sorted = mlx.mlx_array_new(), .lhs = mlx.mlx_array_new(), .order = mlx.mlx_array_new() };
+    errdefer result.deinit();
+    try prefillRouteApply(s, scatter, &.{ ids, offsets }, cfgs[2], &.{ &result.inverse, &result.sorted, &result.lhs, &result.order });
+    return result;
+}
+
+/// Unweighted f32 sum over `down` [L*top_k, H] unsorting via `inverse` [L*top_k] -> `[L, H]` float32.
+pub fn expertReduceF32(s: mlx.mlx_stream, down: mlx.mlx_array, inverse: mlx.mlx_array, rows: c_int, top_k: c_int) !?mlx.mlx_array {
+    if (!mlx.streamIsGpu(s) or down.ctx == null or inverse.ctx == null) return null;
+    const dt = mlx.mlx_array_dtype(down);
+    if ((dt != .bfloat16 and dt != .float16 and dt != .float32) or mlx.mlx_array_dtype(inverse) != .uint32) return null;
+    const ds = mlx.getShape(down);
+    const ix = mlx.getShape(inverse);
+    if (ds.len != 2 or ix.len != 1 or rows < 1 or top_k < 1 or top_k > 32 or ds[0] != rows * top_k or ix[0] != ds[0]) return null;
+    const hidden = ds[1];
+    const kern = blk: {
+        if (expert_reduce_f32_kernel) |k| break :blk k;
+        const ins = [_][*:0]const u8{ "down", "inverse" };
+        const outs = [_][*:0]const u8{"y"};
+        const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_string_free(iv);
+        const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+        defer _ = mlx.mlx_vector_string_free(ov);
+        const k = mlx.mlx_fast_metal_kernel_new("msv_moe_expert_reduce_f32", iv, ov, EXPERT_REDUCE_F32_SOURCE, "", true, false);
+        if (k.ctx == null) return error.MetalKernelCompileFailed;
+        expert_reduce_f32_kernel = k;
+        break :blk k;
+    };
+    const key = [4]c_int{ rows, top_k, hidden, @intFromEnum(dt) };
+    const cfg = blk: {
+        if (expert_reduce_f32_configs.get(key)) |hit| break :blk hit[0];
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{ rows, hidden }, 2, .float32));
+        const total = rows * hidden;
+        const grid = @divTrunc(total + 255, 256) * 256;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, grid, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "L", rows));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOPK", top_k));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "H", hidden));
+        expert_reduce_f32_configs.put(key, .{c});
+        break :blk c;
+    };
+    const values = [_]mlx.mlx_array{ down, inverse };
+    const iv = mlx.mlx_vector_array_new_data(&values, values.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+    return out;
 }
 
 pub fn verifyIndexedExpertInput(s: mlx.mlx_stream, x: mlx.mlx_array, lhs: mlx.mlx_array, experts: c_int) !?mlx.mlx_array {
