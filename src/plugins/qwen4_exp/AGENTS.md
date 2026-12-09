@@ -77,6 +77,7 @@ attention past `indexer_budget`, an in-checkpoint MTP layer, a Qwen3-VL tower. P
 - Decode is kernel-time and dispatch bound: a kernel that replaces ONE dispatch loses to MLX's qmv; rows per simdgroup
   is an occupancy decision (sweep in situ). Meters: `tests/fwd_ubench.sh`, `MLX_SERVE_DIAG=step-trace`.
 
+- `moe_affine4` uses `ROWS=2, SGS=4` (`decode`) and multi-row `decodeRows` (`2..8` rows with fused gated shared expert, non-NAX only to preserve `applegpu_g17d` proof tapes); Gate 5 M1/M2 limit for `gateup` is 576 threads.
 - MTP specifics: the head projects only the consumed row (`Qwen4MtpProject`) and rides the slot's M-RoPE table on image turns; the grouped-expert NAX tile is a LOSS; solo greedy rounds pad the head history and pre-draft lazily, lagging one round at auto depth BY DESIGN.
 
 ## Nulls (measured, reverted)

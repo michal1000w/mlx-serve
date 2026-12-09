@@ -1,10 +1,13 @@
 const uint lane = thread_index_in_simdgroup;
 const int row0 = int(thread_position_in_grid.y) * ROWS;
-const uint e = thread_position_in_grid.z;
+const uint z = thread_position_in_grid.z;
+const uint tok = (TOKS == 1) ? 0u : (z / uint(TOPK));
+const uint e = (TOKS == 1) ? z : (z % uint(TOPK));
 constexpr int KW2 = K / 16;
 constexpr int KG = K / GS;
-const bool sh = int(e) >= TOPK;
-const size_t row = sh ? size_t(int(e) - TOPK) * N + row0 : size_t(inds[e]) * N + row0;
+const bool sh = (TOKS == 1) && (int(e) >= TOPK);
+const size_t row = sh ? size_t(int(e) - TOPK) * N + row0 : size_t(inds[size_t(tok) * TOPK + e]) * N + row0;
+const size_t xbase = size_t(tok) * K;
 const device uint32_t* gw = sh ? sg_q : wg_q;
 const device uint32_t* uw = sh ? su_q : wu_q;
 const device T* gsc = sh ? sg_scales : g_scales;
@@ -19,7 +22,7 @@ for (int k = 0; k < K; k += 512) {
     float xr[16];
     float xs = 0.0f;
     for (int g = 0; g < 16; g += 4) {
-      const vec<T, 4> xv = *(const device vec<T, 4>*)(x + kk + g);
+      const vec<T, 4> xv = *(const device vec<T, 4>*)(x + xbase + kk + g);
       xr[g + 0] = float(xv[0]); xs += xr[g + 0];
       xr[g + 1] = float(xv[1]); xs += xr[g + 1];
       xr[g + 2] = float(xv[2]); xs += xr[g + 2];
@@ -41,6 +44,6 @@ for (int r = 0; r < ROWS; ++r) {
   const float u = simd_sum(au[r]);
   if (lane == 0) {
     const T gt = T(g);
-    y[size_t(e) * N + row0 + r] = (gt * sigtab[as_type<ushort>(gt)]) * T(u);
+    y[size_t(z) * N + row0 + r] = (gt * sigtab[as_type<ushort>(gt)]) * T(u);
   }
 }

@@ -10,30 +10,33 @@ const KernelCfgCache = @import("../../../mlx/kernel_cache.zig").KernelCfgCache;
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../util/log.zig");
 
-/// One output row a simdgroup: more rows share the x registers but their live state cuts occupancy.
-const ROWS: c_int = 1;
-const SGS: c_int = 2;
+/// Two output rows per simdgroup, four simdgroups per threadgroup: reuses x/act loads across pairs
+/// of rows while keeping register state small (16 | hidden and 16 | inter guarantees 8 | both).
+pub const ROWS: c_int = 2;
+pub const SGS: c_int = 4;
 
 pub const DOT16 = kernelSource("kernels/moe/moe_affine4_dot16.metal");
 
-// grid (32, N/ROWS, TOPK + SE), threadgroup (32, SGS, 1): one token, slot e = its e-th expert;
-// slots past TOPK are N-row slices of the ungated shared expert (`sg_*`/`su_*`, SE = its rows / N).
+// grid (32, N/ROWS, TOPK + SE) for TOKS == 1 or (32, N/ROWS, TOKS * TOPK) for TOKS > 1,
+// threadgroup (32, SGS, 1): slot e = the token's e-th expert; when TOKS == 1, slots past TOPK
+// are N-row slices of the ungated shared expert (`sg_*`/`su_*`, SE = its rows / N).
 // GS >= 16 and 16 | GS, so a lane's 16 values share one scale and bias.
 pub const GATEUP_SOURCE = kernelSource("kernels/moe/moe_affine4_gateup.metal");
 
-// grid (32, H/ROWS, 1), threadgroup (32, SGS, 1): every expert's down row, weighted by its
+// grid (32, H/ROWS, TOKS), threadgroup (32, SGS, 1): every expert's down row, weighted by its
 // routing score, accumulated in the same registers. SHARED: the gated shared expert's output
-// (`sdown`, gate logit `glog`) is added in the epilogue. SI > 0: the ungated shared expert's
-// down row (`sd_*`, SI inputs after the routed activations) joins the sum at weight 1.
+// (`sdown`, gate logit `glog`) is added in the epilogue. SI > 0 (TOKS == 1): the ungated shared
+// expert's down row (`sd_*`, SI inputs after the routed activations) joins the sum at weight 1.
 pub const DOWNRED_SOURCE = kernelSource("kernels/moe/moe_affine4_downred.metal");
 
 var gateup_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var downred_kernel: ?mlx.mlx_fast_metal_kernel = null;
-const GuCfgKey = struct { k: c_int, n: c_int, gs: c_int, topk: c_int, se: c_int, bits: c_int, dt: mlx.mlx_dtype };
-const DrCfgKey = struct { i: c_int, h: c_int, gs: c_int, topk: c_int, shared: bool, si: c_int, bits: c_int, dt: mlx.mlx_dtype };
-var gateup_cfgs = KernelCfgCache(GuCfgKey, 1, 16){};
-var downred_cfgs = KernelCfgCache(DrCfgKey, 1, 16){};
+const GuCfgKey = struct { k: c_int, n: c_int, gs: c_int, topk: c_int, se: c_int, toks: c_int, bits: c_int, dt: mlx.mlx_dtype };
+const DrCfgKey = struct { i: c_int, h: c_int, gs: c_int, topk: c_int, toks: c_int, out_2d: bool, shared: bool, si: c_int, bits: c_int, dt: mlx.mlx_dtype };
+var gateup_cfgs = KernelCfgCache(GuCfgKey, 1, 32){};
+var downred_cfgs = KernelCfgCache(DrCfgKey, 1, 32){};
 var engaged = false;
+var engaged_rows = false;
 fn makeKernel(name: [*:0]const u8, ins: []const [*:0]const u8, source: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
     const outs = [_][*:0]const u8{"y"};
     const in_vec = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
@@ -115,53 +118,102 @@ pub const Shared = struct { down: mlx.mlx_array, logit: mlx.mlx_array };
 /// as extra gate+up slices and joined to the down sum at weight 1. Its rows are a multiple of N.
 pub const Ungated = struct { gate: Bank, up: Bank, down: Bank };
 
+/// Pure pre-flight check on routed bank shapes, dtypes, and quantization geometry.
+/// Callers can invoke this before preparing optional shared-expert inputs or SwiGLU tables.
+pub fn banksEligible(dt: mlx.mlx_dtype, gate: Bank, up: Bank, down: Bank, group_size: u32) bool {
+    if (dt != .bfloat16 and dt != .float16) return false;
+    if (group_size < 16 or group_size % 16 != 0 or group_size > std.math.maxInt(c_int)) return false;
+    inline for (.{ gate, up, down }) |bk| {
+        if (bk.w.ctx == null or bk.s.ctx == null or bk.b.ctx == null) return false;
+        if (mlx.mlx_array_dtype(bk.s) != dt or mlx.mlx_array_dtype(bk.b) != dt or mlx.mlx_array_dtype(bk.w) != .uint32) return false;
+    }
+    const gsh = mlx.getShape(gate.w);
+    const dsh = mlx.getShape(down.w);
+    if (gsh.len != 3 or dsh.len != 3 or gsh[0] <= 0 or gsh[0] != dsh[0] or !std.mem.eql(c_int, gsh, mlx.getShape(up.w))) return false;
+    const experts = gsh[0];
+    const inter = gsh[1];
+    const hidden = dsh[1];
+    const gs: c_int = @intCast(group_size);
+    if (hidden <= 0 or inter <= 0 or @rem(gsh[2] * 32, hidden) != 0) return false;
+    const bits: c_int = @divExact(gsh[2] * 32, hidden);
+    if (!servesBits(bits) or dsh[2] * 32 != inter * bits) return false;
+    if (@rem(hidden, gs) != 0 or @rem(inter, gs) != 0 or @rem(inter, ROWS * SGS) != 0 or @rem(hidden, ROWS * SGS) != 0) return false;
+    if (@rem(hidden, 16) != 0 or @rem(inter, 16) != 0) return false;
+    const want_gu_sb = [_]c_int{ experts, inter, @divExact(hidden, gs) };
+    const want_dn_sb = [_]c_int{ experts, hidden, @divExact(inter, gs) };
+    if (!std.mem.eql(c_int, mlx.getShape(gate.s), &want_gu_sb) or !std.mem.eql(c_int, mlx.getShape(gate.b), &want_gu_sb)) return false;
+    if (!std.mem.eql(c_int, mlx.getShape(up.s), &want_gu_sb) or !std.mem.eql(c_int, mlx.getShape(up.b), &want_gu_sb)) return false;
+    if (!std.mem.eql(c_int, mlx.getShape(down.s), &want_dn_sb) or !std.mem.eql(c_int, mlx.getShape(down.b), &want_dn_sb)) return false;
+    return true;
+}
+
 /// y [hidden] = sum_k scores[k] * down_k(silu(gate_k(x)) * up_k(x)) for ONE token. `x` [hidden]
 /// bf16/f16, banks [E, out, in/8] u32 with scales and biases [E, out, in/GS] in x's dtype,
 /// `inds` [TOPK] u32, `scores` [TOPK] in x's dtype, `sigtab` the SwiGLU table. Null outside
 /// the kernels' set (caller keeps its path). `views` (of the same banks) are what the kernels bind.
 pub fn decode(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: Bank, views: ?Views, shared: ?Shared, ungated: ?Ungated, inds: mlx.mlx_array, scores: mlx.mlx_array, sigtab: mlx.mlx_array, group_size: u32) !?mlx.mlx_array {
-    if (!mlx.streamIsGpu(s)) return null;
-    if (group_size < 16 or group_size % 16 != 0) return null;
+    return decodeImpl(s, x, gate, up, down, views, shared, ungated, inds, scores, sigtab, group_size, 1, false);
+}
+
+/// Multi-row twin of `decode` for 1..8 tokens (MTP verify / small-batch decode): `x` [R, hidden],
+/// `inds` [R, TOPK], `scores` [R, TOPK], optional gated `shared` (`down` [R, hidden], `logit` [R]).
+/// Returns `[R, hidden]` in x's dtype, or null outside the kernels' envelope.
+pub fn decodeRows(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: Bank, views: ?Views, shared: ?Shared, inds: mlx.mlx_array, scores: mlx.mlx_array, sigtab: mlx.mlx_array, group_size: u32) !?mlx.mlx_array {
+    const xsh = mlx.getShape(x);
+    if (xsh.len != 2 or xsh[0] < 1 or xsh[0] > 8) return null;
+    return decodeImpl(s, x, gate, up, down, views, shared, null, inds, scores, sigtab, group_size, xsh[0], true);
+}
+
+fn decodeImpl(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: Bank, views: ?Views, shared: ?Shared, ungated: ?Ungated, inds: mlx.mlx_array, scores: mlx.mlx_array, sigtab: mlx.mlx_array, group_size: u32, toks: c_int, out_2d: bool) !?mlx.mlx_array {
+    if (!mlx.streamIsGpu(s) or toks < 1 or toks > 8) return null;
     const dt = mlx.mlx_array_dtype(x);
-    if (dt != .bfloat16 and dt != .float16) return null;
+    if (!banksEligible(dt, gate, up, down, group_size)) return null;
     if (mlx.mlx_array_dtype(inds) != .uint32 or mlx.mlx_array_dtype(scores) != dt) return null;
-    inline for (.{ gate, up, down }) |bk| {
-        if (bk.s.ctx == null or bk.b.ctx == null or mlx.mlx_array_dtype(bk.s) != dt or mlx.mlx_array_dtype(bk.b) != dt or mlx.mlx_array_dtype(bk.w) != .uint32) return null;
-    }
+    if (sigtab.ctx == null or mlx.mlx_array_dtype(sigtab) != dt or mlx.mlx_array_size(sigtab) != 65536) return null;
     const gsh = mlx.getShape(gate.w);
     const dsh = mlx.getShape(down.w);
-    if (gsh.len != 3 or dsh.len != 3 or !std.mem.eql(c_int, gsh, mlx.getShape(up.w))) return null;
     const inter = gsh[1];
     const hidden = dsh[1];
     const gs: c_int = @intCast(group_size);
-    if (hidden <= 0 or inter <= 0 or @rem(gsh[2] * 32, hidden) != 0) return null;
     const bits: c_int = @divExact(gsh[2] * 32, hidden);
-    if (!servesBits(bits) or dsh[2] * 32 != inter * bits) return null;
-    if (@rem(hidden, gs) != 0 or @rem(inter, gs) != 0 or @rem(inter, ROWS * SGS) != 0 or @rem(hidden, ROWS * SGS) != 0) return null;
-    if (@rem(hidden, 16) != 0 or @rem(inter, 16) != 0) return null;
     const xsh = mlx.getShape(x);
-    if (xsh.len != 1 or xsh[0] != hidden) return null;
     const ish = mlx.getShape(inds);
-    if (ish.len != 1 or !std.mem.eql(c_int, ish, mlx.getShape(scores))) return null;
-    const topk: c_int = ish[0];
+    var topk: c_int = undefined;
+    if (!out_2d) {
+        if (toks != 1 or xsh.len != 1 or xsh[0] != hidden) return null;
+        if (ish.len != 1 or !std.mem.eql(c_int, ish, mlx.getShape(scores))) return null;
+        topk = ish[0];
+    } else {
+        if (xsh.len != 2 or xsh[0] != toks or xsh[1] != hidden) return null;
+        if (ish.len != 2 or ish[0] != toks or !std.mem.eql(c_int, ish, mlx.getShape(scores))) return null;
+        topk = ish[1];
+    }
+    if (topk <= 0) return null;
     if (shared) |sh| {
-        if (mlx.mlx_array_dtype(sh.down) != dt or mlx.mlx_array_dtype(sh.logit) != dt or mlx.mlx_array_size(sh.logit) != 1) return null;
-        if (mlx.mlx_array_size(sh.down) != @as(usize, @intCast(hidden))) return null;
+        if (sh.down.ctx == null or sh.logit.ctx == null) return null;
+        if (mlx.mlx_array_dtype(sh.down) != dt or mlx.mlx_array_dtype(sh.logit) != dt) return null;
+        if (mlx.mlx_array_size(sh.logit) != @as(usize, @intCast(toks))) return null;
+        if (mlx.mlx_array_size(sh.down) != @as(usize, @intCast(toks)) * @as(usize, @intCast(hidden))) return null;
     }
     var si: c_int = 0;
     if (ungated) |u| {
-        if (shared != null) return null;
+        if (shared != null or toks != 1 or out_2d) return null;
         inline for (.{ u.gate, u.up, u.down }) |bk| {
-            if (bk.s.ctx == null or bk.b.ctx == null or mlx.mlx_array_dtype(bk.s) != dt or mlx.mlx_array_dtype(bk.b) != dt or mlx.mlx_array_dtype(bk.w) != .uint32) return null;
+            if (bk.w.ctx == null or bk.s.ctx == null or bk.b.ctx == null) return null;
+            if (mlx.mlx_array_dtype(bk.s) != dt or mlx.mlx_array_dtype(bk.b) != dt or mlx.mlx_array_dtype(bk.w) != .uint32) return null;
         }
         const ush = mlx.getShape(u.gate.w);
         const udsh = mlx.getShape(u.down.w);
         if (ush.len != 2 or udsh.len != 2 or !std.mem.eql(c_int, ush, mlx.getShape(u.up.w))) return null;
         si = ush[0];
-        if (ush[1] * 32 != hidden * bits or udsh[0] != hidden or udsh[1] * 32 != si * bits) return null;
+        if (si <= 0 or ush[1] * 32 != hidden * bits or udsh[0] != hidden or udsh[1] * 32 != si * bits) return null;
         if (@rem(si, inter) != 0 or @rem(si, gs) != 0) return null;
-        // One group size for the whole layer: the scales' width says it.
-        if (mlx.getShape(u.gate.s)[1] * gs != hidden or mlx.getShape(u.down.s)[1] * gs != si) return null;
+        // One group size for the whole layer: check exact scale/bias shapes on all three shared banks.
+        const want_sgu_sb = [_]c_int{ si, @divExact(hidden, gs) };
+        const want_sdn_sb = [_]c_int{ hidden, @divExact(si, gs) };
+        if (!std.mem.eql(c_int, mlx.getShape(u.gate.s), &want_sgu_sb) or !std.mem.eql(c_int, mlx.getShape(u.gate.b), &want_sgu_sb)) return null;
+        if (!std.mem.eql(c_int, mlx.getShape(u.up.s), &want_sgu_sb) or !std.mem.eql(c_int, mlx.getShape(u.up.b), &want_sgu_sb)) return null;
+        if (!std.mem.eql(c_int, mlx.getShape(u.down.s), &want_sdn_sb) or !std.mem.eql(c_int, mlx.getShape(u.down.b), &want_sdn_sb)) return null;
     }
 
     if (gateup_kernel == null) {
@@ -176,23 +228,30 @@ pub fn decode(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: B
     // Without a shared expert its operands are never read; any array of the right type binds.
     const ug = ungated orelse Ungated{ .gate = bound.gate, .up = bound.up, .down = bound.down };
     const se = @divExact(si, inter);
-    const gkey = GuCfgKey{ .k = hidden, .n = inter, .gs = gs, .topk = topk, .se = se, .bits = bits, .dt = dt };
+    const gu_z = if (toks == 1) topk + se else toks * topk;
+    const gkey = GuCfgKey{ .k = hidden, .n = inter, .gs = gs, .topk = topk, .se = se, .toks = toks, .bits = bits, .dt = dt };
     const gu_cfg = if (gateup_cfgs.get(gkey)) |hit| hit[0] else blk: {
-        const c = try buildCfg(&.{ topk + se, inter }, dt, .{ 32, @divExact(inter, ROWS), topk + se }, &.{ .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "BITS", bits } });
+        const c = try buildCfg(&.{ gu_z, inter }, dt, .{ 32, @divExact(inter, ROWS), gu_z }, &.{ .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "TOKS", toks }, .{ "BITS", bits } });
         gateup_cfgs.put(gkey, .{c});
         break :blk c;
     };
     const act = try runCfg(gateup_kernel.?, gu_cfg, &.{ x, bound.gate.w, bound.gate.s, bound.gate.b, bound.up.w, bound.up.s, bound.up.b, inds, sigtab, ug.gate.w, ug.gate.s, ug.gate.b, ug.up.w, ug.up.s, ug.up.b }, s);
     defer _ = mlx.mlx_array_free(act);
     const sh = shared orelse Shared{ .down = scores, .logit = scores };
-    const dkey = DrCfgKey{ .i = inter, .h = hidden, .gs = gs, .topk = topk, .shared = shared != null, .si = si, .bits = bits, .dt = dt };
+    const dkey = DrCfgKey{ .i = inter, .h = hidden, .gs = gs, .topk = topk, .toks = toks, .out_2d = out_2d, .shared = shared != null, .si = si, .bits = bits, .dt = dt };
     const dr_cfg = if (downred_cfgs.get(dkey)) |hit| hit[0] else blk: {
-        const c = try buildCfg(&.{hidden}, dt, .{ 32, @divExact(hidden, ROWS), 1 }, &.{ .{ "I", inter }, .{ "H", hidden }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SHARED", @intFromBool(shared != null) }, .{ "SI", si }, .{ "BITS", bits } });
+        const out_sh: []const c_int = if (!out_2d) &.{hidden} else &.{ toks, hidden };
+        const c = try buildCfg(out_sh, dt, .{ 32, @divExact(hidden, ROWS), toks }, &.{ .{ "I", inter }, .{ "H", hidden }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "TOKS", toks }, .{ "SHARED", @intFromBool(shared != null) }, .{ "SI", si }, .{ "BITS", bits } });
         downred_cfgs.put(dkey, .{c});
         break :blk c;
     };
     const y = try runCfg(downred_kernel.?, dr_cfg, &.{ act, bound.down.w, bound.down.s, bound.down.b, inds, scores, sh.down, sh.logit, ug.down.w, ug.down.s, ug.down.b }, s);
-    if (!engaged) {
+    if (out_2d) {
+        if (!engaged_rows) {
+            engaged_rows = true;
+            log.info("[moe] affine-{d} multi-row decode kernels engaged: toks={d} topk={d} inter={d} hidden={d} gs={d} shared={}\n", .{ bits, toks, topk, inter, hidden, gs, shared != null });
+        }
+    } else if (!engaged) {
         engaged = true;
         log.info("[moe] affine-{d} decode kernels engaged: topk={d} inter={d} hidden={d} gs={d} ungated_shared={d}\n", .{ bits, topk, inter, hidden, gs, si });
     }
@@ -547,7 +606,7 @@ fn ungatedFoldCase(comptime bits: c_int, comptime H: c_int, comptime I: c_int, c
 }
 
 test "moe affine-4 decode: declines mismatched bit-widths" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0xA4DC);
     const rnd = prng.random();
@@ -607,4 +666,167 @@ test "moe affine-4 decode: declines mismatched bit-widths" {
     try testing.expect((try decode(s, x, qb[4].b, qb[4].b, qb[6].b, null, null, null, inds, scores, sigtab, 64)) == null);
     // 3-bit routed with 4-bit ungated shared declines.
     try testing.expect((try decode(s, x, qb[4].b, qb[4].b, qb[5].b, null, null, .{ .gate = qb[7].b, .up = qb[7].b, .down = qb[8].b }, inds, scores, sigtab, 64)) == null);
+}
+
+fn randDtype(rnd: std.Random, shape: []const c_int, scale: f32, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+    var n: usize = 1;
+    for (shape) |d| n *= @intCast(d);
+    const buf = try testing.allocator.alloc(f32, n);
+    defer testing.allocator.free(buf);
+    for (buf) |*v| v.* = (rnd.float(f32) - 0.5) * 2.0 * scale;
+    const f = mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .float32);
+    defer _ = mlx.mlx_array_free(f);
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_astype(&out, f, dt, s));
+    return out;
+}
+
+fn decodeRowsCase(comptime bits: c_int, comptime gs: u32, comptime dt: mlx.mlx_dtype, comptime R: c_int) !void {
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0xA4F0B3 + @as(u64, @intCast(bits)) * 17 + gs + @as(u64, @intCast(R)) * 31);
+    const rnd = prng.random();
+    const H: c_int = 128;
+    const I: c_int = 128;
+    const E: c_int = 6;
+    const TOPK: c_int = 3;
+
+    const gw = try randDtype(rnd, &.{ E, I, H }, 0.05, dt, s);
+    defer _ = mlx.mlx_array_free(gw);
+    const uw = try randDtype(rnd, &.{ E, I, H }, 0.05, dt, s);
+    defer _ = mlx.mlx_array_free(uw);
+    const dw = try randDtype(rnd, &.{ E, H, I }, 0.05, dt, s);
+    defer _ = mlx.mlx_array_free(dw);
+    const gq = try quantGs(gw, bits, @intCast(gs), s);
+    defer {
+        freeBank(gq.b);
+        _ = mlx.mlx_array_free(gq.deq);
+    }
+    const uq = try quantGs(uw, bits, @intCast(gs), s);
+    defer {
+        freeBank(uq.b);
+        _ = mlx.mlx_array_free(uq.deq);
+    }
+    const dq = try quantGs(dw, bits, @intCast(gs), s);
+    defer {
+        freeBank(dq.b);
+        _ = mlx.mlx_array_free(dq.deq);
+    }
+
+    const x = try randDtype(rnd, &.{ R, H }, 1.0, dt, s);
+    defer _ = mlx.mlx_array_free(x);
+    const sdown = try randDtype(rnd, &.{ R, H }, 0.5, dt, s);
+    defer _ = mlx.mlx_array_free(sdown);
+    const glog = try randDtype(rnd, &.{R}, 2.0, dt, s);
+    defer _ = mlx.mlx_array_free(glog);
+    var idx_buf: [8 * TOPK]u32 = undefined;
+    for (0..@intCast(R * TOPK)) |k| idx_buf[k] = @intCast((k * 5 + 1) % @as(usize, @intCast(E)));
+    const inds = mlx.mlx_array_new_data(&idx_buf, &[_]c_int{ R, TOPK }, 2, .uint32);
+    defer _ = mlx.mlx_array_free(inds);
+    const scores = try randDtype(rnd, &.{ R, TOPK }, 1.0, dt, s);
+    defer _ = mlx.mlx_array_free(scores);
+    const sigtab = try @import("../mlp/fused_activations.zig").swigluSigTable(s, dt, std.heap.c_allocator);
+
+    for ([_]bool{ false, true }) |with_shared| {
+        const sh: ?Shared = if (with_shared) .{ .down = sdown, .logit = glog } else null;
+        const multi = (try decodeRows(s, x, gq.b, uq.b, dq.b, null, sh, inds, scores, sigtab, gs)) orelse return error.DecodeDeclined;
+        defer _ = mlx.mlx_array_free(multi);
+        try testing.expectEqualSlices(c_int, &.{ R, H }, mlx.getShape(multi));
+        const mf = try readF32(multi, s);
+        defer testing.allocator.free(mf);
+        for (0..@intCast(R)) |r| {
+            const rc: c_int = @intCast(r);
+            const r_idx = mlx.mlx_array_new_int(rc);
+            defer _ = mlx.mlx_array_free(r_idx);
+            var x1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x1);
+            try mlx.check(mlx.mlx_take_axis(&x1, x, r_idx, 0, s));
+            var ind1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ind1);
+            try mlx.check(mlx.mlx_take_axis(&ind1, inds, r_idx, 0, s));
+            var s1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(s1);
+            try mlx.check(mlx.mlx_take_axis(&s1, scores, r_idx, 0, s));
+            var sdr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(sdr);
+            var glr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(glr);
+            const rsh: ?Shared = if (with_shared) blk: {
+                try mlx.check(mlx.mlx_take_axis(&sdr, sdown, r_idx, 0, s));
+                const g_idx = mlx.mlx_array_new_data(&[_]i32{rc}, &[_]c_int{1}, 1, .int32);
+                defer _ = mlx.mlx_array_free(g_idx);
+                try mlx.check(mlx.mlx_take_axis(&glr, glog, g_idx, 0, s));
+                break :blk .{ .down = sdr, .logit = glr };
+            } else null;
+            const solo = (try decode(s, x1, gq.b, uq.b, dq.b, null, rsh, null, ind1, s1, sigtab, gs)) orelse return error.DecodeDeclined;
+            defer _ = mlx.mlx_array_free(solo);
+            try testing.expectEqualSlices(c_int, &.{H}, mlx.getShape(solo));
+            const sf = try readF32(solo, s);
+            defer testing.allocator.free(sf);
+            try testing.expectEqualSlices(f32, sf, mf[r * @as(usize, @intCast(H)) ..][0..@intCast(H)]);
+        }
+    }
+}
+
+test "moe_affine4.decodeRows matches solo decode bit-for-bit across widths, dtypes, group sizes, and R=1/4" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    try decodeRowsCase(4, 64, .bfloat16, 1);
+    try decodeRowsCase(4, 64, .bfloat16, 4);
+    try decodeRowsCase(4, 32, .float16, 3);
+    try decodeRowsCase(4, 128, .bfloat16, 2);
+    inline for (.{ 2, 3, 5, 6, 8 }) |bits| try decodeRowsCase(bits, 64, .bfloat16, 3);
+}
+
+test "moe_affine4 validates bounds: 2D decode decline, R=0/9, topk=0, mismatched group size and sigtab" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0xA4B00D);
+    const rnd = prng.random();
+    const H: c_int = 128;
+    const I: c_int = 64;
+    const E: c_int = 4;
+    const gw = try randBf16(rnd, &.{ E, I, H }, 0.05, s);
+    defer _ = mlx.mlx_array_free(gw);
+    const dw = try randBf16(rnd, &.{ E, H, I }, 0.05, s);
+    defer _ = mlx.mlx_array_free(dw);
+    const gq = try quantGs(gw, 4, 64, s);
+    defer {
+        freeBank(gq.b);
+        _ = mlx.mlx_array_free(gq.deq);
+    }
+    const dq = try quantGs(dw, 4, 64, s);
+    defer {
+        freeBank(dq.b);
+        _ = mlx.mlx_array_free(dq.deq);
+    }
+    const sigtab = try @import("../mlp/fused_activations.zig").swigluSigTable(s, .bfloat16, std.heap.c_allocator);
+    const x2_1 = try randBf16(rnd, &.{ 1, H }, 1.0, s);
+    defer _ = mlx.mlx_array_free(x2_1);
+    const x2_9 = try randBf16(rnd, &.{ 9, H }, 1.0, s);
+    defer _ = mlx.mlx_array_free(x2_9);
+    const ind1 = mlx.mlx_array_new_data(&[_]u32{ 0, 1 }, &[_]c_int{ 1, 2 }, 2, .uint32);
+    defer _ = mlx.mlx_array_free(ind1);
+    const sc1 = try randBf16(rnd, &.{ 1, 2 }, 1.0, s);
+    defer _ = mlx.mlx_array_free(sc1);
+    const ind9_data: [18]u32 = @splat(0);
+    const ind9 = mlx.mlx_array_new_data(&ind9_data, &[_]c_int{ 9, 2 }, 2, .uint32);
+    defer _ = mlx.mlx_array_free(ind9);
+    const sc9 = try randBf16(rnd, &.{ 9, 2 }, 1.0, s);
+    defer _ = mlx.mlx_array_free(sc9);
+    var ind0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ind0);
+    try mlx.check(mlx.mlx_zeros(&ind0, &[_]c_int{ 1, 0 }, 2, .uint32, s));
+    var sc0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sc0);
+    try mlx.check(mlx.mlx_zeros(&sc0, &[_]c_int{ 1, 0 }, 2, .bfloat16, s));
+    var bad_sig = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bad_sig);
+    try mlx.check(mlx.mlx_zeros(&bad_sig, &[_]c_int{16}, 1, .bfloat16, s));
+
+    // decode() rejects 2D [1, H] input.
+    try testing.expect((try decode(s, x2_1, gq.b, gq.b, dq.b, null, null, null, ind1, sc1, sigtab, 64)) == null);
+    // decodeRows() rejects R=9, topk=0, wrong group_size (32 vs quantized 64), and short sigtab.
+    try testing.expect((try decodeRows(s, x2_9, gq.b, gq.b, dq.b, null, null, ind9, sc9, sigtab, 64)) == null);
+    try testing.expect((try decodeRows(s, x2_1, gq.b, gq.b, dq.b, null, null, ind0, sc0, sigtab, 64)) == null);
+    try testing.expect((try decodeRows(s, x2_1, gq.b, gq.b, dq.b, null, null, ind1, sc1, sigtab, 32)) == null);
+    try testing.expect((try decodeRows(s, x2_1, gq.b, gq.b, dq.b, null, null, ind1, sc1, bad_sig, 64)) == null);
 }

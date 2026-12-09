@@ -23,7 +23,7 @@ const FLOOR: f64 = 0x1p-133;
 const gateup_in = [_][*:0]const u8{ "x", "wg_q", "g_scales", "g_biases", "wu_q", "u_scales", "u_biases", "inds", "sigtab", "sg_q", "sg_scales", "sg_biases", "su_q", "su_scales", "su_biases" };
 const downred_in = [_][*:0]const u8{ "act", "wd_q", "d_scales", "d_biases", "inds", "scores", "sdown", "glog", "sd_q", "sd_scales", "sd_biases" };
 const launches = [2]metal.Launch{
-    .{ .name = "mlxserve_moe_a4_gateup", .inputs = &gateup_in, .outputs = &.{"y"}, .source = moe_affine4.GATEUP_SOURCE, .header = moe_affine4.DOT16, .tg_bytes = 0, .m1 = 1024, .m2 = 1024 },
+    .{ .name = "mlxserve_moe_a4_gateup", .inputs = &gateup_in, .outputs = &.{"y"}, .source = moe_affine4.GATEUP_SOURCE, .header = moe_affine4.DOT16, .tg_bytes = 0, .m1 = 576, .m2 = 576 },
     .{ .name = "mlxserve_moe_a4_downred", .inputs = &downred_in, .outputs = &.{"y"}, .source = moe_affine4.DOWNRED_SOURCE, .header = moe_affine4.DOT16, .tg_bytes = 0, .m1 = 1024, .m2 = 1024 },
 };
 
@@ -38,6 +38,7 @@ pub const Affine4 = struct {
     part: Part,
     shared: Shared,
     bits: u32 = 4,
+    toks: usize = 1,
     /// Fill both dispatches' inputs (the drift guard chains them).
     both: bool = false,
     sp: spec.Spec = undefined,
@@ -49,7 +50,7 @@ pub const Affine4 = struct {
     inds: []f64 = &.{},
     scores: []f64 = &.{},
     sdown: []f64 = &.{},
-    glog: f64 = 0,
+    glog: []f64 = &.{},
     table: []f64 = &.{},
     dv: []f64 = &.{},
     dm: []f64 = &.{},
@@ -58,12 +59,17 @@ pub const Affine4 = struct {
     msg: [256]u8 = undefined,
 
     pub fn init(a: std.mem.Allocator, part: Part, shared: Shared, bits: u32) Affine4 {
+        return initToks(a, part, shared, bits, 1);
+    }
+
+    pub fn initToks(a: std.mem.Allocator, part: Part, shared: Shared, bits: u32, toks: usize) Affine4 {
         return .{
             .rig = metal.Rig.init(a),
             .launch = &launches[@backingInt(part)],
             .part = part,
             .shared = shared,
             .bits = bits,
+            .toks = toks,
             .banks = @splat(.{ .bits = bits, .gs = GS, .n = 0, .k = 0 }),
         };
     }
@@ -78,7 +84,7 @@ pub const Affine4 = struct {
 
     fn freeVecs(self: *Affine4) void {
         const a = self.rig.a;
-        for ([_]*[]f64{ &self.x, &self.act, &self.inds, &self.scores, &self.sdown, &self.dv, &self.dm }) |p| {
+        for ([_]*[]f64{ &self.x, &self.act, &self.inds, &self.scores, &self.sdown, &self.glog, &self.dv, &self.dm }) |p| {
             a.free(p.*);
             p.* = &.{};
         }
@@ -97,38 +103,46 @@ pub const Affine4 = struct {
         return if (part == .gateup) shape.n else shape.k;
     }
 
-    /// The wrapper's dispatch: a simdgroup a row, two a group; gate+up's z the slots, down's one.
+    /// The wrapper's dispatch: ROWS output rows per simdgroup, SGS per threadgroup; gate+up's z the slots, down's TOKS.
     fn geometryOf(self: *const Affine4, part: Part, shape: Shape) ?metal.Geometry {
+        if (self.toks > 1 and self.shared == .ungated) return null;
         const h = hiddenOf(part, shape);
         const i = interOf(part, shape);
-        if (shape.rows == 0 or h % 16 != 0 or i % 16 != 0 or h % GS != 0 or i % GS != 0 or h % 2 != 0 or i % 2 != 0) return null;
+        const rows_per_sg = moe_affine4.ROWS;
+        const sgs = moe_affine4.SGS;
+        const unit: usize = @intCast(rows_per_sg * sgs);
+        if (shape.rows == 0 or h % 16 != 0 or i % 16 != 0 or h % GS != 0 or i % GS != 0 or h % unit != 0 or i % unit != 0) return null;
         const topk: c_int = @intCast(shape.rows);
+        const toks: c_int = @intCast(self.toks);
         const ch: c_int = @intCast(h);
         const ci: c_int = @intCast(i);
         const s: c_int = @intCast(self.se());
+        const gu_z: c_int = if (toks == 1) topk + s else toks * topk;
         var g: metal.Geometry = undefined;
         if (part == .gateup) {
-            g = .{ .grid = .{ 32, ci, topk + s }, .tg = .{ 32, 2, 1 } };
-            g.out(&.{ topk + s, ci }, DT);
+            g = .{ .grid = .{ 32, @divExact(ci, rows_per_sg), gu_z }, .tg = .{ 32, sgs, 1 } };
+            g.out(&.{ gu_z, ci }, DT);
         } else {
-            g = .{ .grid = .{ 32, ch, 1 }, .tg = .{ 32, 2, 1 } };
-            g.out(&.{ch}, DT);
+            g = .{ .grid = .{ 32, @divExact(ch, rows_per_sg), toks }, .tg = .{ 32, sgs, 1 } };
+            if (toks == 1) g.out(&.{ch}, DT) else g.out(&.{ toks, ch }, DT);
         }
         g.dtype("T", DT);
-        g.int("ROWS", 1);
+        g.int("ROWS", rows_per_sg);
         if (part == .gateup) {
             g.int("K", ch);
             g.int("N", ci);
             g.int("GS", GS);
             g.int("TOPK", topk);
+            g.int("TOKS", toks);
             g.int("BITS", self.bits);
         } else {
             g.int("I", ci);
             g.int("H", ch);
             g.int("GS", GS);
             g.int("TOPK", topk);
+            g.int("TOKS", toks);
             g.int("SHARED", @intFromBool(self.shared == .gated));
-            g.int("SI", self.se() * i);
+            g.int("SI", if (toks == 1) self.se() * i else 0);
             g.int("BITS", self.bits);
         }
         return g;
@@ -139,7 +153,7 @@ pub const Affine4 = struct {
     }
 
     fn slots(self: *const Affine4) usize {
-        return self.shape.rows + self.se();
+        return if (self.toks == 1) self.shape.rows + self.se() else self.toks * self.shape.rows;
     }
 
     pub fn prepare(self: *Affine4, shape: Shape, fill: spec.Fill, seed: u64) !bool {
@@ -162,7 +176,7 @@ pub const Affine4 = struct {
             if (up) for (self.banks[3..5]) |*b| try b.fill(a, rng, i, h, DT, stress);
             if (down) try self.banks[5].fill(a, rng, h, i, DT, stress);
         }
-        self.x = try a.alloc(f64, h);
+        self.x = try a.alloc(f64, self.toks * h);
         self.act = try a.alloc(f64, self.slots() * i);
         if (stress) {
             stressX(rng, self.x, h);
@@ -174,14 +188,18 @@ pub const Affine4 = struct {
             host.uniformInto(rng, self.x, lo, 2, DT);
             host.uniformInto(rng, self.act, lo, 2, DT);
         }
-        self.inds = try a.alloc(f64, topk);
-        for (self.inds, 0..) |*v, j| v.* = @floatFromInt(j);
-        rng.shuffle(f64, self.inds);
-        self.scores = try a.alloc(f64, topk);
+        self.inds = try a.alloc(f64, self.toks * topk);
+        for (0..self.toks) |t| {
+            const slice = self.inds[t * topk ..][0..topk];
+            for (slice, 0..) |*v, j| v.* = @floatFromInt(j);
+            rng.shuffle(f64, slice);
+        }
+        self.scores = try a.alloc(f64, self.toks * topk);
         for (self.scores) |*v| v.* = if (stress) 1 else host.rt(DT, 0.05 + 0.25 * rng.float(f64));
-        self.sdown = try a.alloc(f64, h);
+        self.sdown = try a.alloc(f64, self.toks * h);
         for (self.sdown) |*v| v.* = if (stress) 0 else host.rt(DT, -1 + 2 * rng.float(f64));
-        self.glog = host.rt(DT, -3 + 6 * rng.float(f64));
+        self.glog = try a.alloc(f64, self.toks);
+        for (self.glog) |*v| v.* = host.rt(DT, -3 + 6 * rng.float(f64));
         if (fill == .nonfinite) {
             // NaN in a scale, +Inf and -Inf in a bias, each in its own slot's own output row's first group:
             // one output each goes non-finite (gate+up: that slot's row; down: that row of the sum).
@@ -225,24 +243,32 @@ pub const Affine4 = struct {
         const rig = &self.rig;
         rig.reset();
         const topk = self.shape.rows;
+        const toks = self.toks;
         const h = hiddenOf(self.part, self.shape);
         const i = interOf(self.part, self.shape);
         const ci: c_int = @intCast(i);
-        const ind = try rig.input(.uint32, &.{@intCast(topk)}, self.inds);
+        const ind = if (toks == 1)
+            try rig.input(.uint32, &.{@intCast(topk)}, self.inds)
+        else
+            try rig.input(.uint32, &.{ @intCast(toks), @intCast(topk) }, self.inds);
         if (self.part == .gateup or self.both) {
             const g = try bank3(rig, &self.banks[0], topk, i, h);
             const u = try bank3(rig, &self.banks[1], topk, i, h);
             const sg = if (self.shared == .ungated) try bank3(rig, &self.banks[3], null, i, h) else g;
             const su = if (self.shared == .ungated) try bank3(rig, &self.banks[4], null, i, h) else u;
-            self.gu = .{ try rig.input(DT, &.{@intCast(h)}, self.x), g[0], g[1], g[2], u[0], u[1], u[2], ind, try rig.input(DT, &.{65536}, self.table), sg[0], sg[1], sg[2], su[0], su[1], su[2] };
+            const xin = if (toks == 1) try rig.input(DT, &.{@intCast(h)}, self.x) else try rig.input(DT, &.{ @intCast(toks), @intCast(h) }, self.x);
+            self.gu = .{ xin, g[0], g[1], g[2], u[0], u[1], u[2], ind, try rig.input(DT, &.{65536}, self.table), sg[0], sg[1], sg[2], su[0], su[1], su[2] };
         }
         if (self.part == .downred or self.both) {
             const d = try bank3(rig, &self.banks[2], topk, h, i);
             const sd = if (self.shared == .ungated) try bank3(rig, &self.banks[5], null, h, i) else d;
-            const scores = try rig.input(DT, &.{@intCast(topk)}, self.scores);
+            const scores = if (toks == 1)
+                try rig.input(DT, &.{@intCast(topk)}, self.scores)
+            else
+                try rig.input(DT, &.{ @intCast(toks), @intCast(topk) }, self.scores);
             const gated = self.shared == .gated;
-            const sdown = if (gated) try rig.input(DT, &.{@intCast(h)}, self.sdown) else scores;
-            const glog = if (gated) try rig.input(DT, &.{1}, &.{self.glog}) else scores;
+            const sdown = if (gated) (if (toks == 1) try rig.input(DT, &.{@intCast(h)}, self.sdown) else try rig.input(DT, &.{ @intCast(toks), @intCast(h) }, self.sdown)) else scores;
+            const glog = if (gated) try rig.input(DT, &.{@intCast(toks)}, self.glog) else scores;
             self.dn = .{ try rig.input(DT, &.{ @intCast(self.slots()), ci }, self.act), d[0], d[1], d[2], ind, scores, sdown, glog, sd[0], sd[1], sd[2] };
         }
     }
@@ -253,7 +279,7 @@ pub const Affine4 = struct {
     }
 
     pub fn count(self: *const Affine4) usize {
-        return if (self.part == .gateup) self.slots() * self.shape.n else self.shape.n;
+        return if (self.part == .gateup) self.slots() * self.shape.n else self.toks * self.shape.n;
     }
 
     fn expert(self: *const Affine4, e: usize) usize {
@@ -295,10 +321,11 @@ pub const Affine4 = struct {
         self.dv = try a.alloc(f64, nb * self.slots() * n);
         self.dm = try a.alloc(f64, nb * self.slots() * n);
         for (0..nb) |bi| for (0..self.slots()) |s| for (0..n) |j| {
-            const sh = s >= topk;
+            const sh = self.toks == 1 and s >= topk;
+            const tok = if (self.toks == 1) 0 else s / topk;
             const at = (bi * self.slots() + s) * n + j;
             const d = if (self.part == .gateup)
-                rowDot(&self.banks[bi + @as(usize, if (sh) 3 else 0)], if (sh) j else self.expert(s) * n + j, self.x)
+                rowDot(&self.banks[bi + @as(usize, if (sh) 3 else 0)], if (sh) j else self.expert(s) * n + j, self.x[tok * k ..][0..k])
             else
                 rowDot(&self.banks[if (sh) 5 else 2], if (sh) j else self.expert(s) * n + j, self.act[s * k ..][0..k]);
             self.dv[at] = d[0];
@@ -341,14 +368,18 @@ pub const Affine4 = struct {
             return;
         }
         const topk = self.shape.rows;
-        for (want, allow, 0..) |*y, *l, j| {
+        for (0..self.toks) |tok| for (0..n) |j| {
+            const out_idx = tok * n + j;
+            const y = &want[out_idx];
+            const l = &allow[out_idx];
             var v: f64 = 0;
             var mag: f64 = 0;
             for (0..topk) |e| {
-                v += self.scores[e] * dv[e * n + j];
-                mag += @abs(self.scores[e]) * dm[e * n + j];
+                const s = tok * topk + e;
+                v += self.scores[s] * dv[s * n + j];
+                mag += @abs(self.scores[s]) * dm[s * n + j];
             }
-            if (self.shared == .ungated) {
+            if (self.shared == .ungated and self.toks == 1) {
                 v += dv[topk * n + j];
                 mag += dm[topk * n + j];
             }
@@ -358,8 +389,8 @@ pub const Affine4 = struct {
                 l.* = ev + UT * (@abs(v) + ev) + FLOOR;
                 continue;
             }
-            const sig = 1 / (1 + @exp(-self.glog));
-            const sd = self.sdown[j];
+            const sig = 1 / (1 + @exp(-self.glog[tok]));
+            const sd = self.sdown[out_idx];
             if (!exact) {
                 y.* = host.rt(DT, v) + host.rt(DT, host.rt(DT, sig) * sd);
                 l.* = 0;
@@ -370,7 +401,7 @@ pub const Affine4 = struct {
             const dsig = UT * sig + 0x1p-20;
             const work = ev + UT * (@abs(v) + ev) + @abs(sd) * dsig + UT * @abs(sig * sd) + 0x1p-24 * (@abs(v) + @abs(sig * sd));
             l.* = work + UT * (@abs(y.*) + work) + FLOOR;
-        }
+        };
     }
 
     /// The kernel's rounding chain on exact sums (gate 4).
@@ -399,10 +430,11 @@ pub const Affine4 = struct {
         defer a.free(t);
         const nb: usize = if (self.part == .gateup) 2 else 1;
         for (0..nb) |bi| for (0..self.slots()) |s| for (0..n) |j| {
-            const sh = s >= topk;
+            const sh = self.toks == 1 and s >= topk;
+            const tok = if (self.toks == 1) 0 else s / topk;
             const b = &self.banks[if (self.part == .gateup) bi + @as(usize, if (sh) 3 else 0) else if (sh) 5 else 2];
             const r = if (sh) j else self.expert(s) * n + j;
-            const xr = if (self.part == .gateup) self.x else self.act[s * k ..][0..k];
+            const xr = if (self.part == .gateup) self.x[tok * k ..][0..k] else self.act[s * k ..][0..k];
             for (t, xr, 0..) |*o, v, i| {
                 const q: f64 = @floatFromInt(b.codes[r * k + i]);
                 o.* = v * (q * b.scales[(r * k + i) / GS] + b.biases[(r * k + i) / GS]);
@@ -444,7 +476,10 @@ pub const Affine4 = struct {
         const B = moe_affine4.Bank;
         const shared: ?moe_affine4.Shared = if (self.shared == .gated) .{ .down = dn[6], .logit = dn[7] } else null;
         const ungated: ?moe_affine4.Ungated = if (self.shared == .ungated) .{ .gate = B{ .w = gu[9], .s = gu[10], .b = gu[11] }, .up = B{ .w = gu[12], .s = gu[13], .b = gu[14] }, .down = B{ .w = dn[8], .s = dn[9], .b = dn[10] } } else null;
-        const y = (try moe_affine4.decode(self.rig.stream(), gu[0], B{ .w = gu[1], .s = gu[2], .b = gu[3] }, B{ .w = gu[4], .s = gu[5], .b = gu[6] }, B{ .w = dn[1], .s = dn[2], .b = dn[3] }, null, shared, ungated, gu[7], dn[5], gu[8], GS)) orelse return error.Declined;
+        const y = if (self.toks == 1)
+            (try moe_affine4.decode(self.rig.stream(), gu[0], B{ .w = gu[1], .s = gu[2], .b = gu[3] }, B{ .w = gu[4], .s = gu[5], .b = gu[6] }, B{ .w = dn[1], .s = dn[2], .b = dn[3] }, null, shared, ungated, gu[7], dn[5], gu[8], GS)) orelse return error.Declined
+        else
+            (try moe_affine4.decodeRows(self.rig.stream(), gu[0], B{ .w = gu[1], .s = gu[2], .b = gu[3] }, B{ .w = gu[4], .s = gu[5], .b = gu[6] }, B{ .w = dn[1], .s = dn[2], .b = dn[3] }, null, shared, gu[7], dn[5], gu[8], GS)) orelse return error.Declined;
         defer _ = mlx.mlx_array_free(y);
         return .{ ours, try self.rig.bytesOf(&.{y}) };
     }
@@ -480,7 +515,11 @@ fn specOf(comptime name: []const u8, served: []const Shape) spec.Spec {
 }
 
 fn add(set: *kc.Set, comptime name: []const u8, part: Part, shared: Shared, bits: u32, served: []const Shape) !void {
-    var k = Affine4.init(set.a, part, shared, bits);
+    try addToks(set, name, part, shared, bits, 1, served);
+}
+
+fn addToks(set: *kc.Set, comptime name: []const u8, part: Part, shared: Shared, bits: u32, toks: usize, served: []const Shape) !void {
+    var k = Affine4.initToks(set.a, part, shared, bits, toks);
     k.sp = specOf(name, served);
     try set.add(Affine4, k, k.sp, null);
 }
@@ -504,6 +543,12 @@ pub fn register(set: *kc.Set) !void {
         try add(set, std.fmt.comptimePrint("moe_affine4 gate+up bf16 {d}-bit (top-8, 512 x 2048)", .{b}), .gateup, .none, b, &.{.{ .rows = 8, .n = 512, .k = 2048 }});
         try add(set, std.fmt.comptimePrint("moe_affine4 down+reduce bf16 {d}-bit (top-8, a gated shared expert)", .{b}), .downred, .gated, b, &.{.{ .rows = 8, .n = 2048, .k = 512 }});
     }
+    // Multi-row verify/small-batch arm (TOKS=4): every served width, with and without gated shared expert.
+    try addToks(set, "moe_affine4 down+reduce bf16 4-bit (4 rows, top-8, no shared expert)", .downred, .none, 4, 4, &.{.{ .rows = 8, .n = 2048, .k = 512 }});
+    inline for (.{ 2, 3, 4, 5, 6, 8 }) |b| {
+        try addToks(set, std.fmt.comptimePrint("moe_affine4 gate+up bf16 {d}-bit (4 rows, top-8, 512 x 2048)", .{b}), .gateup, .none, b, 4, &.{.{ .rows = 8, .n = 512, .k = 2048 }});
+        try addToks(set, std.fmt.comptimePrint("moe_affine4 down+reduce bf16 {d}-bit (4 rows, top-8, a gated shared expert)", .{b}), .downred, .gated, b, 4, &.{.{ .rows = 8, .n = 2048, .k = 512 }});
+    }
 }
 
 // ── tests ──
@@ -521,4 +566,14 @@ test "kernel contract qwen4_exp: the affine-4 launches, chained, are moe_affine4
         defer a.free(got[0]);
         try std.testing.expectEqualSlices(u8, got[1], got[0]);
     };
+    for ([_]Shared{ .none, .gated }) |sh| {
+        var k = Affine4.initToks(a, .gateup, sh, 4, 4);
+        defer k.deinit();
+        k.both = true;
+        k.sp = specOf("t", &.{.{ .rows = 6, .n = 256, .k = 1024 }});
+        try std.testing.expect(try k.prepare(.{ .rows = 6, .n = 256, .k = 1024 }, .random, 41));
+        const got = try k.chained();
+        defer a.free(got[0]);
+        try std.testing.expectEqualSlices(u8, got[1], got[0]);
+    }
 }

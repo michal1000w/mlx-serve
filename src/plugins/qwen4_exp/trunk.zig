@@ -296,6 +296,7 @@ pub const Trunk = struct {
     pub const moeCudaDecode = @import("trunk/moe.zig").moeCudaDecode;
     pub const moeDecodeGatherQmvRows = @import("trunk/moe.zig").moeDecodeGatherQmvRows;
     pub const moeAffine4Decode = @import("trunk/moe.zig").moeAffine4Decode;
+    pub const moeAffine4DecodeRows = @import("trunk/moe.zig").moeAffine4DecodeRows;
     pub const moeFp4Decode = @import("trunk/moe.zig").moeFp4Decode;
     pub const moeMLP2 = @import("trunk/moe.zig").moeMLP2;
     pub const useGatherQmvDecode = @import("trunk/moe.zig").useGatherQmvDecode;

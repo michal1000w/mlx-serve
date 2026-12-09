@@ -1,17 +1,19 @@
 const uint lane = thread_index_in_simdgroup;
 const int row0 = int(thread_position_in_grid.y) * ROWS;
+const uint tok = (TOKS == 1) ? 0u : thread_position_in_grid.z;
 constexpr int KW2 = I / 16;
 constexpr int KG = I / GS;
 float acc[ROWS] = {0.0f};
 for (int e = 0; e < TOPK; ++e) {
-  const size_t row = size_t(inds[e]) * H + row0;
-  const float sc = float(scores[e]);
+  const size_t t_e = size_t(tok) * TOPK + e;
+  const size_t row = size_t(inds[t_e]) * H + row0;
+  const float sc = float(scores[t_e]);
   for (int k = 0; k < I; k += 512) {
     const int kk = k + int(lane) * 16;
     if (kk < I) {
       float xr[16];
       float xs = 0.0f;
-      const size_t abase = size_t(e) * I + kk;
+      const size_t abase = t_e * I + kk;
       for (int g = 0; g < 16; g += 4) {
         const vec<T, 4> xv = *(const device vec<T, 4>*)(act + abase + g);
         xr[g + 0] = float(xv[0]); xs += xr[g + 0];
@@ -28,7 +30,7 @@ for (int e = 0; e < TOPK; ++e) {
     }
   }
 }
-if (SI > 0) {
+if (SI > 0 && TOKS == 1) {
   constexpr int SW2 = SI / 16;
   constexpr int SG = SI / GS;
   for (int k = 0; k < SI; k += 512) {
@@ -60,12 +62,12 @@ for (int r = 0; r < ROWS; ++r) {
     if (SHARED != 0) {
       // The gated shared expert joins as the chain does it: sigmoid in T (MLX's Sigmoid op), the
       // product rounded to T, the sum rounded to T.
-      const T gl = glog[0];
+      const T gl = glog[tok];
       auto sy = 1 / (1 + metal::precise::exp(metal::abs(gl)));
       const T sig = (gl < 0) ? sy : 1 - sy;
-      const T gated = T(float(sig) * float(sdown[row0 + r]));
+      const T gated = T(float(sig) * float(sdown[size_t(tok) * H + row0 + r]));
       out = T(float(out) + float(gated));
     }
-    y[row0 + r] = out;
+    y[size_t(tok) * H + row0 + r] = out;
   }
 }

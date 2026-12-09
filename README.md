@@ -7,13 +7,13 @@
 
    | Agents | GLM-5.3-Flash (F32 / FP16 KDA), tok/s | DeepSeek-V4.1-Flash, tok/s | Qwen4-35B-A3B (F32 / FP16 GDN), tok/s | Slowest first token, GLM / DeepSeek / Qwen4 |
    |---:|---:|---:|---:|---:|
-   | 1 | 40.4 / 38.6 | 51.1 | 151.2–153.3 *(MTP `--ple-gpu`)* / 129.7 | 0.5 s / 1.1 s / 0.1–0.2 s |
-   | 16 | 150.7 / 150.7 | 140.4 | 533.2 / 571.8 | 4.6 s / 4.8 s / 1.7 s |
-   | 128 | 326.8 / 348.5 | 375.0 | 1,315.3 / 1,515.9 | 35.5 s / 35.7 s / 13.9 s |
-   | 256 | 381.0 / 413.4 | 420.5 | 1,446.1 / 1,678.4 | 98.6 s / 94.9 s / 29.7 s |
-   | 512 | — / 447.3 | 476.1 | — / 1,760.1 | 232.0 s / 217.0 s / 68.8 s |
+   | 1 | 40.4 / 38.6 | 51.1 | 157.1–166.2 *(MTP `--ple-gpu`)* / 121.8 *(AR)* | 0.5 s / 1.1 s / 0.1 s |
+   | 16 | 150.7 / 150.7 | 140.4 | 533.2 / 574.1 | 4.6 s / 4.8 s / 1.7 s |
+   | 128 | 326.8 / 348.5 | 375.0 | 1,315.3 / 1,509.8 | 35.5 s / 35.7 s / 13.9 s |
+   | 256 | 381.0 / 413.4 | 420.5 | 1,446.1 / 1,687.5 | 98.6 s / 94.9 s / 29.7 s |
+   | 512 | — / 447.3 | 476.1 | — / 1,792.3 | 232.0 s / 217.0 s / 69.4 s |
 
-   Packs: `GLM-5.3-Flash-MLX-mixed-4_8bit` (peak RSS 166.0 GB at 512 agents), `DeepSeek-V4.1-Flash-1017-MLX-Serve-iQ-MLX-3.0bpw` (DSpark on, peak RSS 84.1 GB at 512 agents), and `Qwen4-35B-A3B-oQ4e-mtp` (MTP on, peak RSS 21.6 GB at 512 agents with FP16 GDN; 64 agents: 1,259.4 tok/s). Agents send ~140-token (GLM/DeepSeek) or ~260-token (Qwen4) prompts at once and generate 96–192 tokens with greedy sampling (`--warmup-full`). Speed is total decode throughput while all agents are decoding simultaneously (single-user prefill: 278–287 tok/s GLM, 124 tok/s DeepSeek, 1,426 tok/s Qwen4; at 512 agents GLM F32 finished in 395.7 s / 248.5 tok/s aggregate without an all-concurrent steady window).
+   Packs: `GLM-5.3-Flash-MLX-mixed-4_8bit` (peak RSS 166.0 GB at 512 agents), `DeepSeek-V4.1-Flash-1017-MLX-Serve-iQ-MLX-3.0bpw` (DSpark on, peak RSS 84.1 GB at 512 agents), and `Qwen4-35B-A3B-oQ4e-mtp` (MTP on, peak RSS 21.6 GB at 512 agents with FP16 GDN; 64 agents: 1,260.3 tok/s; single-user MTP default adaptive: 149.1–159.3 tok/s, depth-2: 157.1–166.2 tok/s). Agents send ~140-token (GLM/DeepSeek) or ~260-token (Qwen4) prompts at once and generate 96–192 tokens with greedy sampling (`--warmup-full`). Speed is total decode throughput while all agents are decoding simultaneously (single-user prefill: 278–287 tok/s GLM, 124 tok/s DeepSeek, 1,426 tok/s Qwen4; at 512 agents GLM F32 finished in 395.7 s / 248.5 tok/s aggregate without an all-concurrent steady window).
 
 > No support for M5 Neural Accelerators for now as I don't have an M5 machine nor budget for one
 

@@ -495,6 +495,18 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         moe_reduced = true;
         shared_fused = shared_down != null;
         cost_arm = 1;
+    } else if (!verifyQmmNaxAvailable() and
+        moeDecodeDispatchArm(B, S, K, false, (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) != 0) == .rows and
+        cfg.hidden_act == .silu and
+        gate_qp.mode == .affine and up_qp.mode == .affine and down_qp.mode == .affine and
+        mw.switch_gate_s.ctx != null and mw.switch_up_s.ctx != null and mw.switch_down_s.ctx != null and
+        mw.gate_expert_scale.ctx == null and mw.up_expert_scale.ctx == null and
+        moe_affine4.servesBits(@intCast(gate_qp.bits)) and gate_qp.bits == up_qp.bits and gate_qp.bits == down_qp.bits and gate_qp.group_size == up_qp.group_size and gate_qp.group_size == down_qp.group_size and
+        try self.moeAffine4DecodeRows(&down_out, expert_x, inds, norm_scores, mw, gate_qp.group_size, !skip_shared and mw.shared_expert_gate_w != null and !qwen4Standin().moe_shared, &shared_fused))
+    {
+        gather_qmv_rows.moeStats().moe_rows_fused_layers +%= 1;
+        moe_reduced = true;
+        cost_arm = 1;
     } else if (moeDecodeDispatchArm(B, S, K, false, (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) != 0) == .rows and
         useGatherQmvDecode(self, gate_qp, up_qp) and mw.switch_gate_s.ctx != null and mw.switch_up_s.ctx != null and mw.switch_down_s.ctx != null and
         try self.moeDecodeGatherQmvRows(&down_out, expert_x, inds, norm_scores, &moe_reduced, mw, gate_qp, up_qp, down_qp, D, K, B, S))
@@ -1212,6 +1224,59 @@ pub fn moeAffine4Decode(self: *Trunk, out: *mlx.mlx_array, expert_x: mlx.mlx_arr
     const y = (try moe_affine4.decode(self.s, x1, Bank{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b }, Bank{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b }, Bank{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b }, mw.bank_views, shared, ungated, ind_u, sc1, sigtab, group_size)) orelse return false;
     defer _ = mlx.mlx_array_free(y);
     try mlx.check(mlx.mlx_reshape(out, y, &.{ xs[0], xs[1], xs[2] }, 3, self.s));
+    return true;
+}
+
+/// Multi-row affine-4 decode (2..8 tokens: MTP verify / small-batch decode), optionally fusing the
+/// gated shared expert into the down+reduce epilogue.
+pub fn moeAffine4DecodeRows(self: *Trunk, out: *mlx.mlx_array, expert_x: mlx.mlx_array, inds: mlx.mlx_array, norm_scores: mlx.mlx_array, mw: *const MoeMlpWeights, group_size: u32, fuse_shared: bool, shared_fused: *bool) !bool {
+    if (!mlx.streamIsGpu(self.s)) return false;
+    const xd = mlx.mlx_array_dtype(expert_x);
+    if (xd != .bfloat16 and xd != .float16) return false;
+    const xs = mlx.getShape(expert_x);
+    if (xs.len != 3) return false;
+    const rows = xs[0] * xs[1];
+    if (rows < 2 or rows > 8) return false;
+    const Bank = moe_affine4.Bank;
+    const gb = Bank{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b };
+    const ub = Bank{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b };
+    const db = Bank{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b };
+    if (!moe_affine4.banksEligible(xd, gb, ub, db, group_size)) return false;
+    const ks = mlx.getShape(inds);
+    const k = ks[ks.len - 1];
+    if (k <= 0) return false;
+    var x2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x2);
+    try mlx.check(mlx.mlx_reshape(&x2, expert_x, &.{ rows, xs[2] }, 2, self.s));
+    var ind2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ind2);
+    try mlx.check(mlx.mlx_reshape(&ind2, inds, &.{ rows, k }, 2, self.s));
+    var ind_u = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ind_u);
+    try mlx.check(mlx.mlx_astype(&ind_u, ind2, .uint32, self.s));
+    var sc2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sc2);
+    try mlx.check(mlx.mlx_reshape(&sc2, norm_scores, &.{ rows, k }, 2, self.s));
+    var sd_arr: mlx.mlx_array = .{ .ctx = null };
+    defer if (sd_arr.ctx != null) {
+        _ = mlx.mlx_array_free(sd_arr);
+    };
+    var gl_arr: mlx.mlx_array = .{ .ctx = null };
+    defer if (gl_arr.ctx != null) {
+        _ = mlx.mlx_array_free(gl_arr);
+    };
+    const shared: ?moe_affine4.Shared = if (fuse_shared) blk_sh: {
+        const down = (try self.moeSharedDown(.qmatmul, expert_x, mw, &.{})) orelse break :blk_sh null;
+        sd_arr = down;
+        const logit = try self.qmatmul(expert_x, mw.shared_expert_gate_w.?, mw.shared_expert_gate_s orelse .{}, mw.shared_expert_gate_b orelse .{});
+        gl_arr = logit;
+        break :blk_sh if (mlx.mlx_array_dtype(down) == xd and mlx.mlx_array_dtype(logit) == xd) .{ .down = down, .logit = logit } else null;
+    } else null;
+    const sigtab = try swigluSigTable(self.s, xd, std.heap.c_allocator);
+    const y = (try moe_affine4.decodeRows(self.s, x2, gb, ub, db, mw.bank_views, shared, ind_u, sc2, sigtab, group_size)) orelse return false;
+    defer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_reshape(out, y, &.{ xs[0], xs[1], xs[2] }, 3, self.s));
+    if (shared != null) shared_fused.* = true;
     return true;
 }
 
