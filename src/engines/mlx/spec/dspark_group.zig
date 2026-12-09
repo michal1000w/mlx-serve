@@ -132,6 +132,7 @@ const Entry = union(enum) { ready, emitted: u32, done };
 /// `nextDspark`'s way in: a pipelined token still in flight is published first (the slot joins the next round), a
 /// stopped request ends; else the slot stands at the spec invariant.
 fn enter(gen: *Generator, allocator: std.mem.Allocator) !Entry {
+    gen.clearDsv41DraftAhead();
     if (gen.done) return .done;
     if (specDecodeUnsupported(gen.sampling, gen.logprobs_n)) return error.SpecDecodeUnsupported;
     if (gen.has_pending_logits or gen.has_pending_token) switch (try gen.drainPipelineForSpec(allocator)) {

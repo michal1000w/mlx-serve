@@ -4025,6 +4025,387 @@ const MoeDn = struct {
     }
 };
 
+/// One MXFP8 bank's input slots: packed e4m3fn uint32 words (`[rows, K/4]`) and uint8 e8m0 scales (`[rows, K/32]`).
+const MxBank = struct {
+    w: []f64,
+    s: []f64,
+    k: usize,
+
+    fn add(c: anytype, rows: []const usize, K: usize) !MxBank {
+        var wd: [3]usize = undefined;
+        @memcpy(wd[0..rows.len], rows);
+        var sd = wd;
+        wd[rows.len] = K / 4;
+        sd[rows.len] = K / 32;
+        const w = try c.add(.uint32, wd[0 .. rows.len + 1]);
+        const s = try c.add(.uint8, sd[0 .. rows.len + 1]);
+        _ = try c.add(.uint8, sd[0 .. rows.len + 1]); // unused biases slot mirrors moeSmKernel
+        return .{ .w = w, .s = s, .k = K };
+    }
+
+    fn e4m3(b: u8) f64 {
+        const sgn: f64 = if ((b & 0x80) != 0) -1.0 else 1.0;
+        const exp: i32 = @intCast((b >> 3) & 0x0f);
+        const man: f64 = @floatFromInt(b & 0x07);
+        if (exp == 0) return sgn * (man * 0x1p-9);
+        if (exp == 15 and (b & 0x07) == 7) return nan;
+        return sgn * (1.0 + man / 8.0) * std.math.ldexp(@as(f64, 1.0), exp - 7);
+    }
+
+    fn scaleVal(e: u8) f64 {
+        if (e == 0xFF) return nan;
+        return if (e == 0) 0x1p-127 else std.math.ldexp(@as(f64, 1.0), @as(i32, e) - 127);
+    }
+
+    /// Plant an OCP MXFP8 e8m0 NaN scale (`0xFF`) in block 0 of `row`.
+    fn plantNaNScale(self: MxBank, row: usize) void {
+        self.s[row * (self.k / 32)] = 255;
+    }
+
+    /// Plant an e4m3fn NaN weight (`0x7F`) at element 0 of `row`.
+    fn plantNaNWeight(self: MxBank, row: usize) void {
+        const idx = row * (self.k / 4);
+        const word: u32 = @intFromFloat(self.w[idx]);
+        self.w[idx] = @floatFromInt((word & 0xFFFFFF00) | 0x7F);
+    }
+
+    /// Plant exact +1.0 (e4m3fn `0x38`, e8m0 `127`) at element 0 of `row` so `x[0] = -inf` yields `-inf`.
+    fn plantUnitPos(self: MxBank, row: usize) void {
+        const idx = row * (self.k / 4);
+        const word: u32 = @intFromFloat(self.w[idx]);
+        self.w[idx] = @floatFromInt((word & 0xFFFFFF00) | 0x38);
+        self.s[row * (self.k / 32)] = 127;
+    }
+
+    fn random(self: MxBank, rng: std.Random) void {
+        const kw = self.k / 4;
+        const kg = self.k / 32;
+        const nrows = self.s.len / kg;
+        for (0..nrows) |r| {
+            for (0..kw) |wi| {
+                var word: u32 = 0;
+                for (0..4) |bi| {
+                    // Normal e4m3fn magnitudes in [0.25, 4.0) with random sign, scaled by 2^-7..2^-5 to match Bank.random (~0.02).
+                    const sign: u8 = if (rng.boolean()) 0x80 else 0;
+                    const exp: u8 = rng.intRangeAtMost(u8, 5, 8);
+                    const man: u8 = rng.uintLessThan(u8, 8);
+                    word |= @as(u32, sign | (exp << 3) | man) << @intCast(bi * 8);
+                }
+                self.w[r * kw + wi] = @floatFromInt(word);
+            }
+            for (0..kg) |gi| self.s[r * kg + gi] = @floatFromInt(rng.intRangeAtMost(u8, 120, 122));
+        }
+    }
+
+    fn mirrored(self: MxBank, rng: std.Random, perm: []const usize, scratch: std.mem.Allocator) !void {
+        const h = self.k / 2;
+        const kw = self.k / 4;
+        const kg = self.k / 32;
+        const nrows = self.s.len / kg;
+        const bytes = try scratch.alloc(u8, self.k);
+        defer scratch.free(bytes);
+        @memset(self.s, 127); // scale = 1.0
+        // Exact integer e4m3fn codes: 1 (0x38), 4 (0x48), 8 (0x50), 16 (0x58), 32 (0x60).
+        const pos = [_]u8{ 0x38, 0x48, 0x50, 0x58, 0x60 };
+        for (0..nrows) |r| {
+            for (0..h) |i| {
+                const c: u8 = if (i < 8) pos[0] else pos[rng.uintLessThan(usize, pos.len)];
+                bytes[i] = c;
+                bytes[h + perm[i]] = c | 0x80;
+            }
+            for (0..kw) |wi| {
+                const word: u32 = @as(u32, bytes[4 * wi]) | (@as(u32, bytes[4 * wi + 1]) << 8) | (@as(u32, bytes[4 * wi + 2]) << 16) | (@as(u32, bytes[4 * wi + 3]) << 24);
+                self.w[r * kw + wi] = @floatFromInt(word);
+            }
+        }
+    }
+
+    fn dot(self: MxBank, r: usize, x: []const f64, sum: Sum, t: []f64) [2]f64 {
+        const kw = self.k / 4;
+        const kg = self.k / 32;
+        var mag: f64 = 0;
+        for (0..self.k) |i| {
+            const word: u32 = @intFromFloat(self.w[r * kw + i / 4]);
+            const b: u8 = @truncate(word >> @intCast((i % 4) * 8));
+            const sc = scaleVal(@intFromFloat(self.s[r * kg + i / 32]));
+            const wv = e4m3(b) * sc;
+            t[i] = x[i] * wv;
+            mag += @abs(x[i] * wv);
+        }
+        return .{ sum.of(t[0..self.k]), mag };
+    }
+};
+
+const MoeGuSm = struct {
+    pub const Params = struct { bits: u32, gs: usize = 64, sbits: u32 = 8, sgs: usize = 64, smx: bool = false, topk: usize = TOPK, experts: usize = 8, lim: f64 = 10 };
+    const NSG = v41.moe_sm_nsg;
+    const RPS = v41.moe_sm_rps;
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        const vpw: usize = switch (p.bits) {
+            2, 4, 8 => 32 / p.bits,
+            3, 5 => 8,
+            6 => 4,
+            else => return null,
+        };
+        const sgs: usize = if (p.smx) 32 else p.sgs;
+        if (s.rows < 2 or s.rows > 6 or p.topk > p.experts or s.n == 0 or s.n % (NSG * RPS) != 0 or s.k % p.gs != 0 or s.k % sgs != 0 or p.gs % vpw != 0) return null;
+        var g = metal.Geometry{ .grid = .{ 32 * NSG, ci(s.rows * p.topk + 1), ci(s.n / (NSG * RPS)) }, .tg = .{ 32 * NSG, 1, 1 } };
+        g.out(&.{ ci(s.rows * (p.topk + 1)), ci(s.n) }, act);
+        g.int("NSG", NSG);
+        g.int("RPS", RPS);
+        g.int("K", s.k);
+        g.int("N", s.n);
+        g.int("TOPK", p.topk);
+        g.int("NROWS", s.rows);
+        g.int("BITS", p.bits);
+        g.int("GS", p.gs);
+        g.int("SBITS", if (p.smx) 8 else p.sbits);
+        g.int("SGS", sgs);
+        g.flag("SMX", p.smx);
+        g.dtype("T", act);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const p = k.p;
+        const L = k.shape.rows;
+        const N = k.shape.n;
+        const K = k.shape.k;
+        const x = try k.add(act, &.{ L, K });
+        const routed = try Bank.add(k, &.{ p.experts, 2 * N }, p.bits, p.gs, K);
+        var sh_aff: ?Bank = null;
+        var sh_mx: ?MxBank = null;
+        if (p.smx) sh_mx = try MxBank.add(k, &.{2 * N}, K) else sh_aff = try Bank.add(k, &.{2 * N}, p.sbits, p.sgs, K);
+        const inds = try k.add(.uint32, &.{L * p.topk});
+        const wts = try k.add(.float32, &.{L * p.topk});
+        const lim = try k.add(.float32, &.{1});
+        kit.uniform(rng, x, -2, 2);
+        kit.uniform(rng, wts, 0.05, 0.5);
+        lim[0] = p.lim;
+        for (0..L) |tok| {
+            var used: [64]bool = @splat(false);
+            for (0..p.topk) |e| {
+                var id = rng.uintLessThan(usize, p.experts);
+                while (used[id]) id = (id + 1) % p.experts;
+                used[id] = true;
+                inds[tok * p.topk + e] = @floatFromInt(id);
+            }
+        }
+        switch (f) {
+            .random, .nonfinite => {
+                try routed.random(rng, k.scratch());
+                if (sh_mx) |mx| mx.random(rng) else try sh_aff.?.random(rng, k.scratch());
+            },
+            .stress => {
+                const perm = try k.scratch().alloc(usize, K / 2);
+                defer k.scratch().free(perm);
+                mirroredX(rng, x[0..K], perm);
+                for (1..L) |tok| @memcpy(x[tok * K ..][0..K], x[0..K]);
+                try routed.mirrored(rng, perm, k.scratch());
+                if (sh_mx) |mx| try mx.mirrored(rng, perm, k.scratch()) else try sh_aff.?.mirrored(rng, perm, k.scratch());
+            },
+        }
+        if (f == .nonfinite) {
+            for (0..L) |tok| kit.uniform(rng, x[tok * K ..][0..@max(p.gs, p.sgs)], 0.1, 2);
+            const put = [_][3]f64{ .{ 0, nan, 0 }, .{ 1, inf, 0 }, .{ 2, 0, -inf }, .{ 3, inf, -inf } };
+            for (0..@min(L, 2)) |tok| {
+                for (put) |q| {
+                    const e: usize = @intFromFloat(q[0]);
+                    if (e >= p.topk) continue;
+                    const base = @as(usize, @intFromFloat(inds[tok * p.topk + e])) * 2 * N + (e + tok) % N;
+                    if (q[1] != 0) try routed.plant(base, q[1], k.scratch());
+                    if (q[2] != 0) try routed.plant(base + N, q[2], k.scratch());
+                }
+            }
+            if (sh_mx) |mx| {
+                mx.plantNaNScale(0);
+                mx.plantNaNWeight(N + 1);
+            } else {
+                try sh_aff.?.plant(0, nan, k.scratch());
+                try sh_aff.?.plant(N + 1, -inf, k.scratch());
+            }
+        }
+    }
+
+    pub fn count(p: Params, s: Shape) usize {
+        return s.rows * (p.topk + 1) * s.n;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        const p = k.p;
+        const L = k.shape.rows;
+        const N = k.shape.n;
+        const K = k.shape.k;
+        const routed = Bank{ .w = k.in(1), .s = k.in(2), .b = k.in(3), .bits = p.bits, .gs = p.gs, .k = K };
+        const sh_aff = Bank{ .w = k.in(4), .s = k.in(5), .b = k.in(6), .bits = p.sbits, .gs = p.sgs, .k = K };
+        const sh_mx = MxBank{ .w = k.in(4), .s = k.in(5), .k = K };
+        const t = try k.scratch().alloc(f64, K);
+        defer k.scratch().free(t);
+        const lim = k.in(9)[0];
+        for (0..L) |tok| {
+            const xr = k.in(0)[tok * K ..][0..K];
+            for (0..p.topk + 1) |e| for (0..N) |n| {
+                const g = if (e < p.topk) routed.dot(@as(usize, @intFromFloat(k.in(7)[tok * p.topk + e])) * 2 * N + n, xr, sum, t) else if (p.smx) sh_mx.dot(n, xr, sum, t) else sh_aff.dot(n, xr, sum, t);
+                const up = if (e < p.topk) routed.dot(@as(usize, @intFromFloat(k.in(7)[tok * p.topk + e])) * 2 * N + N + n, xr, sum, t) else if (p.smx) sh_mx.dot(N + n, xr, sum, t) else sh_aff.dot(N + n, xr, sum, t);
+                const wt = if (e < p.topk) k.in(8)[tok * p.topk + e] else 1;
+                const gt = bf(g[0]);
+                const ut = bf(up[0]);
+                const gc = kit.minN(gt, lim);
+                const uc = if (std.math.isNan(ut)) nan else std.math.clamp(ut, -lim, lim);
+                const sig = 1 / (1 + @exp(-gc));
+                const oidx = (tok * (p.topk + 1) + e) * N + n;
+                out[oidx] = gc * sig * uc * wt;
+                const slope_g = @abs(sig * (1 + gc * (1 - sig)) * uc * wt);
+                mag[oidx] = (g[1] + @abs(g[0]) * 0x1p-8 / spec.gamma(@floatFromInt(K), u)) * slope_g * 2 + (up[1] + @abs(up[0]) * 0x1p-8 / spec.gamma(@floatFromInt(K), u)) * @abs(gc * sig * wt) * 2;
+            };
+        }
+    }
+};
+
+const MoeDnSm = struct {
+    pub const Params = struct { bits: u32, gs: usize = 64, sbits: u32 = 8, sgs: usize = 64, smx: bool = false, topk: usize = TOPK, experts: usize = 8 };
+    const NSG = v41.moe_sm_nsg;
+    const RPS = v41.moe_sm_rps;
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        const vpw: usize = switch (p.bits) {
+            2, 4, 8 => 32 / p.bits,
+            3, 5 => 8,
+            6 => 4,
+            else => return null,
+        };
+        const sgs: usize = if (p.smx) 32 else p.sgs;
+        if (s.rows < 2 or s.rows > 6 or p.topk > p.experts or s.n == 0 or s.n % (NSG * RPS) != 0 or s.k % p.gs != 0 or s.k % sgs != 0 or p.gs % vpw != 0) return null;
+        var g = metal.Geometry{ .grid = .{ 32 * NSG, ci(s.rows), ci(s.n / (NSG * RPS)) }, .tg = .{ 32 * NSG, 1, 1 } };
+        g.out(&.{ ci(s.rows), HC, ci(s.n) }, act);
+        g.int("NSG", NSG);
+        g.int("RPS", RPS);
+        g.int("K", s.k);
+        g.int("N", s.n);
+        g.int("TOPK", p.topk);
+        g.int("BITS", p.bits);
+        g.int("GS", p.gs);
+        g.int("SBITS", if (p.smx) 8 else p.sbits);
+        g.int("SGS", sgs);
+        g.flag("SMX", p.smx);
+        g.int("HC", HC);
+        g.dtype("T", act);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const p = k.p;
+        const L = k.shape.rows;
+        const N = k.shape.n;
+        const K = k.shape.k;
+        const x = try k.add(act, &.{ L * (p.topk + 1), K });
+        const routed = try Bank.add(k, &.{ p.experts, N }, p.bits, p.gs, K);
+        var sh_aff: ?Bank = null;
+        var sh_mx: ?MxBank = null;
+        if (p.smx) sh_mx = try MxBank.add(k, &.{N}, K) else sh_aff = try Bank.add(k, &.{N}, p.sbits, p.sgs, K);
+        const inds = try k.add(.uint32, &.{L * p.topk});
+        const res = try k.add(act, &.{ L, HC, N });
+        const post = try k.add(.float32, &.{ L, HC });
+        const comb = try k.add(.float32, &.{ L, HC, HC });
+        kit.uniform(rng, x, -2, 2);
+        kit.uniform(rng, res, -3, 3);
+        kit.uniform(rng, post, 0, 2);
+        kit.uniform(rng, comb, 0, 0.5);
+        for (0..L) |tok| {
+            var used: [64]bool = @splat(false);
+            for (0..p.topk) |e| {
+                var id = rng.uintLessThan(usize, p.experts);
+                while (used[id]) id = (id + 1) % p.experts;
+                used[id] = true;
+                inds[tok * p.topk + e] = @floatFromInt(id);
+            }
+        }
+        switch (f) {
+            .random => {
+                try routed.random(rng, k.scratch());
+                if (sh_mx) |mx| mx.random(rng) else try sh_aff.?.random(rng, k.scratch());
+            },
+            .nonfinite => {
+                try routed.random(rng, k.scratch());
+                if (sh_mx) |mx| mx.random(rng) else try sh_aff.?.random(rng, k.scratch());
+                for (0..L * (p.topk + 1)) |slot| kit.uniform(rng, x[slot * K ..][0..@max(p.gs, p.sgs)], 0.1, 2);
+                const put = [_]f64{ nan, inf, -inf, inf };
+                for (0..@min(L, 2)) |tok| {
+                    for (put, 0..) |v, e| if (e < p.topk) {
+                        try routed.plant(@as(usize, @intFromFloat(inds[tok * p.topk + e])) * N + e, v, k.scratch());
+                    };
+                }
+                if (sh_mx) |mx| {
+                    mx.plantNaNScale(0);
+                    mx.plantNaNWeight(1);
+                    if (p.topk > 3 and L > 1) {
+                        mx.plantUnitPos(3);
+                        x[(1 * (p.topk + 1) + p.topk) * K] = -inf;
+                    }
+                } else if (p.topk > 3) {
+                    try sh_aff.?.plant(3, -inf, k.scratch());
+                }
+            },
+            .stress => {
+                const perm = try k.scratch().alloc(usize, K / 2);
+                defer k.scratch().free(perm);
+                mirroredX(rng, x[0..K], perm);
+                for (1..L * (p.topk + 1)) |e| @memcpy(x[e * K ..][0..K], x[0..K]);
+                try routed.mirrored(rng, perm, k.scratch());
+                if (sh_mx) |mx| try mx.mirrored(rng, perm, k.scratch()) else try sh_aff.?.mirrored(rng, perm, k.scratch());
+                @memset(post, 1);
+                @memset(comb, 0);
+            },
+        }
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * HC * s.n;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        const p = k.p;
+        const L = k.shape.rows;
+        const N = k.shape.n;
+        const K = k.shape.k;
+        const routed = Bank{ .w = k.in(1), .s = k.in(2), .b = k.in(3), .bits = p.bits, .gs = p.gs, .k = K };
+        const sh_aff = Bank{ .w = k.in(4), .s = k.in(5), .b = k.in(6), .bits = p.sbits, .gs = p.sgs, .k = K };
+        const sh_mx = MxBank{ .w = k.in(4), .s = k.in(5), .k = K };
+        const t = try k.scratch().alloc(f64, K);
+        defer k.scratch().free(t);
+        const flip = 0x1p-8 / spec.gamma(@floatFromInt(K), u);
+        var parts: [17]f64 = undefined;
+        for (0..L) |tok| {
+            const xoff = tok * (p.topk + 1) * K;
+            for (0..N) |d| {
+                var m: f64 = 0;
+                for (0..p.topk) |e| {
+                    const r = routed.dot(@as(usize, @intFromFloat(k.in(7)[tok * p.topk + e])) * N + d, k.in(0)[xoff + e * K ..][0..K], sum, t);
+                    parts[e] = bf(r[0]);
+                    m += r[1] + @abs(r[0]) * flip;
+                }
+                const s = if (p.smx) sh_mx.dot(d, k.in(0)[xoff + p.topk * K ..][0..K], sum, t) else sh_aff.dot(d, k.in(0)[xoff + p.topk * K ..][0..K], sum, t);
+                const tot = sum.of(parts[0..p.topk]);
+                const y = bf(tot + bf(s[0]));
+                m += s[1] + @abs(s[0]) * flip + (@abs(tot) + @abs(y)) * flip;
+                for (0..HC) |i| {
+                    var acc = k.in(9)[tok * HC + i] * y;
+                    var cm: f64 = 0;
+                    for (0..HC) |j| {
+                        const c = k.in(10)[(tok * HC + j) * HC + i];
+                        const rv = k.in(8)[(tok * HC + j) * N + d];
+                        acc += c * rv;
+                        cm += @abs(c * rv);
+                    }
+                    out[(tok * HC + i) * N + d] = acc;
+                    mag[(tok * HC + i) * N + d] = @abs(k.in(9)[tok * HC + i]) * m + cm;
+                }
+            }
+        }
+    }
+};
+
 // ── the GGUF decode MoE (`ffnDecodeGguf`): shapes (decode rows, outputs, K), TOPK slots over 8 experts ──
 
 /// A GGUF expert bank's stored bytes (one value a byte, as the rig binds uint8; split types packed as the loader packs
@@ -4416,6 +4797,8 @@ fn GgufMoe(comptime ty: gguf_quants.GgmlType) type {
     };
 }
 const dn_l = launch("dsv41_moe_dn", moe_dn_ins, &.{"out"}, v41.MOE_DN_SOURCE, v41.MOE_HEADER, 0, 928, false);
+const gu_sm_l = launch("dsv41_moe_gu_sm", moe_gu_ins, &.{"out"}, v41.MOE_GU_SM_SOURCE, v41.MOE_HEADER, 0, 512, false);
+const dn_sm_l = launch("dsv41_moe_dn_sm", moe_dn_ins, &.{"out"}, v41.MOE_DN_SM_SOURCE, v41.MOE_HEADER, 0, 576, false);
 const act_l = launch("dsv41_moe_act", &.{ "y", "wts", "lim" }, &.{"out"}, v41.MOE_ACT_SOURCE, "", 0, 1024, false);
 const combine_l = launch("dsv41_moe_combine", &.{ "dn", "inv", "sh" }, &.{"out"}, v41.MOE_COMBINE_SOURCE, "", 0, 1024, false);
 
@@ -4736,6 +5119,41 @@ pub fn register(set: *kc.Set) !void {
             .served = &.{ .{ .rows = TOPK, .n = 64, .k = INTER }, .{ .rows = 2, .n = 64, .k = 128 } },
         });
     }
+    inline for (.{
+        .{ 2, 64, true },
+        .{ 2, 128, true },
+        .{ 3, 64, true },
+        .{ 4, 32, false },
+        .{ 6, 64, false },
+        .{ 8, 64, false },
+    }) |cfg| {
+        const bits = cfg[0];
+        const gs = cfg[1];
+        const smx = cfg[2];
+        const tag = if (smx) "mxfp8" else "8-bit";
+        try kit.add(set, MoeGuSm, &gu_sm_l, .{ .bits = bits, .gs = gs, .smx = smx }, .{
+            .name = std.fmt.comptimePrint("dsv41 moe_gu_sm {d}-bit g{d} + {s} shared", .{ bits, gs, tag }),
+            .accum = .f32,
+            .depth = depthK,
+            .ops = 8,
+            .mids = 1,
+            .out = .bf16,
+            .tiles = .{ .{ .size = 6, .step = 1, .min = 2 }, .{ .size = 8, .step = 8, .min = 8 }, .{} },
+            .served = &.{ .{ .rows = 4, .n = 64, .k = DIM }, .{ .rows = 6, .n = 64, .k = 128 } },
+            .sums = .{ .f16 = 30, .bf16 = 30, .why = "a wrong sum's activation tends to 0, so a miss tops out near 1 / the bound" },
+            .known = swiglu_nan,
+        });
+        try kit.add(set, MoeDnSm, &dn_sm_l, .{ .bits = bits, .gs = gs, .smx = smx }, .{
+            .name = std.fmt.comptimePrint("dsv41 moe_dn_sm {d}-bit g{d} + {s} shared, hc expand", .{ bits, gs, tag }),
+            .accum = .f32,
+            .depth = depthK,
+            .ops = 4,
+            .mids = 1,
+            .out = .bf16,
+            .tiles = .{ .{ .size = 6, .step = 1, .min = 2 }, .{ .size = 8, .step = 8, .min = 8 }, .{} },
+            .served = &.{ .{ .rows = 4, .n = 64, .k = INTER }, .{ .rows = 6, .n = 64, .k = 128 } },
+        });
+    }
     // The GGUF decode MoE at the routed types whose blocks carry integer weights (the K-quants a 32-weight slice at a
     // time), beside 5- and 8-bit shared experts.
     inline for (.{ .{ gguf_quants.GgmlType.q8_0, 5, 32 }, .{ gguf_quants.GgmlType.q4_0, 8, 64 }, .{ gguf_quants.GgmlType.q2_k, 8, 64 }, .{ gguf_quants.GgmlType.q4_k, 8, 64 }, .{ gguf_quants.GgmlType.q5_k, 5, 32 }, .{ gguf_quants.GgmlType.q6_k, 8, 64 } }) |r| {
@@ -4837,6 +5255,8 @@ const Shell = struct {
         m.engram_kernel = try b("dsv41_engram", &v41.ENGRAM_INS, &.{"out"}, v41.ENGRAM_SOURCE, "");
         m.moe_gu_kernel = try b("dsv41_moe_gu", &v41.MOE_GU_INS, &.{"out"}, v41.MOE_GU_SOURCE, v41.MOE_HEADER);
         m.moe_dn_kernel = try b("dsv41_moe_dn", &v41.MOE_DN_INS, &.{"out"}, v41.MOE_DN_SOURCE, v41.MOE_HEADER);
+        m.moe_gu_sm_kernel = try b("dsv41_moe_gu_sm", &v41.MOE_GU_INS, &.{"out"}, v41.MOE_GU_SM_SOURCE, v41.MOE_HEADER);
+        m.moe_dn_sm_kernel = try b("dsv41_moe_dn_sm", &v41.MOE_DN_INS, &.{"out"}, v41.MOE_DN_SM_SOURCE, v41.MOE_HEADER);
         m.moe_act_kernel = try b("dsv41_moe_act", &v41.MOE_ACT_INS, &.{"out"}, v41.MOE_ACT_SOURCE, "");
         m.moe_combine_kernel = try b("dsv41_moe_combine", &v41.MOE_COMBINE_INS, &.{"out"}, v41.MOE_COMBINE_SOURCE, "");
         const use_nax = device.naxAvailable();
@@ -4847,6 +5267,8 @@ const Shell = struct {
     fn deinit(self: *Shell) void {
         const m = &self.m;
         if (m.idx_nax_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.moe_gu_sm_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.moe_dn_sm_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         for ([_]mlx.mlx_fast_metal_kernel{ m.attn_dec_kernel, m.attn_split_kernel, m.attn_merge_kernel, m.idx_score_kernel, m.idx_tile_kernel, m.gate_kernel, m.topk_kernel, m.dense_f32x_kernel, m.route_kernel, m.hc_mix_kernel, m.hc_norm_kernel, m.hc_stage_kernel, m.hc_stage_x_kernel, m.hc_split_kernel, m.rope_kernel, m.rope_tail_only_kernel, m.kv_row_kernel, m.engram_kernel, m.moe_gu_kernel, m.moe_dn_kernel, m.moe_act_kernel, m.moe_combine_kernel }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
     }
 };
@@ -5338,6 +5760,21 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
             try Expect.same(r.c, r.bytes, &.{try v41.moeKernel(&sc, m.moe_dn_kernel, r.c.args[0..11], &.{ 1, HC, 64 }, act, qp, sqp, 256, 64, TOPK)});
         }
     }
+    inline for (.{ .{ 2, true }, .{ 3, true }, .{ 4, false } }) |cfg| {
+        const bits = cfg[0];
+        const smx = cfg[1];
+        const qp: v41.QuantParams = .{ .bits = bits, .group_size = 64 };
+        const sqp: v41.QuantParams = if (smx) .{ .bits = 8, .group_size = 32, .mode = .mxfp8 } else .{ .bits = 8, .group_size = 64 };
+        const R = 4;
+        {
+            const r = try ours(MoeGuSm, a, &gu_sm_l, .{ .bits = bits, .smx = smx }, .{ .rows = R, .n = 64, .k = 256 });
+            try Expect.same(r.c, r.bytes, &.{try v41.moeSmKernel(&sc, m.moe_gu_sm_kernel.?, r.c.args[0..10], &.{ R * (TOPK + 1), 64 }, act, qp, sqp, 256, 64, TOPK, R)});
+        }
+        {
+            const r = try ours(MoeDnSm, a, &dn_sm_l, .{ .bits = bits, .smx = smx }, .{ .rows = R, .n = 64, .k = 256 });
+            try Expect.same(r.c, r.bytes, &.{try v41.moeSmKernel(&sc, m.moe_dn_sm_kernel.?, r.c.args[0..11], &.{ R, HC, 64 }, act, qp, sqp, 256, 64, TOPK, R)});
+        }
+    }
     inline for (.{ .{ gguf_quants.GgmlType.q8_0, 5, 32 }, .{ gguf_quants.GgmlType.q4_0, 8, 64 } }) |q| {
         const L = GgufMoe(q[0]);
         const sqp: v41.QuantParams = .{ .bits = q[1], .group_size = q[2] };
@@ -5375,6 +5812,30 @@ test "kernel contract dsv41: batched slot kernels pass gates 1-4" {
         if (std.mem.indexOf(u8, k.spec.name, "_slots") != null) try mine.append(a, k);
     }
     try std.testing.expectEqual(@as(usize, 3), mine.items.len);
+    var t: kc.gates.Tally = .{};
+    try kc.gates.runAll(a, mine.items, 0xc0de, &t);
+    try std.testing.expectEqual(mine.items.len, t.passed);
+    try std.testing.expectEqual(@as(usize, 0), t.problems());
+}
+
+test "kernel contract dsv41: moe_gu/dn and moe_sm kernels pass gates 1-4" {
+    if (!@import("builtin").os.tag.isDarwin() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try register(&set);
+    var mine: std.ArrayList(kc.gates.Kernel) = .empty;
+    defer mine.deinit(a);
+    for (set.kernels.items) |k| {
+        if (std.mem.indexOf(u8, k.spec.name, "moe_gu ") != null or
+            std.mem.indexOf(u8, k.spec.name, "moe_dn ") != null or
+            std.mem.indexOf(u8, k.spec.name, "moe_gu_sm ") != null or
+            std.mem.indexOf(u8, k.spec.name, "moe_dn_sm ") != null)
+        {
+            try mine.append(a, k);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 18), mine.items.len);
     var t: kc.gates.Tally = .{};
     try kc.gates.runAll(a, mine.items, 0xc0de, &t);
     try std.testing.expectEqual(mine.items.len, t.passed);

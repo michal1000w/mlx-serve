@@ -197,6 +197,8 @@ pub const Generator = struct {
     dspark_plain: u64 = 0,
     /// Rounds run as one slot of a DSpark group round (`spec/dspark_group.zig`), included in `dspark_attempted`.
     dspark_group_rounds: u64 = 0,
+    /// Async draft launched for the next DSpark round while the host streams the previous round's tokens.
+    dsv41_draft_ahead: ?dsv41_mod.DraftAhead = null,
 
     // ── Gemma 4 assistant drafter state ──
     // External drafter model (cross-attends into target's KV). When
@@ -627,6 +629,13 @@ pub const Generator = struct {
         return if (copy.len >= 2) copy else null;
     }
 
+    pub fn clearDsv41DraftAhead(self: *Generator) void {
+        if (self.dsv41_draft_ahead) |*da| {
+            da.deinit();
+            self.dsv41_draft_ahead = null;
+        }
+    }
+
     pub fn deinit(self: *Generator, allocator: std.mem.Allocator) void {
         // A GPU-arm PLE settle still owed dies with the slot's history (the finish settled it first when the cache kept it).
         self.xfm.discardDeferredPle(&self.ctx);
@@ -647,6 +656,7 @@ pub const Generator = struct {
             _ = mlx.mlx_array_free(self.pending_token);
             self.has_pending_token = false;
         }
+        self.clearDsv41DraftAhead();
         if (self.has_last_hidden) {
             _ = mlx.mlx_array_free(self.last_hidden);
             self.has_last_hidden = false;

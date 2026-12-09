@@ -44,6 +44,9 @@ const lane_qmm = @import("../../../../sdk/blocks/qmm/lane_qmm.zig");
 const ane_mod = @import("../../../../sdk/ane/offload.zig");
 const lilicorr_mod = @import("lilicorr.zig");
 const qmatmulBits = @import("../../../../sdk/blocks/linear/qmatmul.zig").qmatmulBits;
+const gguf = @import("../../../../sdk/quant/gguf/gguf.zig");
+const gguf_root = @import("../../../../sdk/quant/gguf/root.zig");
+const fp8_rows = @import("../../../../sdk/quant/fp8_rows.zig");
 
 const Weights = model_mod.Weights;
 const ModelConfig = model_mod.ModelConfig;
@@ -169,21 +172,53 @@ const dflash_contract = @import("../../../../sdk/spec/dflash_contract.zig");
 const Contract = dflash_contract.Contract;
 const dflashContractObject = dflash_contract.object;
 
+fn isGgufPath(path: []const u8) bool {
+    return std.mem.endsWith(u8, path, ".gguf");
+}
+
+fn probeIsDflashGguf(allocator: std.mem.Allocator, path: []const u8) bool {
+    var f = gguf.File.open(allocator, path) catch return false;
+    defer f.deinit();
+    const arch = f.getString("general.architecture") orelse return false;
+    if (!std.mem.eql(u8, arch, "dflash")) return false;
+    return f.getInt("dflash.block_size") != null and
+        f.getInt("tokenizer.ggml.mask_token_id") != null and
+        f.getArray("dflash.target_layers") != null;
+}
+
+/// Effective default quantization width for a parsed DFlash config: large DFlash2 sidecars (hidden >= 4096)
+/// quantize to 4-bit to halve per-round draft reads when the platform default is 8-bit.
+fn defaultQuantBitsForCfg(cfg: *const DflashConfig, nax: bool) u32 {
+    const base = defaultQuantBits(nax);
+    if (base == DEFAULT_QUANT_BITS and cfg.isDflash2() and cfg.hidden_size >= 4096) return 4;
+    return base;
+}
+
 /// The width a DFlash sidecar at `dir` is quantized to at load: 0 when it is
 /// not one, ships packed already (`quantization` in its config) or loads dense.
 pub fn sidecarQuantBits(io: std.Io, allocator: std.mem.Allocator, dir: []const u8) u32 {
+    const nax = transformer_mod.verifyQmmNaxAvailable();
+    if (isGgufPath(dir)) {
+        var f = gguf.File.open(allocator, dir) catch return 0;
+        defer f.deinit();
+        var cfg = parseConfigFromGguf(allocator, &f) catch return 0;
+        defer cfg.deinit(allocator);
+        return defaultQuantBitsForCfg(&cfg, nax);
+    }
     const content = readConfigFile(io, allocator, dir) catch return 0;
     defer allocator.free(content);
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, content, .{}) catch return 0;
     defer parsed.deinit();
     if (parsed.value != .object or !isDflashConfigJson(parsed.value.object)) return 0;
-    return if (parsed.value.object.get("quantization") != null) 0 else defaultQuantBits(transformer_mod.verifyQmmNaxAvailable());
+    if (parsed.value.object.get("quantization") != null) return 0;
+    var cfg = parseConfigFromJson(allocator, content) catch return defaultQuantBits(nax);
+    defer cfg.deinit(allocator);
+    return defaultQuantBitsForCfg(&cfg, nax);
 }
 
-/// Read `<dir>/config.json` and answer whether it declares DFlash. Any
-/// read/parse failure is a quiet false — the caller falls through to the
-/// gemma drafter loader, whose own errors are the user-facing ones.
+/// Read `<dir>/config.json` (or a `.gguf` DFlash2 file's metadata) and answer whether it declares DFlash.
 pub fn probeIsDflash(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) bool {
+    if (isGgufPath(model_dir)) return probeIsDflashGguf(allocator, model_dir);
     const content = readConfigFile(io, allocator, model_dir) catch return false;
     defer allocator.free(content);
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, content, .{}) catch return false;
@@ -249,9 +284,206 @@ fn servesAsDrafter(io: std.Io, allocator: std.mem.Allocator, dir: []const u8) bo
 }
 
 pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !DflashConfig {
+    if (isGgufPath(model_dir)) {
+        var f = try gguf.File.open(allocator, model_dir);
+        defer f.deinit();
+        return parseConfigFromGguf(allocator, &f);
+    }
     const content = try readConfigFile(io, allocator, model_dir);
     defer allocator.free(content);
     return parseConfigFromJson(allocator, content);
+}
+
+fn ggufU32(f: *const gguf.File, key: []const u8) !u32 {
+    const v = f.getInt(key) orelse return error.IncompleteDflashConfig;
+    return std.math.cast(u32, v) orelse error.InvalidDflashConfigValue;
+}
+
+fn ggufOptU32(f: *const gguf.File, key: []const u8, default: u32) !u32 {
+    const v = f.getInt(key) orelse return default;
+    return std.math.cast(u32, v) orelse error.InvalidDflashConfigValue;
+}
+
+fn ggufArrayU32(arr: gguf.Array, i: usize) !u32 {
+    return switch (arr.elem_type) {
+        .u8 => arr.bytes[i],
+        .i8 => std.math.cast(u32, @as(i8, @bitCast(arr.bytes[i]))) orelse error.InvalidDflashConfigValue,
+        .u16 => std.mem.readInt(u16, arr.bytes[i * 2 ..][0..2], .little),
+        .i16 => std.math.cast(u32, std.mem.readInt(i16, arr.bytes[i * 2 ..][0..2], .little)) orelse error.InvalidDflashConfigValue,
+        .u32 => std.mem.readInt(u32, arr.bytes[i * 4 ..][0..4], .little),
+        .i32 => std.math.cast(u32, std.mem.readInt(i32, arr.bytes[i * 4 ..][0..4], .little)) orelse error.InvalidDflashConfigValue,
+        .u64 => std.math.cast(u32, std.mem.readInt(u64, arr.bytes[i * 8 ..][0..8], .little)) orelse error.InvalidDflashConfigValue,
+        .i64 => std.math.cast(u32, std.mem.readInt(i64, arr.bytes[i * 8 ..][0..8], .little)) orelse error.InvalidDflashConfigValue,
+        else => error.InvalidDflashConfigValue,
+    };
+}
+
+pub fn parseConfigFromGguf(allocator: std.mem.Allocator, f: *const gguf.File) !DflashConfig {
+    const arch = f.getString("general.architecture") orelse return error.NotDflashConfig;
+    if (!std.mem.eql(u8, arch, "dflash")) return error.NotDflashConfig;
+    const block_size = try ggufU32(f, "dflash.block_size");
+    if (block_size < 2) return error.InvalidDflashBlockSize;
+    const mask_token_id = try ggufU32(f, "tokenizer.ggml.mask_token_id");
+    const tl = f.getArray("dflash.target_layers") orelse return error.IncompleteDflashConfig;
+    if (tl.len == 0) return error.EmptyTargetLayers;
+    const target_layer_ids = try allocator.alloc(u32, tl.len);
+    errdefer allocator.free(target_layer_ids);
+    for (0..tl.len) |i| {
+        target_layer_ids[i] = try ggufArrayU32(tl, i);
+        if (i > 0 and target_layer_ids[i] <= target_layer_ids[i - 1]) return error.InvalidDflashTargetLayers;
+    }
+
+    const hidden_size = try ggufU32(f, "dflash.embedding_length");
+    const num_layers = try ggufU32(f, "dflash.block_count");
+    const n_heads = try ggufU32(f, "dflash.attention.head_count");
+    const kv_heads = try ggufOptU32(f, "dflash.attention.head_count_kv", n_heads);
+    const head_dim = try ggufU32(f, "dflash.attention.key_length");
+    const intermediate = try ggufU32(f, "dflash.feed_forward_length");
+    if (hidden_size == 0 or num_layers == 0 or n_heads == 0 or kv_heads == 0 or head_dim == 0 or intermediate == 0)
+        return error.InvalidDflashConfigValue;
+    const eps: f32 = @floatCast(f.getFloat("dflash.attention.layer_norm_rms_epsilon") orelse return error.IncompleteDflashConfig);
+    const rope_theta: f32 = @floatCast(f.getFloat("dflash.rope.freq_base") orelse 10000.0);
+    if (!std.math.isFinite(eps) or eps <= 0 or !std.math.isFinite(rope_theta) or rope_theta <= 0)
+        return error.InvalidDflashConfigValue;
+    const is_causal = f.getBool("dflash.attention.causal") orelse false;
+    const sliding = try ggufOptU32(f, "dflash.attention.sliding_window", 0);
+    const selector_rank = try ggufOptU32(f, "dflash.selector_rank", 0);
+    const selector_top_k = try ggufOptU32(f, "dflash.selector_top_k", 0);
+    if ((selector_rank > 0) != (selector_top_k > 1)) return error.InvalidDflashConfigValue;
+    const conv_kernel_size = try ggufOptU32(f, "dflash.conv_kernel_size", 0);
+    const conv_group_size = try ggufOptU32(f, "dflash.conv_group_size", 0);
+    if ((conv_kernel_size > 0) != (conv_group_size > 0)) return error.InvalidDflashConfigValue;
+    if (conv_group_size > 0 and hidden_size % conv_group_size != 0) return error.InvalidDflashConfigValue;
+
+    const layer_types = try allocator.alloc(LayerType, num_layers);
+    errdefer allocator.free(layer_types);
+    if (f.getArray("dflash.attention.sliding_window_pattern")) |pat| {
+        if (pat.elem_type != .bool) return error.InvalidDflashConfigValue;
+        if (pat.len != num_layers) return error.LayerTypesLengthMismatch;
+        for (0..num_layers) |i| {
+            layer_types[i] = if (pat.boolean(i)) .sliding_attention else .full_attention;
+            if (layer_types[i] == .sliding_attention and sliding == 0) return error.IncompleteDflashConfig;
+        }
+    } else {
+        @memset(layer_types, if (sliding > 0) .sliding_attention else .full_attention);
+    }
+
+    return DflashConfig{
+        .hidden_size = hidden_size,
+        .num_hidden_layers = num_layers,
+        .num_attention_heads = n_heads,
+        .num_key_value_heads = kv_heads,
+        .head_dim = head_dim,
+        .intermediate_size = intermediate,
+        .rms_norm_eps = eps,
+        .rope_theta = rope_theta,
+        .sliding_window = sliding,
+        .layer_types = layer_types,
+        .block_size = block_size,
+        .mask_token_id = mask_token_id,
+        .target_layer_ids = target_layer_ids,
+        .selector_rank = selector_rank,
+        .selector_top_k = selector_top_k,
+        .conv_kernel_size = conv_kernel_size,
+        .conv_group_size = conv_group_size,
+        .is_causal = is_causal,
+        .target_hidden_reduction = if (is_causal) .next_layer_mix else .none,
+    };
+}
+
+/// Map a DFlash2 GGUF tensor name (`blk.N.*`, `selector_*`, `enc.output_norm.weight`, ...) to the safetensors key
+/// layout `loadDflashQuant` expects. Returns null for unrecognized non-weight tensors.
+pub fn mapGgufTensorName(name: []const u8, buf: []u8) ?[]const u8 {
+    if (std.mem.eql(u8, name, "fc.weight")) return "fc.weight";
+    if (std.mem.eql(u8, name, "enc.output_norm.weight")) return "hidden_norm.weight";
+    if (std.mem.eql(u8, name, "output_norm.weight")) return "norm.weight";
+    if (std.mem.eql(u8, name, "selector_hidden.weight")) return "candidate_selector.hidden_projection.weight";
+    if (std.mem.eql(u8, name, "selector_predecessor.weight")) return "candidate_selector.predecessor_codebook.weight";
+    if (std.mem.eql(u8, name, "selector_successor.weight")) return "candidate_selector.successor_codebook.weight";
+    if (!std.mem.startsWith(u8, name, "blk.")) return null;
+    const rest = name["blk.".len..];
+    const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
+    const li = rest[0..dot];
+    const suf = rest[dot + 1 ..];
+    const mapped = if (std.mem.eql(u8, suf, "attn_norm.weight"))
+        "input_layernorm.weight"
+    else if (std.mem.eql(u8, suf, "ffn_norm.weight"))
+        "post_attention_layernorm.weight"
+    else if (std.mem.eql(u8, suf, "attn_q.weight"))
+        "self_attn.q_proj.weight"
+    else if (std.mem.eql(u8, suf, "attn_k.weight"))
+        "self_attn.k_proj.weight"
+    else if (std.mem.eql(u8, suf, "attn_v.weight"))
+        "self_attn.v_proj.weight"
+    else if (std.mem.eql(u8, suf, "attn_output.weight"))
+        "self_attn.o_proj.weight"
+    else if (std.mem.eql(u8, suf, "attn_q_norm.weight"))
+        "self_attn.q_norm.weight"
+    else if (std.mem.eql(u8, suf, "attn_k_norm.weight"))
+        "self_attn.k_norm.weight"
+    else if (std.mem.eql(u8, suf, "ffn_gate.weight"))
+        "mlp.gate_proj.weight"
+    else if (std.mem.eql(u8, suf, "ffn_up.weight"))
+        "mlp.up_proj.weight"
+    else if (std.mem.eql(u8, suf, "ffn_down.weight"))
+        "mlp.down_proj.weight"
+    else if (std.mem.eql(u8, suf, "attn_conv_base"))
+        "attention_conv.base_kernel"
+    else if (std.mem.eql(u8, suf, "attn_conv_proj.weight"))
+        "attention_conv.kernel_projection.weight"
+    else if (std.mem.eql(u8, suf, "ffn_conv_base"))
+        "mlp_conv.base_kernel"
+    else if (std.mem.eql(u8, suf, "ffn_conv_proj.weight"))
+        "mlp_conv.kernel_projection.weight"
+    else
+        return null;
+    return std.fmt.bufPrint(buf, "layers.{s}.{s}", .{ li, mapped }) catch null;
+}
+
+/// Load dense BF16/F16/F32 tensors from a DFlash2 GGUF into a `Weights` map (normalizing F32/F16 norms and
+/// `base_kernel` to BF16 so `dynConvFused` and the assistant forward match safetensors checkpoints).
+fn loadWeightsFromGguf(allocator: std.mem.Allocator, f: *const gguf.File, s: mlx.mlx_stream) !Weights {
+    var w = Weights.init(allocator);
+    errdefer w.deinit();
+    var key_buf: [256]u8 = undefined;
+    const eval_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(eval_vec);
+    var it = f.tensors.iterator();
+    while (it.next()) |e| {
+        const mapped = mapGgufTensorName(e.key_ptr.*, &key_buf) orelse continue;
+        const t = e.value_ptr.*;
+        if (t.n_dims == 0 or t.n_dims > 4) return error.InvalidDflashConfigValue;
+        var shape: [4]c_int = undefined;
+        for (0..t.n_dims) |d| shape[d] = std.math.cast(c_int, t.dims[t.n_dims - 1 - d]) orelse return error.InvalidDflashConfigValue;
+        const raw_dt: mlx.mlx_dtype = switch (t.ty) {
+            .bf16 => .bfloat16,
+            .f16 => .float16,
+            .f32 => .float32,
+            else => {
+                log.err("[dflash] GGUF tensor {s} has unsupported type {s}; dense bf16/f16/f32 required\n", .{ e.key_ptr.*, @tagName(t.ty) });
+                return error.UnsupportedDflashQuant;
+            },
+        };
+        const raw = mlx.mlx_array_new_data(t.data.ptr, &shape, @intCast(t.n_dims), raw_dt);
+        var arr: mlx.mlx_array = undefined;
+        if (raw_dt != .bfloat16) {
+            defer _ = mlx.mlx_array_free(raw);
+            arr = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(arr);
+            try mlx.check(mlx.mlx_astype(&arr, raw, .bfloat16, s));
+            _ = mlx.mlx_vector_array_append_value(eval_vec, arr);
+        } else {
+            arr = raw;
+        }
+        errdefer _ = mlx.mlx_array_free(arr);
+        const owned_key = try allocator.dupe(u8, mapped);
+        errdefer allocator.free(owned_key);
+        const gop = try w.map.getOrPut(owned_key);
+        if (gop.found_existing) return error.DuplicateDflashTensor;
+        gop.value_ptr.* = arr;
+    }
+    if (mlx.mlx_vector_array_size(eval_vec) > 0) try mlx.check(mlx.mlx_eval(eval_vec));
+    return w;
 }
 
 pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !DflashConfig {
@@ -998,6 +1230,21 @@ pub const DflashModel = struct {
     /// the trunk's embedding table, so hidden size and token ids must agree.
     /// An own head cannot remap a smaller draft vocabulary into the target's.
     pub fn bind(self: *DflashModel, target: *Transformer) !void {
+        const auto_bits: u32 = if (DEFAULT_DRAFT_HEAD_BITS != 0)
+            DEFAULT_DRAFT_HEAD_BITS
+        else if (self.selector != null and target.config.hidden_size >= 4096 and !transformer_mod.naxAvailable())
+            4
+        else
+            0;
+        try self.bindImpl(target, auto_bits, false);
+    }
+
+    /// `bind` with the draft-head width passed explicitly (0 = no draft head).
+    pub fn bindWithDraftBits(self: *DflashModel, target: *Transformer, bits: u32) !void {
+        try self.bindImpl(target, bits, true);
+    }
+
+    fn bindImpl(self: *DflashModel, target: *Transformer, draft_head_bits: u32, strict_head: bool) !void {
         if (self.config.hidden_size != target.config.hidden_size) {
             log.err("[dflash] hidden_size mismatch: assistant={d}, target={d}\n", .{
                 self.config.hidden_size, target.config.hidden_size,
@@ -1054,9 +1301,13 @@ pub const DflashModel = struct {
             return error.UnsupportedDflashCapture;
         }
         target.config.dflash_bound = true;
-        self.buildDraftHead(target, DEFAULT_DRAFT_HEAD_BITS) catch |err| {
-            log.warn("[dflash] draft lm_head build failed ({s}) — drafts use the trunk head\n", .{@errorName(err)});
-        };
+        if (strict_head) {
+            try self.buildDraftHead(target, draft_head_bits);
+        } else {
+            self.buildDraftHead(target, draft_head_bits) catch |err| {
+                log.warn("[dflash] draft lm_head build failed ({s}) — drafts use the trunk head\n", .{@errorName(err)});
+            };
+        }
         if (self.own_lm_head == null and self.selector != null and target.lm_head_s.ctx != null and target.rht == null and
             self.config.output_multiplier == 1.0 and self.config.logit_softcap <= 0 and transformer_mod.naxAvailable() and
             self.config.selector_top_k > 0 and self.config.selector_top_k <= 32)
@@ -1070,32 +1321,32 @@ pub const DflashModel = struct {
         }
     }
 
-    /// `bind` with the draft-head width passed explicitly (0 = no draft head).
-    pub fn bindWithDraftBits(self: *DflashModel, target: *Transformer, bits: u32) !void {
-        try self.bind(target);
-        if (self.draft_head) |*dh| {
-            dh.deinit();
+    /// Requantize the trunk lm_head down to `bits` for the draft projection
+    /// only. A quantized trunk head is re-encoded from its TRUE per-weight
+    /// params (a mixed checkpoint's head routinely differs from the trunk
+    /// global); a dense bf16 head is quantized outright. Never built when it
+    /// would not shrink the read or when the trunk head requires special
+    /// handling (Hadamard rotation, padded vocab, FP8 rows, or GGUF).
+    fn buildDraftHead(self: *DflashModel, target: *Transformer, bits: u32) !void {
+        if (self.draft_head) |*old| {
+            old.deinit();
             self.draft_head = null;
             self.draft_head_bits = 0;
             self.draft_head_group = 0;
         }
-        try self.buildDraftHead(target, bits);
-    }
-
-    /// Requantize the trunk lm_head down to `DEFAULT_DRAFT_HEAD_BITS` for the
-    /// draft projection only. A quantized trunk head is re-encoded from its
-    /// TRUE per-weight params (a mixed checkpoint's head routinely differs
-    /// from the trunk global); a dense bf16 head is quantized outright. Never
-    /// built when it would not shrink the read.
-    fn buildDraftHead(self: *DflashModel, target: *Transformer, bits: u32) !void {
         if (self.own_lm_head != null) return;
         if (bits == 0) {
             log.info("[dflash] draft lm_head: trunk head (no requantization)\n", .{});
             return;
         }
+        if (target.lm_head_w.ctx == null) return;
+        if (target.rht != null) return;
+        if (target.config.draftVocab() > 0) return;
         // A dense head has a NULL scales handle — every quant-param resolver
         // dereferences it, so the dense arm must be decided first.
         const dense_head = target.lm_head_s.ctx == null;
+        if (!dense_head and fp8_rows.isRowScaledFp8(target.lm_head_w, target.lm_head_s)) return;
+        if (!dense_head and gguf_root.kernels.infoOf(target.lm_head_w, target.lm_head_s) != null) return;
         const head_qp: transformer_mod.QuantParams = if (dense_head)
             .{ .bits = 0, .group_size = 0, .mode = .affine }
         else
@@ -1354,7 +1605,7 @@ pub fn loadDflash(
     s: mlx.mlx_stream,
     model_dir: []const u8,
 ) !DflashModel {
-    return loadDflashQuant(io, allocator, s, model_dir, defaultQuantBits(transformer_mod.verifyQmmNaxAvailable()));
+    return loadDflashImpl(io, allocator, s, model_dir, null);
 }
 
 /// `loadDflash` with the load-time quantization width passed explicitly
@@ -1367,15 +1618,40 @@ pub fn loadDflashQuant(
     model_dir: []const u8,
     bits: u32,
 ) !DflashModel {
-    var cfg = try parseConfig(io, allocator, model_dir);
+    return loadDflashImpl(io, allocator, s, model_dir, bits);
+}
+
+fn loadDflashImpl(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    s: mlx.mlx_stream,
+    model_dir: []const u8,
+    explicit_bits: ?u32,
+) !DflashModel {
+    const gguf_src = isGgufPath(model_dir);
+    var gguf_file: ?gguf.File = if (gguf_src) try gguf.File.open(allocator, model_dir) else null;
+    defer if (gguf_file) |*gf| gf.deinit();
+
+    var cfg = if (gguf_file) |*gf|
+        try parseConfigFromGguf(allocator, gf)
+    else
+        try parseConfig(io, allocator, model_dir);
     errdefer cfg.deinit(allocator);
 
-    var weights = try model_mod.loadWeights(io, allocator, model_dir);
+    var weights = if (gguf_file) |*gf|
+        try loadWeightsFromGguf(allocator, gf, s)
+    else
+        try model_mod.loadWeights(io, allocator, model_dir);
     defer weights.deinit();
+
+    const nax = transformer_mod.verifyQmmNaxAvailable();
+    const eff_bits: u32 = explicit_bits orelse defaultQuantBitsForCfg(&cfg, nax);
+    // Selector hidden_projection is tiny (~1M params); keep it at the base default when auto-quantizing large DFlash2 to 4-bit.
+    const sel_bits: u32 = explicit_bits orelse defaultQuantBits(nax);
 
     var own_lm_head: ?DflashLinear = null;
     errdefer if (own_lm_head) |*head| head.deinit();
-    if (cfg.has_own_lm_head) own_lm_head = try loadOwnHead(&weights, &cfg, bits, s);
+    if (cfg.has_own_lm_head) own_lm_head = try loadOwnHead(&weights, &cfg, eff_bits, s);
 
     const hidden = cfg.hidden_size;
     const q_out = cfg.num_attention_heads * cfg.head_dim;
@@ -1385,7 +1661,7 @@ pub fn loadDflashQuant(
     // `encoder.fc` + `encoder.output_norm_enc`, z-lab DFlash2 ships root
     // `fc` + `hidden_norm`. Same tensors, keyed on which one the file has.
     const zlab_names = weights.get("fc.weight") != null;
-    var fc = try loadLinear(&weights, if (zlab_names) "fc" else "encoder.fc", fc_in, bits, s);
+    var fc = try loadLinear(&weights, if (zlab_names) "fc" else "encoder.fc", fc_in, eff_bits, s);
     errdefer fc.deinit();
     const enc_norm = try ownWeight(&weights, if (zlab_names) "hidden_norm.weight" else "encoder.output_norm_enc.weight");
     errdefer _ = mlx.mlx_array_free(enc_norm);
@@ -1407,15 +1683,15 @@ pub fn loadDflashQuant(
             .layer_type = cfg.layer_types[li],
             .input_norm = try ownWeight(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.input_layernorm.weight", .{li})),
             .post_attn_norm = try ownWeight(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.post_attention_layernorm.weight", .{li})),
-            .q = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.q_proj", .{li}), hidden, bits, s),
+            .q = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.q_proj", .{li}), hidden, eff_bits, s),
             .q_norm = try ownWeight(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.q_norm.weight", .{li})),
-            .k = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.k_proj", .{li}), hidden, bits, s),
+            .k = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.k_proj", .{li}), hidden, eff_bits, s),
             .k_norm = try ownWeight(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.k_norm.weight", .{li})),
-            .v = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.v_proj", .{li}), hidden, bits, s),
-            .o = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.o_proj", .{li}), q_out, bits, s),
-            .gate = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp.gate_proj", .{li}), hidden, bits, s),
-            .up = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp.up_proj", .{li}), hidden, bits, s),
-            .down = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp.down_proj", .{li}), cfg.intermediate_size, bits, s),
+            .v = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.v_proj", .{li}), hidden, eff_bits, s),
+            .o = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.o_proj", .{li}), q_out, eff_bits, s),
+            .gate = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp.gate_proj", .{li}), hidden, eff_bits, s),
+            .up = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp.up_proj", .{li}), hidden, eff_bits, s),
+            .down = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp.down_proj", .{li}), cfg.intermediate_size, eff_bits, s),
         };
         layers_inited += 1;
         if (try DflashLinear.concatRows(&.{ &layers[li].q, &layers[li].k, &layers[li].v }, s)) |fused_qkv| {
@@ -1442,8 +1718,8 @@ pub fn loadDflashQuant(
             layers[li].up = try layers[li].gate_up.?.sliceRows(g_rows, g_rows + u_rows, s);
         }
         if (cfg.conv_kernel_size > 0) {
-            layers[li].attention_conv = try loadDynConv(&weights, li, "attention_conv", hidden, bits, s);
-            layers[li].mlp_conv = try loadDynConv(&weights, li, "mlp_conv", hidden, bits, s);
+            layers[li].attention_conv = try loadDynConv(&weights, li, "attention_conv", hidden, eff_bits, s);
+            layers[li].mlp_conv = try loadDynConv(&weights, li, "mlp_conv", hidden, eff_bits, s);
         }
         if (cfg.has_attn_sinks) {
             const sink = try ownWeight(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.attention_sink_bias", .{li}));
@@ -1466,7 +1742,7 @@ pub fn loadDflashQuant(
         errdefer _ = mlx.mlx_array_free(succ);
         try checkCodebook(pred, "predecessor", cfg.selector_rank);
         try checkCodebook(succ, "successor", cfg.selector_rank);
-        const hp = try loadLinear(&weights, "candidate_selector.hidden_projection", hidden, bits, s);
+        const hp = try loadLinear(&weights, "candidate_selector.hidden_projection", hidden, sel_bits, s);
         selector = .{ .pred_codebook = pred, .succ_codebook = succ, .hidden_projection = hp };
     }
 
@@ -1475,7 +1751,7 @@ pub fn loadDflashQuant(
     if (cfg.markov_rank > 0) {
         const w1 = try ownWeight(&weights, "markov_head.markov_w1.weight");
         errdefer _ = mlx.mlx_array_free(w1);
-        const w2 = try loadLinear(&weights, "markov_head.markov_w2", cfg.markov_rank, bits, s);
+        const w2 = try loadLinear(&weights, "markov_head.markov_w2", cfg.markov_rank, sel_bits, s);
         markov = .{ .w1 = w1, .w2 = w2 };
         // The confidence head trims the drafted block per request in the
         // reference's ragged-verify mode; we serve a STATIC block, so its
@@ -5447,4 +5723,261 @@ test "dflash: rerankSelectApply matches CPU selectPath when true top-K lies insi
     try mlx.check(mlx.mlx_array_eval(gpu));
     const got = mlx.mlx_array_data_int32(gpu).?[0..M];
     for (0..M) |t| try testing.expectEqual(@as(i32, @intCast(cpu.ids[t])), got[t]);
+}
+
+test "dflash2 gguf: tensor name mapping covers all DFlash2 GGUF weights and rejects unknown names" {
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("fc.weight", mapGgufTensorName("fc.weight", &buf).?);
+    try testing.expectEqualStrings("hidden_norm.weight", mapGgufTensorName("enc.output_norm.weight", &buf).?);
+    try testing.expectEqualStrings("norm.weight", mapGgufTensorName("output_norm.weight", &buf).?);
+    try testing.expectEqualStrings("candidate_selector.hidden_projection.weight", mapGgufTensorName("selector_hidden.weight", &buf).?);
+    try testing.expectEqualStrings("candidate_selector.predecessor_codebook.weight", mapGgufTensorName("selector_predecessor.weight", &buf).?);
+    try testing.expectEqualStrings("candidate_selector.successor_codebook.weight", mapGgufTensorName("selector_successor.weight", &buf).?);
+    try testing.expectEqualStrings("layers.3.input_layernorm.weight", mapGgufTensorName("blk.3.attn_norm.weight", &buf).?);
+    try testing.expectEqualStrings("layers.3.self_attn.q_proj.weight", mapGgufTensorName("blk.3.attn_q.weight", &buf).?);
+    try testing.expectEqualStrings("layers.3.self_attn.o_proj.weight", mapGgufTensorName("blk.3.attn_output.weight", &buf).?);
+    try testing.expectEqualStrings("layers.3.attention_conv.base_kernel", mapGgufTensorName("blk.3.attn_conv_base", &buf).?);
+    try testing.expectEqualStrings("layers.3.attention_conv.kernel_projection.weight", mapGgufTensorName("blk.3.attn_conv_proj.weight", &buf).?);
+    try testing.expectEqualStrings("layers.4.mlp_conv.base_kernel", mapGgufTensorName("blk.4.ffn_conv_base", &buf).?);
+    try testing.expectEqualStrings("layers.4.mlp_conv.kernel_projection.weight", mapGgufTensorName("blk.4.ffn_conv_proj.weight", &buf).?);
+    try testing.expect(mapGgufTensorName("unknown.tensor", &buf) == null);
+}
+
+const GgufBuilder = struct {
+    a: std.mem.Allocator,
+    kvs: std.ArrayList(u8) = .empty,
+    kv_count: u64 = 0,
+    tinfos: std.ArrayList(u8) = .empty,
+    tdata: std.ArrayList(u8) = .empty,
+    t_count: u64 = 0,
+
+    fn deinit(b: *GgufBuilder) void {
+        b.kvs.deinit(b.a);
+        b.tinfos.deinit(b.a);
+        b.tdata.deinit(b.a);
+    }
+
+    fn putInt(list: *std.ArrayList(u8), a: std.mem.Allocator, comptime T: type, v: T) !void {
+        var tmp: [@sizeOf(T)]u8 = undefined;
+        std.mem.writeInt(T, &tmp, v, .little);
+        try list.appendSlice(a, &tmp);
+    }
+
+    fn putStr(list: *std.ArrayList(u8), a: std.mem.Allocator, s: []const u8) !void {
+        try putInt(list, a, u64, s.len);
+        try list.appendSlice(a, s);
+    }
+
+    fn addStr(b: *GgufBuilder, k: []const u8, v: []const u8) !void {
+        try putStr(&b.kvs, b.a, k);
+        try putInt(&b.kvs, b.a, u32, 8); // string
+        try putStr(&b.kvs, b.a, v);
+        b.kv_count += 1;
+    }
+
+    fn addU32(b: *GgufBuilder, k: []const u8, v: u32) !void {
+        try putStr(&b.kvs, b.a, k);
+        try putInt(&b.kvs, b.a, u32, 4); // u32
+        try putInt(&b.kvs, b.a, u32, v);
+        b.kv_count += 1;
+    }
+
+    fn addF32(b: *GgufBuilder, k: []const u8, v: f32) !void {
+        try putStr(&b.kvs, b.a, k);
+        try putInt(&b.kvs, b.a, u32, 6); // f32
+        try putInt(&b.kvs, b.a, u32, @bitCast(v));
+        b.kv_count += 1;
+    }
+
+    fn addBool(b: *GgufBuilder, k: []const u8, v: bool) !void {
+        try putStr(&b.kvs, b.a, k);
+        try putInt(&b.kvs, b.a, u32, 7); // bool
+        try b.kvs.append(b.a, if (v) 1 else 0);
+        b.kv_count += 1;
+    }
+
+    fn addU32Array(b: *GgufBuilder, k: []const u8, vs: []const u32) !void {
+        try putStr(&b.kvs, b.a, k);
+        try putInt(&b.kvs, b.a, u32, 9); // array
+        try putInt(&b.kvs, b.a, u32, 4); // u32
+        try putInt(&b.kvs, b.a, u64, vs.len);
+        for (vs) |v| try putInt(&b.kvs, b.a, u32, v);
+        b.kv_count += 1;
+    }
+
+    fn addBoolArray(b: *GgufBuilder, k: []const u8, vs: []const bool) !void {
+        try putStr(&b.kvs, b.a, k);
+        try putInt(&b.kvs, b.a, u32, 9); // array
+        try putInt(&b.kvs, b.a, u32, 7); // bool
+        try putInt(&b.kvs, b.a, u64, vs.len);
+        for (vs) |v| try b.kvs.append(b.a, if (v) 1 else 0);
+        b.kv_count += 1;
+    }
+
+    fn addTensor(b: *GgufBuilder, name: []const u8, dims: []const u64, ggml_ty: u32, payload: []const u8) !void {
+        while (b.tdata.items.len % 32 != 0) try b.tdata.append(b.a, 0);
+        const off = b.tdata.items.len;
+        try b.tdata.appendSlice(b.a, payload);
+        try putStr(&b.tinfos, b.a, name);
+        try putInt(&b.tinfos, b.a, u32, @intCast(dims.len));
+        for (dims) |d| try putInt(&b.tinfos, b.a, u64, d);
+        try putInt(&b.tinfos, b.a, u32, ggml_ty);
+        try putInt(&b.tinfos, b.a, u64, off);
+        b.t_count += 1;
+    }
+
+    fn finish(b: *GgufBuilder) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(b.a);
+        try out.appendSlice(b.a, "GGUF");
+        try putInt(&out, b.a, u32, 3);
+        try putInt(&out, b.a, u64, b.t_count);
+        try putInt(&out, b.a, u64, b.kv_count);
+        try out.appendSlice(b.a, b.kvs.items);
+        try out.appendSlice(b.a, b.tinfos.items);
+        while (out.items.len % 32 != 0) try out.append(b.a, 0);
+        try out.appendSlice(b.a, b.tdata.items);
+        return out.toOwnedSlice(b.a);
+    }
+
+    fn addBaseDflashKvs(b: *GgufBuilder, target_layers: []const u32) !void {
+        try b.addStr("general.architecture", "dflash");
+        try b.addU32("dflash.block_size", 8);
+        try b.addU32("tokenizer.ggml.mask_token_id", 154820);
+        try b.addU32Array("dflash.target_layers", target_layers);
+        try b.addU32("dflash.embedding_length", 64);
+        try b.addU32("dflash.block_count", 2);
+        try b.addU32("dflash.attention.head_count", 4);
+        try b.addU32("dflash.attention.head_count_kv", 2);
+        try b.addU32("dflash.attention.key_length", 16);
+        try b.addU32("dflash.feed_forward_length", 128);
+        try b.addF32("dflash.attention.layer_norm_rms_epsilon", 1e-5);
+        try b.addF32("dflash.rope.freq_base", 1000000.0);
+    }
+};
+
+test "dflash2 gguf: parseConfigFromGguf validates causal, sliding pattern, and rejects malformed metadata" {
+    const a = testing.allocator;
+    // 1) Valid causal DFlash2 with sliding_window_pattern, selector, and dynamic conv.
+    {
+        var gb = GgufBuilder{ .a = a };
+        defer gb.deinit();
+        try gb.addBaseDflashKvs(&.{ 6, 15, 25 });
+        try gb.addBool("dflash.attention.causal", true);
+        try gb.addU32("dflash.attention.sliding_window", 128);
+        try gb.addBoolArray("dflash.attention.sliding_window_pattern", &.{ true, false });
+        try gb.addU32("dflash.selector_rank", 16);
+        try gb.addU32("dflash.selector_top_k", 8);
+        try gb.addU32("dflash.conv_kernel_size", 2);
+        try gb.addU32("dflash.conv_group_size", 16);
+        const bytes = try gb.finish();
+        defer a.free(bytes);
+        var gf = try gguf.File.parse(a, bytes);
+        defer gf.deinit();
+        var cfg = try parseConfigFromGguf(a, &gf);
+        defer cfg.deinit(a);
+        try testing.expectEqual(@as(u32, 8), cfg.block_size);
+        try testing.expect(cfg.is_causal);
+        try testing.expectEqual(TargetHiddenReduction.next_layer_mix, cfg.target_hidden_reduction);
+        try testing.expectEqualSlices(LayerType, &.{ .sliding_attention, .full_attention }, cfg.layer_types);
+        try testing.expectEqualSlices(u32, &.{ 6, 15, 25 }, cfg.target_layer_ids);
+        try testing.expect(cfg.isDflash2());
+    }
+    // 2) Wrong array elem_type for target_layers (bool array) -> error, no panic.
+    {
+        var gb = GgufBuilder{ .a = a };
+        defer gb.deinit();
+        try gb.addStr("general.architecture", "dflash");
+        try gb.addU32("dflash.block_size", 8);
+        try gb.addU32("tokenizer.ggml.mask_token_id", 10);
+        try gb.addBoolArray("dflash.target_layers", &.{ true, false });
+        const bytes = try gb.finish();
+        defer a.free(bytes);
+        var gf = try gguf.File.parse(a, bytes);
+        defer gf.deinit();
+        try testing.expectError(error.InvalidDflashConfigValue, parseConfigFromGguf(a, &gf));
+    }
+    // 3) Non-ascending target_layers -> error.InvalidDflashTargetLayers.
+    {
+        var gb = GgufBuilder{ .a = a };
+        defer gb.deinit();
+        try gb.addBaseDflashKvs(&.{ 15, 6 });
+        const bytes = try gb.finish();
+        defer a.free(bytes);
+        var gf = try gguf.File.parse(a, bytes);
+        defer gf.deinit();
+        try testing.expectError(error.InvalidDflashTargetLayers, parseConfigFromGguf(a, &gf));
+    }
+    // 4) Broken conv pair invariant (conv_kernel_size > 0, conv_group_size == 0) -> error.InvalidDflashConfigValue.
+    {
+        var gb = GgufBuilder{ .a = a };
+        defer gb.deinit();
+        try gb.addBaseDflashKvs(&.{ 6, 15 });
+        try gb.addU32("dflash.conv_kernel_size", 2);
+        const bytes = try gb.finish();
+        defer a.free(bytes);
+        var gf = try gguf.File.parse(a, bytes);
+        defer gf.deinit();
+        try testing.expectError(error.InvalidDflashConfigValue, parseConfigFromGguf(a, &gf));
+    }
+    // 5) Wrong elem_type for sliding_window_pattern (u32 array instead of bool) -> error.InvalidDflashConfigValue.
+    {
+        var gb = GgufBuilder{ .a = a };
+        defer gb.deinit();
+        try gb.addBaseDflashKvs(&.{ 6, 15 });
+        try gb.addU32("dflash.attention.sliding_window", 128);
+        try gb.addU32Array("dflash.attention.sliding_window_pattern", &.{ 1, 0 });
+        const bytes = try gb.finish();
+        defer a.free(bytes);
+        var gf = try gguf.File.parse(a, bytes);
+        defer gf.deinit();
+        try testing.expectError(error.InvalidDflashConfigValue, parseConfigFromGguf(a, &gf));
+    }
+}
+
+test "dflash2 gguf: loadWeightsFromGguf reverses 3D shapes, casts F32/F16 to BF16, and rejects unsupported types" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    // 1) Valid 1D F32 norm + 3D F32 base_kernel [H=4, K=2, P=2] -> [2, 2, 4] BF16 + 2D BF16 weight [4, 2] -> [2, 4].
+    {
+        var gb = GgufBuilder{ .a = a };
+        defer gb.deinit();
+        try gb.addBaseDflashKvs(&.{6});
+        var f32_norm: [4]f32 = .{ 1.0, 2.0, 3.0, 4.0 };
+        try gb.addTensor("output_norm.weight", &.{4}, 0, std.mem.asBytes(&f32_norm)); // ggml F32 = 0
+        var f32_conv: [16]f32 = undefined;
+        for (&f32_conv, 0..) |*v, i| v.* = @floatFromInt(i);
+        try gb.addTensor("blk.0.attn_conv_base", &.{ 4, 2, 2 }, 0, std.mem.asBytes(&f32_conv));
+        var bf_w: [8]u16 = @splat(0x3F80); // 1.0 in bf16
+        try gb.addTensor("fc.weight", &.{ 4, 2 }, 30, std.mem.asBytes(&bf_w)); // ggml BF16 = 30
+        const bytes = try gb.finish();
+        defer a.free(bytes);
+        var gf = try gguf.File.parse(a, bytes);
+        defer gf.deinit();
+        var w = try loadWeightsFromGguf(a, &gf, s);
+        defer w.deinit();
+        const norm = w.get("norm.weight").?;
+        try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(norm));
+        try testing.expectEqualSlices(c_int, &.{4}, mlx.getShape(norm));
+        const bk = w.get("layers.0.attention_conv.base_kernel").?;
+        try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(bk));
+        try testing.expectEqualSlices(c_int, &.{ 2, 2, 4 }, mlx.getShape(bk));
+        const fc = w.get("fc.weight").?;
+        try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(fc));
+        try testing.expectEqualSlices(c_int, &.{ 2, 4 }, mlx.getShape(fc));
+    }
+    // 2) Unsupported quantized tensor type (q4_0 = 2) -> error.UnsupportedDflashQuant.
+    {
+        var gb = GgufBuilder{ .a = a };
+        defer gb.deinit();
+        try gb.addBaseDflashKvs(&.{6});
+        const q4_bytes: [18]u8 = @splat(0);
+        try gb.addTensor("fc.weight", &.{32}, 2, &q4_bytes);
+        const bytes = try gb.finish();
+        defer a.free(bytes);
+        var gf = try gguf.File.parse(a, bytes);
+        defer gf.deinit();
+        try testing.expectError(error.UnsupportedDflashQuant, loadWeightsFromGguf(a, &gf, s));
+    }
 }

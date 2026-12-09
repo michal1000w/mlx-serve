@@ -41,7 +41,7 @@ Ling 3.0 (`plugins/bailing_hybrid`) run on the KDA-hybrid base, `sdk/bases/kda_h
   misses rewrite the slot rows the group's last layer reads).
 - Spec: `trunk_weight` (embedding table and head, both KDA hybrids); `SpecHooks.head` = `head.zig`, the `mtp.0` layer
   read with the trunk and made resident by `load`, its block over the head's one-layer cache at the cache's OWN length (`CacheOps.len`),
-  never the trunk position. DFlash: captures through `Forward.capture_layers`; the policy stays engine-side.
+  never the trunk position. DFlash: captures through `Forward.capture_layers`; `.gguf` DFlash2 drafters load natively onto MLX (3D `base_kernel` reversed and normalized to BF16 so `dynConvFused` engages), large DFlash2 sidecars (`hidden >= 4096`) and off-NAX draft-only LM heads quantize to 4-bit/gs64, and `Transformer.dflash_plain` seeds plain-step cost per model load.
 - Proof (`proof_test.zig`, tiny random pack at the release's DSA geometry, `fixture.zig`): every row's logits, both
   captured layers, every KDA state and verify capture bit-equal to the deleted legacy forward's tapes
   (`fixtures/*.tape`, same-device digests) over prefill, decodes, verify windows past the indexer budget, a later

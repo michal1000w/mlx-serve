@@ -584,6 +584,7 @@ pub fn dsparkCopyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv4
     if (longest == 0) return null;
     const n = sizedCopyLen(self, longest, found.?.suffix);
     if (n == 0) return null;
+    self.clearDsv41DraftAhead();
     const ids = try allocator.alloc(u32, n + 1);
     ids[0] = t1;
     @memcpy(ids[1..], found.?.draft[0..n]);
@@ -631,6 +632,7 @@ pub fn dsparkStep(self: *Generator, allocator: std.mem.Allocator, comptime mod: 
 
 /// A round the drafting backoff skipped: one tick of the serial pipeline. Consecutive ticks time the plain step.
 pub fn dsparkPlainPipelined(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
+    self.clearDsv41DraftAhead();
     const tok = (try self.next(allocator)) orelse return null;
     self.dspark_plain += 1;
     const pol = &self.dspark_pol.?;
@@ -646,7 +648,13 @@ pub fn dsparkPlainPipelined(self: *Generator, allocator: std.mem.Allocator) !?Dr
 /// A DSpark request's round policy: `plain` is the model's own `dspark_plain`, seeded from this machine's first
 /// steps (`PlainCost.seeded`).
 pub fn dsparkPolicy(plain: dflash_policy.PlainCost, pin_rows: u32) DflashPol {
-    return .{ .calib = .{ .head = true }, .plain = plain, .pin_rows = pin_rows };
+    return .{
+        .calib = .{ .head = true },
+        .plain = plain,
+        // Seed on the first un-overlapped draft only so overlapped draft-ahead collect times do not pull it down via @min.
+        .draft = .{ .ms = 0, .seed = 1, .replace_prior = true },
+        .pin_rows = pin_rows,
+    };
 }
 
 /// A plain step's cost, learned per model: the next request starts from it instead of the prior.
@@ -667,9 +675,23 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     const pol = &self.dspark_pol.?;
     const st = &mdl.dec_state.?;
     const t1 = self.next_token_id;
-    var d = try dsv41_mod.dsparkDraft(mdl, allocator, st, t1);
+    const draft_watch = io_util.Stopwatch.init(self.timer.io);
+    var d = blk: {
+        if (self.dsv41_draft_ahead) |*da| {
+            defer {
+                da.deinit();
+                self.dsv41_draft_ahead = null;
+            }
+            if (!self.dspark_stochastic and dsv41_mod.draftAheadFits(mdl, st, da, t1)) {
+                break :blk try dsv41_mod.dsparkDraftCollect(mdl, allocator, da);
+            }
+        }
+        break :blk try dsv41_mod.dsparkDraft(mdl, allocator, st, t1);
+    };
     defer d.deinit(allocator);
-    d.len = if (pol.pin_rows > 0) @min(d.len, pol.pin_rows - 1) else dsparkVerifyDrafts(d.confidence[0..d.len], &pol.calib, pol.plain.ms);
+    const draft_ms = if (mdl.ds_draft_ns > 0) @as(f32, @floatFromInt(mdl.ds_draft_ns)) / @as(f32, std.time.ns_per_ms) else msSince(&draft_watch);
+    pol.draft.sample(draft_ms);
+    d.len = if (pol.pin_rows > 0) @min(d.len, pol.pin_rows - 1) else dsparkVerifyDraftsWith(d.confidence[0..d.len], &pol.calib, pol.plain.ms, pol.draft.ms);
     // An exact verify stays within the decode-width rows (`maxVerifyDrafts`; the block itself otherwise).
     d.len = @min(d.len, dsv41_mod.maxVerifyDrafts(mdl));
     const cap = capAcceptedForTokenBudget(std.math.maxInt(u32), self.completion_tokens, self.max_tokens);
@@ -678,15 +700,25 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
         try self.dsparkStochasticRound(allocator, dsv41_mod, mdl, t1, cap, &d, .model)
     else
         try dsv41_mod.dsparkRoundWith(mdl, allocator, st, t1, &d, cap);
-    const verify_ms = msSince(&verify_watch);
-    if (d.len == 0) samplePlainMs(self, verify_ms);
+    if (d.len == 0) samplePlainMs(self, msSince(&verify_watch));
     for (d.confidence[0..d.len], 0..) |c, k| {
         if (k > round.accepted) break;
         pol.calib.observe(sigmoid(c), k < round.accepted);
     }
     self.dspark_stats.record(@intCast(d.len), round.accepted);
     pol.drafting.record(@as(f32, @floatFromInt(round.tokens.len)) * pol.plain.ms, msSince(&watch));
-    return self.commitDsparkRound(allocator, round, st.n);
+    const next_t1 = round.next_token;
+    const more_tokens = self.completion_tokens + @as(u32, @intCast(round.tokens.len)) < self.max_tokens;
+    const res = try self.commitDsparkRound(allocator, round, st.n);
+    // Launch the next round's draft asynchronously while the host streams tokens and runs stop/bookkeeping checks.
+    const next_is_eos = for (self.eos_token_ids) |id| {
+        if (id == next_t1) break true;
+    } else false;
+    if (more_tokens and !self.done and !next_is_eos and !self.dspark_stochastic and pol.drafting.owed == 0 and dsv41_mod.draftAheadOk(mdl)) {
+        dsv41_mod.engramEarly(mdl, st, next_t1);
+        self.dsv41_draft_ahead = dsv41_mod.dsparkDraftLaunch(mdl, allocator, st, next_t1) catch null;
+    }
+    return res;
 }
 
 pub fn sigmoid(x: f32) f32 {
@@ -696,10 +728,18 @@ pub fn sigmoid(x: f32) f32 {
 /// Drafts a DSpark round verifies: the prefix whose calibrated acceptance (the confidence head's logits through
 /// `calib`) buys the most tokens per ms of verify, on the verify ladder scaled to this request's plain step.
 pub fn dsparkVerifyDrafts(conf_logits: []const f32, calib: *const dflash_policy.Calibration, plain_ms: f32) usize {
+    return dsparkVerifyDraftsWith(conf_logits, calib, plain_ms, 0);
+}
+
+/// `dsparkVerifyDrafts` accounting for the already-sunk `draft_ms` so usable drafts are not discarded for R=1.
+pub fn dsparkVerifyDraftsWith(conf_logits: []const f32, calib: *const dflash_policy.Calibration, plain_ms: f32, draft_ms: f32) usize {
     var p: [dflash_policy.MAX_DRAFTS]f32 = undefined;
     const n = @min(conf_logits.len, p.len);
     for (conf_logits[0..n], p[0..n]) |c, *o| o.* = calib.probability(sigmoid(c));
-    const costs = dflash_policy.priorCosts(plain_ms);
+    var costs = dflash_policy.priorCosts(plain_ms);
+    if (std.math.isFinite(draft_ms) and draft_ms > 0) for (1..costs.len) |r| {
+        costs[r] += draft_ms;
+    };
     return dflash_policy.chooseRows(p[0..n], &costs).rows - 1;
 }
 
@@ -1404,6 +1444,15 @@ test "dsparkVerifyDrafts: a sure head verifies the block, an unsure one t1 alone
     // A head that keeps claiming certainty the trunk rejects stops buying rows.
     for (0..40) |_| calib.observe(G.sigmoid(9), false);
     try testing.expectEqual(@as(usize, 0), G.dsparkVerifyDrafts(&.{ 9, 9, 9, 9, 9 }, &calib, 17.6));
+}
+
+test "dsparkVerifyDraftsWith: sunk draft_ms keeps moderate drafts that bare priorCosts discards" {
+    var calib = dflash_policy.Calibration{ .head = true };
+    // At confidence ~0.40, bare priorCosts (R=2 = 1.44x) picks R=1, whereas sunk draft_ms = 6ms makes R=2+ pay off.
+    const bare = dsparkVerifyDraftsWith(&.{ -0.4, 0.5, 0.5, 0.5, 0.5 }, &calib, 22.0, 0);
+    const sunk = dsparkVerifyDraftsWith(&.{ -0.4, 0.5, 0.5, 0.5, 0.5 }, &calib, 22.0, 6.0);
+    try testing.expectEqual(@as(usize, 0), bare);
+    try testing.expect(sunk >= 1);
 }
 
 test "dspark drafting backoff: prose rounds that lose to the plain step are skipped, copy-like rounds are not" {

@@ -166,6 +166,7 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     // The round policy: a plain tick runs on the serial pipeline; every other round starts from the drained state.
     var policy_draft = true;
     if (self.dflash_pol) |*pol| {
+        pol.plain = self.xfm.dflash_plain;
         policy_draft = pol.drafting.shouldDraft();
         if (!policy_draft and self.dflashCanPipeline()) return try self.dflashPlainPipelined(allocator);
         pol.plain_watch = null;
@@ -237,6 +238,12 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     if (m_draft == 0 or (model.lilicorr != null and dctx.anchor.ctx == null))
         return try self.dflashPlainRound(allocator, t1, serial, stochastic);
     if (self.dflash_pol != null) if (try self.dflashCopyRound(allocator, t1, anchor_pos, kv_step_snap, serial, stochastic, tracing, &ph, dflash_kv_watch)) |res| return res;
+    // Measure two plain steps on the first non-copy request of a load (tick 1 drains prefill; tick 2 captures the
+    // stall-free plain period via @min) before Drafting judges rounds against the cross-machine prior.
+    if (self.dflash_pol) |*pol| {
+        if (pol.plain.seed > 1 and pol.pin_rows == 0)
+            return try self.dflashPlainRound(allocator, t1, serial, stochastic);
+    }
     // DFlash2 path selector: when the sidecar ships one, drafts come from
     // the pairwise-scored path trace instead of per-position argmax /
     // block sampling. Greedy requests keep the byte-equality bar (a
@@ -1035,6 +1042,7 @@ pub const DFLASH_PENDING_MAX: u32 = 32;
 /// A plain DFlash round: t1 through the trunk alone, the verify forward at one row. Its captures
 /// are parked in `dflash_pending` and join the assistant context with the next drafted round's append.
 pub fn dflashPlainRound(self: *Generator, allocator: std.mem.Allocator, t1: u32, serial: bool, stochastic: bool) !DrafterStepResult {
+    const plain_watch = io_util.Stopwatch.init(self.timer.io);
     const xfm = self.xfm;
     const s = xfm.s;
     const model = self.dflash.?;
@@ -1080,6 +1088,7 @@ pub fn dflashPlainRound(self: *Generator, allocator: std.mem.Allocator, t1: u32,
     if (serial) self.sampling.draw = self.generated_ids.items.len + 2;
 
     try self.dflashPark(allocator, caps, 1);
+    sampleDflashPlainMs(self, @as(f32, @floatFromInt(plain_watch.read())) / @as(f32, std.time.ns_per_ms));
 
     const tokens = try allocator.alloc(u32, 1);
     errdefer allocator.free(tokens);
@@ -1143,9 +1152,14 @@ pub fn dflashPlainPipelined(self: *Generator, allocator: std.mem.Allocator) !?Dr
     self.dflash_stats.record(0, 0);
     // Consecutive pipelined ticks are the machine's plain period; the first of a stretch has no predecessor.
     const pol = &self.dflash_pol.?;
-    if (pol.plain_watch) |*w| pol.plain.sample(@as(f32, @floatFromInt(w.read())) / @as(f32, std.time.ns_per_ms));
+    if (pol.plain_watch) |*w| sampleDflashPlainMs(self, @as(f32, @floatFromInt(w.read())) / @as(f32, std.time.ns_per_ms));
     pol.plain_watch = io_util.Stopwatch.init(self.timer.io);
     return DrafterStepResult{ .tokens = tokens, .accepted_tokens = 0 };
+}
+
+fn sampleDflashPlainMs(self: *Generator, ms: f32) void {
+    self.xfm.dflash_plain.sample(ms);
+    if (self.dflash_pol) |*pol| pol.plain = self.xfm.dflash_plain;
 }
 
 /// Evaluate a forward's taps (they are no dependency of its logits) and park them.
@@ -1898,4 +1912,35 @@ test "dflash: pre-append plus truncate rollback leaves assistant cache bit-ident
     const ap = mlx.mlx_array_data_float32(a32).?[0..n_el];
     const bp = mlx.mlx_array_data_float32(b32).?[0..n_el];
     for (ap, bp) |av, bv| try testing.expectEqual(bv, av);
+}
+
+test "Transformer.dflash_plain starts seeded and sampleDflashPlainMs shares learned plain cost" {
+    const info = @typeInfo(Transformer).@"struct";
+    const i = comptime for (info.field_names, 0..) |name, k| {
+        if (std.mem.eql(u8, name, "dflash_plain")) break k;
+    } else unreachable;
+    const plain = comptime info.field_attrs[i].defaultValue(dflash_policy.PlainCost).?;
+    try testing.expectEqual(dflash_policy.PlainCost.seeded.seed, plain.seed);
+    try testing.expect(plain.replace_prior);
+
+    var xfm: Transformer = undefined;
+    xfm.dflash_plain = dflash_policy.PlainCost.seeded;
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.dflash_pol = .{ .plain = xfm.dflash_plain };
+
+    // First sample replaces the prior (seed 3 -> 2); second and third keep the stall-free min (2 -> 1 -> 0).
+    sampleDflashPlainMs(&gen, 32.0);
+    try testing.expectEqual(@as(f32, 32.0), xfm.dflash_plain.ms);
+    try testing.expectEqual(@as(f32, 32.0), gen.dflash_pol.?.plain.ms);
+    try testing.expectEqual(@as(u8, 2), xfm.dflash_plain.seed);
+
+    sampleDflashPlainMs(&gen, 26.0);
+    try testing.expectEqual(@as(f32, 26.0), xfm.dflash_plain.ms);
+    try testing.expectEqual(@as(f32, 26.0), gen.dflash_pol.?.plain.ms);
+    try testing.expectEqual(@as(u8, 1), xfm.dflash_plain.seed);
+
+    sampleDflashPlainMs(&gen, 28.0);
+    try testing.expectEqual(@as(f32, 26.0), xfm.dflash_plain.ms);
+    try testing.expectEqual(@as(u8, 0), xfm.dflash_plain.seed);
 }

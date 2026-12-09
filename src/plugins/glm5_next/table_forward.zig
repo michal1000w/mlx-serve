@@ -119,6 +119,12 @@ pub fn hidden(m: *Model, st: *const Step, token_ids: Array) !Array {
             const vec = mlx.mlx_vector_array_new_data(&[_]Array{stream}, 1);
             defer _ = mlx.mlx_vector_array_free(vec);
             try mlx.check(mlx.mlx_async_eval(vec));
+        } else if (!st.batched and st.eval_every == 0 and li + 1 < n_layers and (li + 1) % 4 == 0) {
+            // Overlap CPU graph build of subsequent layers with GPU execution on decode and short verify.
+            const anchor = if (deferred) |*df| df.y else stream;
+            const vec = mlx.mlx_vector_array_new_data(&[_]Array{anchor}, 1);
+            defer _ = mlx.mlx_vector_array_free(vec);
+            try mlx.check(mlx.mlx_async_eval(vec));
         }
     }
     if (deferred) |*df| {

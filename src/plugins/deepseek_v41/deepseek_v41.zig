@@ -463,6 +463,8 @@ pub const Dsv41Model = struct {
     /// the embedding rows read from the pack at each lookup (`embed` unset).
     embed_tab: ?ep.Table = null,
     head: Lin,
+    /// Draft-only 4-bit g64 LM head (used by DSpark drafts when `!keep_logits`; trunk verify keeps `head`).
+    draft_head: Lin = .{ .w = none },
     norm: A,
     /// The trunk, then the DSpark stages.
     layers: []Layer,
@@ -534,6 +536,8 @@ pub const Dsv41Model = struct {
     engram_kernel: mlx.mlx_fast_metal_kernel,
     moe_gu_kernel: mlx.mlx_fast_metal_kernel,
     moe_dn_kernel: mlx.mlx_fast_metal_kernel,
+    moe_gu_sm_kernel: ?mlx.mlx_fast_metal_kernel = null,
+    moe_dn_sm_kernel: ?mlx.mlx_fast_metal_kernel = null,
     moe_act_kernel: mlx.mlx_fast_metal_kernel,
     moe_combine_kernel: mlx.mlx_fast_metal_kernel,
     /// The fused decode kernels (`decode/`).
@@ -631,6 +635,8 @@ pub const Dsv41Model = struct {
         _ = mlx.mlx_fast_metal_kernel_free(self.hc_split_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.moe_gu_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.moe_dn_kernel);
+        if (self.moe_gu_sm_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (self.moe_dn_sm_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(self.moe_act_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.moe_combine_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.rope_kernel);
@@ -1111,20 +1117,29 @@ fn exactMxfp8(s: S, w: A) !?[2]A {
     return pair;
 }
 
-/// `l` (dense) as affine `bits` over groups of `gs`, the dense weight released.
-fn quantizeLin(m: *Dsv41Model, w: *Weights, l: Lin, bits: u32, gs: u32) !Lin {
+/// `l` (dense) as affine `bits` over groups of `gs`, keeping `l.w` intact.
+fn quantizeLinKeep(m: *Dsv41Model, l: Lin, bits: u32, gs: u32) !Lin {
     var qv = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(qv);
     try mlx.check(mlx.mlx_quantize(&qv, l.w, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(@intCast(bits)), "affine", none, m.s));
     var t: [3]A = undefined;
     for (&t, 0..) |*a, i| {
         var o = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_vector_array_get(&o, qv, i));
+        mlx.check(mlx.mlx_vector_array_get(&o, qv, i)) catch |e| {
+            _ = mlx.mlx_array_free(o);
+            return e;
+        };
         a.* = try m.own(o);
     }
     try evalAll(&t);
-    release(m, w, l.w);
     return .{ .w = t[0], .s = t[1], .b = t[2], .qp = .{ .bits = bits, .group_size = gs } };
+}
+
+/// `l` (dense) as affine `bits` over groups of `gs`, the dense weight released.
+fn quantizeLin(m: *Dsv41Model, w: *Weights, l: Lin, bits: u32, gs: u32) !Lin {
+    const out = try quantizeLinKeep(m, l, bits, gs);
+    release(m, w, l.w);
+    return out;
 }
 
 fn bankOf(l: Lin) Bank {
@@ -1731,12 +1746,14 @@ pub const MOE_HEADER = gather_qmv.GQMV_AFFINE_HEADER ++ mxfp8_qmv.HEADER ++ kern
 /// simdgroup. Each accumulator rounds to T where `gather_qmm` writes it, then
 /// `clampedSwiglu` times the slot's routing weight (1 for the shared) in f32.
 pub const MOE_GU_SOURCE = kernelSource("plugins/deepseek_v41/kernels/moe_gu.metal");
+pub const MOE_GU_SM_SOURCE = kernelSource("plugins/deepseek_v41/kernels/moe_gu_sm.metal");
 
 /// One token's routed down projections summed in f32 in slot order, plus the
 /// shared expert's (`withShared`), then the hc expand (`hcExpand`) into the
 /// new stream; RPS rows a simdgroup. Every rounding where the composed path
 /// takes it.
 pub const MOE_DN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/moe_dn.metal");
+pub const MOE_DN_SM_SOURCE = kernelSource("plugins/deepseek_v41/kernels/moe_dn_sm.metal");
 
 /// `MOE_GU_SOURCE` and `MOE_DN_SOURCE` with the routed rows in GGUF expert banks, decoded by the GGUF blocks' own
 /// decoders (`gguf_kernels.pluginKernel`, one build per type); every rounding where theirs takes it.
@@ -2011,6 +2028,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         .engram_kernel = try buildKernel("dsv41_engram", &ENGRAM_INS, &.{"out"}, ENGRAM_SOURCE, ""),
         .moe_gu_kernel = try buildKernel("dsv41_moe_gu", &MOE_GU_INS, &.{"out"}, MOE_GU_SOURCE, MOE_HEADER),
         .moe_dn_kernel = try buildKernel("dsv41_moe_dn", &MOE_DN_INS, &.{"out"}, MOE_DN_SOURCE, MOE_HEADER),
+        .moe_gu_sm_kernel = try buildKernel("dsv41_moe_gu_sm", &MOE_GU_INS, &.{"out"}, MOE_GU_SM_SOURCE, MOE_HEADER),
+        .moe_dn_sm_kernel = try buildKernel("dsv41_moe_dn_sm", &MOE_DN_INS, &.{"out"}, MOE_DN_SM_SOURCE, MOE_HEADER),
         .moe_act_kernel = try buildKernel("dsv41_moe_act", &MOE_ACT_INS, &.{"out"}, MOE_ACT_SOURCE, ""),
         .moe_combine_kernel = try buildKernel("dsv41_moe_combine", &MOE_COMBINE_INS, &.{"out"}, MOE_COMBINE_SOURCE, ""),
     };
@@ -2057,6 +2076,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         _ = mlx.mlx_fast_metal_kernel_free(m.engram_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_gu_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_dn_kernel);
+        if (m.moe_gu_sm_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.moe_dn_sm_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_act_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_combine_kernel);
     }
@@ -2084,6 +2105,10 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
             m.head = .{ .w = none };
         } else {
             if (m.head.s.ctx == null) {
+                if (opts.head_8bit and n_stages > 0 and opts.tp == null and !opts.streamed_experts and m.vocab >= 32768 and mlx.streamIsGpu(s)) {
+                    m.draft_head = try quantizeLinKeep(m, m.head, 4, 64);
+                    log.info("deepseek_v41: draft lm head quantized to 4-bit g64 (trunk verify keeps 8-bit)\n", .{});
+                }
                 if (opts.head_8bit) m.head = try quantizeLin(m, w, m.head, 8, 64);
                 log.info("deepseek_v41: lm head {s}\n", .{if (opts.head_8bit) "requantized to 8-bit (MLX_SERVE_DSV41_HEAD8=0 keeps it dense)" else "dense, as shipped"});
             }
@@ -3765,7 +3790,50 @@ pub fn attnDecode(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, q: A, win:
     return attnDecodeSplit(sc, m, ly, q, win, comp_rows, topk, p0, scale, attnSplits(m.cfg.sliding_window + K), inv);
 }
 
+const AttnPartials = struct { parts: [3]A, splits: c_int, meta: A };
+
+/// The decode attention split kernel's raw partials (`pacc` [L, H, S, D], `pm`/`pl` [L, H, S], all f32) for `splits`
+/// in 1..8, without running the merge kernel; consumed by either `attnMerge` or the fused `dkern.wo_a` kernel.
+fn attnDecodePartials(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, q: A, win: Ring, comp_rows: A, topk: A, p0: usize, scale: f32, splits: c_int) !AttnPartials {
+    const L = dim(q, 0);
+    const H = dim(q, 1);
+    const D = dim(q, 2);
+    const K = if (comp_rows.ctx != null) dim(topk, 1) else 0;
+    const meta = try attnMeta(sc, m, q, win, comp_rows, topk, p0);
+    const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32));
+    const comp = if (K > 0) try sc.astype(comp_rows, mlx.mlx_array_dtype(win.buf)) else win.buf;
+    const ids = if (K > 0) try sc.astype(topk, .int32) else meta;
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(H), splits, ci(D) }, 4, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(H), splits }, 3, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(H), splits }, 3, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(H * ATTN_DEC_NSG * 32), ci(L), splits));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ATTN_DEC_NSG * 32, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", ci(D)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSG", ATTN_DEC_NSG));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "S", splits));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "KT", mlx.mlx_array_dtype(win.buf)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OT", m.act));
+    const inputs = [_]A{ q, win.buf, comp, ids, ly.sink, meta, scal };
+    const iv = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, m.attn_split_kernel, iv, cfg, sc.s));
+    var parts: [3]A = undefined;
+    for (&parts, 0..) |*x, k| {
+        var o = mlx.mlx_array_new();
+        x.* = try sc.res(mlx.mlx_vector_array_get(&o, ov, k), &o);
+    }
+    return .{ .parts = parts, .splits = splits, .meta = meta };
+}
+
 pub fn attnDecodeSplit(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, q: A, win: Ring, comp_rows: A, topk: A, p0: usize, scale: f32, splits: c_int, inv: ?A) !A {
+    if (splits > 1) {
+        const p = try attnDecodePartials(sc, m, ly, q, win, comp_rows, topk, p0, scale, splits);
+        return attnMerge(sc, m, ly, p.parts, p.splits, p.meta, inv);
+    }
     const rd: c_int = if (inv != null) @intCast(m.cfg.dsv4_rope_head_dim) else 0;
     const periods = inv orelse try sc.zeros(&.{1}, .float32);
     const L = dim(q, 0);
@@ -3778,38 +3846,23 @@ pub fn attnDecodeSplit(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, q: A,
     const ids = if (K > 0) try sc.astype(topk, .int32) else meta;
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    if (splits == 1) {
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(H), ci(D) }, 3, m.act));
-    } else {
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(H), splits, ci(D) }, 4, .float32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(H), splits }, 3, .float32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(H), splits }, 3, .float32));
-    }
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(H * ATTN_DEC_NSG * 32), ci(L), splits));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(H), ci(D) }, 3, m.act));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(H * ATTN_DEC_NSG * 32), ci(L), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ATTN_DEC_NSG * 32, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", ci(D)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSG", ATTN_DEC_NSG));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "S", splits));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "S", 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "KT", mlx.mlx_array_dtype(win.buf)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OT", m.act));
-    if (splits == 1) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RD", rd));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RD", rd));
     const inputs = [_]A{ q, win.buf, comp, ids, ly.sink, meta, scal, periods };
-    const iv = mlx.mlx_vector_array_new_data(&inputs, if (splits == 1) inputs.len else inputs.len - 1);
+    const iv = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, if (splits == 1) m.attn_dec_kernel else m.attn_split_kernel, iv, cfg, sc.s));
-    if (splits == 1) {
-        var o = mlx.mlx_array_new();
-        return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
-    }
-    var parts: [3]A = undefined;
-    for (&parts, 0..) |*x, k| {
-        x.* = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_vector_array_get(x, ov, k));
-        _ = try sc.keep(x.*);
-    }
-    return attnMerge(sc, m, ly, parts, splits, meta, inv);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, m.attn_dec_kernel, iv, cfg, sc.s));
+    var o = mlx.mlx_array_new();
+    return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
 
 /// The decode attention kernels' meta: {p0, L, K, window, cap, n_comp}.
@@ -4206,23 +4259,26 @@ pub fn ffnDecode(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: 
         if (try dkern.moe_fp4.moeDown(sc, kf, ly, act, idx, x1, sp)) |y| return y;
     if (m.dec.moe_up) |ku| if (m.dec.moe_down) |kd| if (ly.experts.views) |v| if (try dkern.moe_up.moeUp(sc, m, ku, ly, h, idx, wts)) |act|
         if (try dkern.moe_down.moeDown(sc, kd, m.dec.moe_down_rb, &v[1], sdn, act, idx, x1, sp)) |y| return y;
-    if (dim(h, 0) != 1 or mlx.mlx_array_dtype(h) == .float32 or !mlx.streamIsGpu(sc.s)) return null;
-    for ([_]QuantParams{ gu.qp, dn.qp, sgu.qp, sdn.qp }, [_]A{ gu.b, dn.b, sgu.b, sdn.b }, 0..) |qp, b, i| {
-        if (i >= 2 and qp.mode == .mxfp8 and qp.bits == 8 and qp.group_size == 32) continue;
-        if (b.ctx == null or qp.mode != .affine) return null;
-        if (!(qp.bits == 2 or qp.bits == 3 or qp.bits == 4 or qp.bits == 8) or qp.group_size % (if (qp.bits == 3) 8 else 32 / qp.bits) != 0) return null;
-    }
+    const L = dim(h, 0);
+    if (L < 1 or L > dkern.max_rows or mlx.mlx_array_dtype(h) == .float32 or !mlx.streamIsGpu(sc.s)) return null;
+    if (L > 1 and (m.moe_gu_sm_kernel == null or m.moe_dn_sm_kernel == null)) return null;
+    if (!affineDots(gu.qp, gu.b) or !affineDots(dn.qp, dn.b) or !sharedDots(sgu) or !sharedDots(sdn.*)) return null;
     const k = dim(idx, 1);
     const d = dim(h, 1);
     const inter = @divExact(dim(gu.w, 1), 2);
     if (inter % moe_rps != 0 or d % moe_rps != 0) return null;
     const lim = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.dsv4_swiglu_limit}, &[_]c_int{1}, 1, .float32));
-    const flat = try sc.reshape(idx, &.{ci(k)});
+    const flat = try sc.reshape(idx, &.{ci(L * k)});
     const dt = mlx.mlx_array_dtype(h);
     const vgu, const vdn = ly.experts.views orelse .{ gu, dn.* };
     // mxfp8 has no biases: its scales fill the input the MX dot never reads.
     const sgb = if (sgu.b.ctx == null) sgu.s else sgu.b;
     const sdb = if (sdn.b.ctx == null) sdn.s else sdn.b;
+    if (L > 1 and inter % (moe_sm_nsg * moe_sm_rps) == 0 and d % (moe_sm_nsg * moe_sm_rps) == 0) {
+        const act = try moeSmKernel(sc, m.moe_gu_sm_kernel.?, &.{ h, vgu.w, vgu.s, vgu.b, sgu.w, sgu.s, sgb, flat, try sc.reshape(wts, &.{ci(L * k)}), lim }, &.{ ci(L * (k + 1)), ci(inter) }, dt, gu.qp, sgu.qp, d, inter, k, L);
+        return try moeSmKernel(sc, m.moe_dn_sm_kernel.?, &.{ act, vdn.w, vdn.s, vdn.b, sdn.w, sdn.s, sdb, flat, x1, sp.post, sp.comb }, mlx.getShape(x1), dt, dn.qp, sdn.qp, inter, d, k, L);
+    }
+    if (L > 1) return null;
     const act = try moeKernel(sc, m.moe_gu_kernel, &.{ h, vgu.w, vgu.s, vgu.b, sgu.w, sgu.s, sgb, flat, try sc.reshape(wts, &.{ci(k)}), lim }, &.{ ci(k + 1), ci(inter) }, dt, gu.qp, sgu.qp, d, inter, k);
     if (m.dec.moe_down) |kern| if (try dkern.moe_down.moeDown(sc, kern, m.dec.moe_down_rb, &vdn, sdn, try sc.reshape(act, &.{ 1, ci(k + 1), ci(inter) }), idx, x1, sp)) |y| return y;
     return try moeKernel(sc, m.moe_dn_kernel, &.{ act, vdn.w, vdn.s, vdn.b, sdn.w, sdn.s, sdb, flat, x1, sp.post, sp.comb }, mlx.getShape(x1), dt, dn.qp, sdn.qp, inter, d, k);
@@ -4240,17 +4296,22 @@ pub const MOE_DN_GGUF_INS = [_][*:0]const u8{ "x", "w", "sw", "sscales", "sbiase
 pub const gguf_gu_sg = 8;
 pub const gguf_dn_rb = 4;
 
-/// Whether `dsv41_dots` reads a shared linear: mxfp8 at group 32, or affine with biases at a width it unpacks.
-fn sharedDots(l: Lin) bool {
-    const qp = l.qp;
-    if (qp.mode == .mxfp8) return qp.bits == 8 and qp.group_size == 32;
+/// Whether `dsv41_dots` unpacks an affine linear/bank with biases at its bit width and group size.
+fn affineDots(qp: QuantParams, b: A) bool {
     const vpw: u32 = switch (qp.bits) {
         2, 4, 8 => 32 / qp.bits,
         3, 5 => 8,
         6 => 4,
         else => return false,
     };
-    return qp.mode == .affine and l.b.ctx != null and qp.group_size % vpw == 0;
+    return qp.mode == .affine and b.ctx != null and qp.group_size % vpw == 0;
+}
+
+/// Whether `dsv41_dots` reads a shared linear: mxfp8 at group 32, or affine with biases at a width it unpacks.
+fn sharedDots(l: Lin) bool {
+    const qp = l.qp;
+    if (qp.mode == .mxfp8) return qp.bits == 8 and qp.group_size == 32;
+    return affineDots(qp, l.b);
 }
 
 /// `ffnDecode` with GGUF routed banks over up to `region_rows` decode rows: gate and up of one ggml type, the
@@ -4333,6 +4394,38 @@ pub fn moeKernel(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, ins: []const A, sh
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
 
+pub const moe_sm_nsg = 2;
+pub const moe_sm_rps = 4;
+
+pub fn moeSmKernel(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, ins: []const A, shape: []const c_int, dt: mlx.mlx_dtype, qp: QuantParams, sqp: QuantParams, K: usize, N: usize, topk: usize, nrows: usize) !A {
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, shape.ptr, shape.len, dt));
+    const gu = shape.len == 2;
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32 * moe_sm_nsg, if (gu) ci(nrows * topk + 1) else ci(nrows), ci(N / (moe_sm_nsg * moe_sm_rps))));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32 * moe_sm_nsg, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSG", moe_sm_nsg));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RPS", moe_sm_rps));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", ci(K)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N", ci(N)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TOPK", ci(topk)));
+    if (gu) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NROWS", ci(nrows)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BITS", @intCast(qp.bits)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GS", @intCast(qp.group_size)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SBITS", @intCast(sqp.bits)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SGS", @intCast(sqp.group_size)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "SMX", sqp.mode == .mxfp8));
+    if (!gu) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HC", shape[1]));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    const iv = mlx.mlx_vector_array_new_data(ins.ptr, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, sc.s));
+    var o = mlx.mlx_array_new();
+    return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
+}
+
 pub fn routed(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, wts: A) !A {
     const L = dim(x, 0);
     if (L >= ROWS_SORTED_MIN) if (try routedRows(sc, m, &ly.experts, x, idx, wts)) |y| return y;
@@ -4349,8 +4442,17 @@ fn routedGather(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A
     const uidx = try sc.astype(idx, .uint32);
     const xe = try sc.reshape(x, &.{ ci(L), 1, 1, ci(d) });
     const one = L == 1 and m.lhs_gu.ctx != null and k == dim(m.lhs_gu, 1);
-    const gt, const up = try gateUp(sc, e, xe, if (one) m.lhs_gu else none, uidx, false); // [L, k, 1, inter] each
-    const act = try sc.astype(try sc.mul(try clampedSwiglu(sc, gt, up, limit), try sc.reshape(wts, &.{ ci(L), ci(k), 1, 1 })), m.act);
+    const act = if (e.gu != null and mlx.streamIsGpu(sc.s)) blk: {
+        const y = try gatherMm(sc, xe, &e.gu.?, if (one) m.lhs_gu else none, uidx, false); // [L, k, 1, 2 * inter]
+        const inter = dim(y, -1) / 2;
+        const n = L * k;
+        const lim = try sc.keep(mlx.mlx_array_new_data(&[_]f32{limit}, &[_]c_int{1}, 1, .float32));
+        const a = try flatKernel(sc, m.moe_act_kernel, &.{ try sc.reshape(y, &.{ ci(n), ci(2 * inter) }), try sc.reshape(wts, &.{ci(n)}), lim }, &.{ ci(L), ci(k), 1, ci(inter) }, m.act, n * inter, &.{.{ .name = "N", .v = ci(inter) }});
+        break :blk a;
+    } else blk: {
+        const gt, const up = try gateUp(sc, e, xe, if (one) m.lhs_gu else none, uidx, false); // [L, k, 1, inter] each
+        break :blk try sc.astype(try sc.mul(try clampedSwiglu(sc, gt, up, limit), try sc.reshape(wts, &.{ ci(L), ci(k), 1, 1 })), m.act);
+    };
     const dn = try gatherMm(sc, act, &e.down, if (one) m.lhs_dn else none, uidx, false); // [L, k, 1, d]
     return sc.sum(try sc.astype(try sc.reshape(dn, &.{ ci(L), ci(k), ci(d) }), .float32), 1, false);
 }
@@ -4443,9 +4545,17 @@ fn routedRows(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x: A, idx: A,
 
     const x2 = try sc.reshape(x, &.{ ci(L), ci(d) });
     if (fused_ok) {
-        const gb: rows_fused.Bank = if (e.gu) |*g| .{ .w = g.w, .s = g.s, .b = g.b, .bits = g.qp.bits, .gs = g.qp.group_size } else .{ .w = e.gate.w, .s = e.gate.s, .b = e.gate.b, .bits = e.gate.qp.bits, .gs = e.gate.qp.group_size };
-        const ub: rows_fused.Bank = if (e.gu) |*g| .{ .w = g.w, .s = g.s, .b = g.b, .bits = g.qp.bits, .gs = g.qp.group_size } else .{ .w = e.up.w, .s = e.up.s, .b = e.up.b, .bits = e.up.qp.bits, .gs = e.up.qp.group_size };
-        const db: rows_fused.Bank = .{ .w = e.down.w, .s = e.down.s, .b = e.down.b, .bits = e.down.qp.bits, .gs = e.down.qp.group_size };
+        const v_gu = if (e.views) |v| v[0] else Bank{ .w = none };
+        const v_dn = if (e.views) |v| v[1] else Bank{ .w = none };
+        const gb: rows_fused.Bank = if (e.gu) |*g|
+            .{ .w = g.w, .s = g.s, .b = g.b, .bits = g.qp.bits, .gs = g.qp.group_size, .v_w = v_gu.w, .v_s = v_gu.s, .v_b = v_gu.b }
+        else
+            .{ .w = e.gate.w, .s = e.gate.s, .b = e.gate.b, .bits = e.gate.qp.bits, .gs = e.gate.qp.group_size };
+        const ub: rows_fused.Bank = if (e.gu) |*g|
+            .{ .w = g.w, .s = g.s, .b = g.b, .bits = g.qp.bits, .gs = g.qp.group_size, .v_w = v_gu.w, .v_s = v_gu.s, .v_b = v_gu.b }
+        else
+            .{ .w = e.up.w, .s = e.up.s, .b = e.up.b, .bits = e.up.qp.bits, .gs = e.up.qp.group_size };
+        const db: rows_fused.Bank = .{ .w = e.down.w, .s = e.down.s, .b = e.down.b, .bits = e.down.qp.bits, .gs = e.down.qp.group_size, .v_w = v_dn.w, .v_s = v_dn.s, .v_b = v_dn.b };
         const use_qmv = R <= 192 and R * 2 <= bank_e and rows_fused.qmvServes(gb.bits, gb.gs, inter, d, bank_e) and rows_fused.qmvServes(db.bits, db.gs, d, inter, bank_e);
         const bm: c_int = if (use_qmv) rows_fused.QMV_BM else rows_fused.TILE_BM;
         const tn: c_int = if (R >= 1536) 2 else 4;
@@ -4902,8 +5012,8 @@ pub fn withShared(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, y: A
 }
 
 pub fn shared(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
-    // A prompt's rows take the routed experts' activation kernel (weight 1): one pass, not the f32 op chain's five.
-    if (ly.shared_gu) |*gu| if (dim(x, 0) > region_rows and mlx.streamIsGpu(sc.s)) {
+    // Fused SwiGLU kernel (weight 1): one pass instead of the f32 op chain's five.
+    if (ly.shared_gu) |*gu| if (dim(x, 0) >= 2 and mlx.streamIsGpu(sc.s)) {
         const y = try gu.apply(sc, x);
         const L = dim(y, 0);
         const n = dim(y, -1) / 2;
@@ -5305,9 +5415,18 @@ fn blockTail(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(m.cfg.head_dim)));
     const inv = ropeFor(m, li).inv;
     var oa: ?A = null;
-    if (m.dec.attn) |ka| if (m.dec.wo_a) |kw| if (try dkern.attn.partials(sc, ka, m, q, ls.win, comp_rows, topk, p0, scale)) |p| {
-        oa = try dkern.wo_a.apply(sc, m, ly, kw, m.dec.wo_a_counter, inv, try attnMeta(sc, m, q, ls.win, comp_rows, topk, p0), p.acc, p.m, p.l);
-    };
+    if (m.dec.wo_a) |kw| {
+        if (m.dec.attn) |ka| {
+            if (try dkern.attn.partials(sc, ka, m, q, ls.win, comp_rows, topk, p0, scale)) |p| {
+                oa = try dkern.wo_a.apply(sc, m, ly, kw, m.dec.wo_a_counter, inv, try attnMeta(sc, m, q, ls.win, comp_rows, topk, p0), p.acc, p.m, p.l);
+            }
+        } else if (dim(q, 0) == 1 and !m.exact.on and m.tp == null and m.ablation == null and m.trace == null and m.dec.ffn_in != null and ly.wo_a.s.ctx != null and ly.wo_a.qp.mode == .mxfp8 and ly.wo_a.qp.bits == 8 and ly.wo_a.qp.group_size == 32 and ly.wo_b.s.ctx != null and ly.wo_b.qp.mode == .mxfp8 and ly.wo_b.qp.bits == 8 and ly.wo_b.qp.group_size == 32 and mlx.mlx_array_dtype(ly.gate_w) == .bfloat16) {
+            // Non-NAX GPUs beat the compiled chain at R=1 with fused wo_a + ffn_in (at R>=2 the compiled chain wins).
+            const K = if (comp_rows.ctx != null) dim(topk, 1) else 0;
+            const p = try attnDecodePartials(sc, m, ly, q, ls.win, comp_rows, topk, p0, scale, attnSplits(m.cfg.sliding_window + K));
+            oa = try dkern.wo_a.apply(sc, m, ly, kw, m.dec.wo_a_counter, inv, p.meta, p.parts[0], p.parts[1], p.parts[2]);
+        }
+    }
     // `ffn_in` routes off wo_b's output, which a tensor split sums first and an ablation ablates before its expand.
     if (m.tp == null and m.ablation == null) if (oa) |v| if (try ffnInFused(sc, m, ly, v, x, &sa)) |f| {
         pre.* = f.sf.pre;
@@ -8771,7 +8890,8 @@ fn draftGraph(sc: *Scope, m: *Dsv41Model, st: *State, t1: u32, keep_logits: bool
     var pre = try onehotPre(sc, m, B);
     for (0..m.n_mtp) |si| x = try stageBlock(sc, m, &.{st}, m.n_layers + si, x, &pre, B);
     const hout = try hcCollapse(sc, x, pre);
-    const logits = try sc.astype(try m.head.apply(sc, try sc.rms(hout, ds.norm, c.rms_norm_eps)), .float32);
+    const dhead = if (!keep_logits and m.draft_head.w.ctx != null) &m.draft_head else &m.head;
+    const logits = try sc.astype(try dhead.apply(sc, try sc.rms(hout, ds.norm, c.rms_norm_eps)), .float32);
     var cur = try sc.ints(ids[0..1], &.{1});
     const want_conf = m.ds_want_conf or std.math.isFinite(m.ds_conf_thr);
     // The fused chain (`markov.chain`: the op chain's bytes in B + 1 launches), null for a draft it does not take (the op
@@ -8967,7 +9087,7 @@ pub fn draftTail(sc: *Scope, m: *const Dsv41Model, x: A, pre: A, firsts: A, want
     const d = m.cfg.hidden_size;
     const flat = try hcCollapse(sc, x, pre);
     const hout = try sc.reshape(flat, &.{ ci(N), ci(B), ci(d) });
-    const head = if (m.draft_shard) &m.head_part.?.lin else &m.head;
+    const head = if (m.draft_shard) &m.head_part.?.lin else if (!keep_logits and m.draft_head.w.ctx != null) &m.draft_head else &m.head;
     const logits = try sc.reshape(try sc.astype(try head.apply(sc, try sc.rms(flat, ds.norm, m.cfg.rms_norm_eps)), .float32), &.{ ci(N), ci(B), -1 });
     var toks: [16]A = undefined;
     var confs: [16]A = undefined;
@@ -9096,8 +9216,14 @@ fn stageBlock(sc: *Scope, m: *Dsv41Model, states: []const *State, li: usize, x: 
     const ao = try attnOutRoped(sc, m, ly, heads_cat);
     const h = try abl.ablate(sc, m, if (m.draft_shard) try tpSum(sc, m, ao) else ao);
     const pf = try hcExpandPreNorm(sc, m, x, h, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
-    const y = try abl.ablate(sc, m, try moe(sc, m, li, pf.h, none));
     pre.* = pf.sp.pre;
+    if (m.ablation == null and !m.draft_shard and m.trace == null and dim(pf.h, 0) <= dkern.max_rows and ly.experts.gu != null and ly.shared_gu != null) {
+        const rt = try route(sc, m, ly, pf.h, none);
+        if (try ffnDecode(sc, m, ly, pf.h, rt.idx, rt.wts, pf.x1, &pf.sp)) |y| return y;
+        const ro = try routed(sc, m, ly, pf.h, rt.idx, rt.wts);
+        return hcExpand(sc, pf.x1, try withShared(sc, m, ly, pf.h, ro), &pf.sp);
+    }
+    const y = try abl.ablate(sc, m, try moe(sc, m, li, pf.h, none));
     return hcExpand(sc, pf.x1, y, &pf.sp);
 }
 
@@ -10019,6 +10145,8 @@ const FfnFixture = struct {
         f.m.lhs_gu = none;
         f.m.moe_gu_kernel = try buildKernel("dsv41_moe_gu", &MOE_GU_INS, &.{"out"}, MOE_GU_SOURCE, MOE_HEADER);
         f.m.moe_dn_kernel = try buildKernel("dsv41_moe_dn", &MOE_DN_INS, &.{"out"}, MOE_DN_SOURCE, MOE_HEADER);
+        f.m.moe_gu_sm_kernel = try buildKernel("dsv41_moe_gu_sm", &MOE_GU_INS, &.{"out"}, MOE_GU_SM_SOURCE, MOE_HEADER);
+        f.m.moe_dn_sm_kernel = try buildKernel("dsv41_moe_dn_sm", &MOE_DN_INS, &.{"out"}, MOE_DN_SM_SOURCE, MOE_HEADER);
         f.m.moe_act_kernel = try buildKernel("dsv41_moe_act", &MOE_ACT_INS, &.{"out"}, MOE_ACT_SOURCE, "");
         f.m.moe_combine_kernel = try buildKernel("dsv41_moe_combine", &MOE_COMBINE_INS, &.{"out"}, MOE_COMBINE_SOURCE, "");
         f.m.act = .bfloat16;
@@ -10061,6 +10189,8 @@ const FfnFixture = struct {
     fn deinit(f: *FfnFixture, gpa: std.mem.Allocator) void {
         _ = mlx.mlx_fast_metal_kernel_free(f.m.moe_gu_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(f.m.moe_dn_kernel);
+        if (f.m.moe_gu_sm_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (f.m.moe_dn_sm_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(f.m.moe_act_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(f.m.moe_combine_kernel);
         f.sc.deinit();
@@ -12713,4 +12843,111 @@ test "dsv41 branch: the chunk that ends at the branch keeps its decoder layers" 
     try testing.expect(!branchBlocksEncode(&st, 2048, 16));
     st.n = 4096;
     try testing.expect(!branchBlocksEncode(&st, 4096, 16)); // past it
+}
+
+// Bar: multi-row ffnDecode (moe_gu_sm + moe_dn_sm, L = 2..6) matches the composed FFN path across all affine widths and shared modes.
+test "dsv41 ffnDecode multi-row (L = 2..6) matches composed path across quant widths and shared modes" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const k = 6;
+    const d = 128;
+    const inter = 128;
+    for ([_]struct { bits: u32, sm: params.QuantMode }{
+        .{ .bits = 2, .sm = .mxfp8 },
+        .{ .bits = 3, .sm = .mxfp8 },
+        .{ .bits = 4, .sm = .affine },
+        .{ .bits = 6, .sm = .affine },
+        .{ .bits = 8, .sm = .affine },
+    }) |tc| {
+        const f = try FfnFixture.init(gpa, 12, d, inter, tc.bits, tc.sm);
+        defer f.deinit(gpa);
+        const sc = &f.sc;
+        for ([_]c_int{ 2, 4, 6 }) |L| {
+            var key = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(key);
+            try mlx.check(mlx.mlx_random_key(&key, @as(u64, @intCast(L)) * 31 + tc.bits));
+            var hx = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_random_normal(&hx, &[_]c_int{ L, d }, 2, .bfloat16, 0, 1, key, sc.s));
+            const h = try sc.keep(hx);
+            var rx = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_random_normal(&rx, &[_]c_int{ L, 4, d }, 3, .bfloat16, 0, 0.5, key, sc.s));
+            const x1 = try sc.keep(rx);
+            var ids_buf: [6 * k]u32 = undefined;
+            var ws_buf: [6 * k]f32 = undefined;
+            for (0..@intCast(L)) |r| for (0..k) |j| {
+                ids_buf[r * k + j] = @intCast((r * 3 + j) % 12);
+                ws_buf[r * k + j] = 0.5 / @as(f32, @floatFromInt(j + 1));
+            };
+            const idx = try sc.keep(mlx.mlx_array_new_data(ids_buf[0..@intCast(L * k)].ptr, &[_]c_int{ L, k }, 2, .uint32));
+            const wts = try sc.keep(mlx.mlx_array_new_data(ws_buf[0..@intCast(L * k)].ptr, &[_]c_int{ L, k }, 2, .float32));
+            var post_buf: [6 * 4]f32 = undefined;
+            var comb_buf: [6 * 16]f32 = undefined;
+            for (0..@intCast(L * 4)) |i| post_buf[i] = 0.5 + 0.1 * @as(f32, @floatFromInt(i % 4));
+            for (0..@intCast(L * 16)) |i| comb_buf[i] = if ((i % 16) / 4 == i % 4) 0.8 else 0.05;
+            const sp: Split = .{
+                .pre = none,
+                .post = try sc.keep(mlx.mlx_array_new_data(post_buf[0..@intCast(L * 4)].ptr, &[_]c_int{ L, 4 }, 2, .float32)),
+                .comb = try sc.keep(mlx.mlx_array_new_data(comb_buf[0..@intCast(L * 16)].ptr, &[_]c_int{ L, 4, 4 }, 3, .float32)),
+            };
+            const fast = (try ffnDecode(sc, &f.m, &f.ly, h, idx, wts, x1, &sp)) orelse return error.TestUnexpectedResult;
+            const comp = try f.composed(h, idx, wts, x1, &sp);
+            const fo = try hostF32(fast);
+            defer gpa.free(fo);
+            const ro = try hostF32(comp);
+            defer gpa.free(ro);
+            var err2: f64 = 0;
+            var ref2: f64 = 0;
+            for (fo, ro) |a, b| {
+                err2 += (a - b) * (a - b);
+                ref2 += b * b;
+            }
+            try testing.expect(@sqrt(err2 / @max(ref2, 1e-12)) < 1.5e-2);
+        }
+    }
+}
+
+// Bar: quantizeLinKeep produces an independent 4-bit g64 draft head while keeping the original dense/8-bit head intact.
+test "dsv41 draft_head: quantizeLinKeep builds 4-bit g64 head without mutating trunk head" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var m: Dsv41Model = undefined;
+    m.gpa = gpa;
+    m.s = mlx.gpuStream();
+    m.owned = .empty;
+    defer {
+        for (m.owned.items) |a| _ = mlx.mlx_array_free(a);
+        m.owned.deinit(gpa);
+    }
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 77));
+    var w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w);
+    try mlx.check(mlx.mlx_random_normal(&w, &[_]c_int{ 64, 128 }, 2, .bfloat16, 0, 0.05, key, m.s));
+    try mlx.check(mlx.mlx_array_eval(w));
+    const dense: Lin = .{ .w = w };
+    const q4 = try quantizeLinKeep(&m, dense, 4, 64);
+    try testing.expectEqual(@as(u32, 4), q4.qp.bits);
+    try testing.expectEqual(@as(u32, 64), q4.qp.group_size);
+    try testing.expectEqual(params.QuantMode.affine, q4.qp.mode);
+    try testing.expect(q4.w.ctx != dense.w.ctx);
+    // Trunk dense weight remains intact and usable alongside q4.
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    var x = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ 2, 128 }, 2, .bfloat16, 0, 1, key, m.s));
+    const xk = try sc.keep(x);
+    const y_trunk = try dense.apply(&sc, xk);
+    const y_draft = try q4.apply(&sc, xk);
+    const yt = try hostF32(y_trunk);
+    defer gpa.free(yt);
+    const yd = try hostF32(y_draft);
+    defer gpa.free(yd);
+    var err2: f64 = 0;
+    var ref2: f64 = 0;
+    for (yd, yt) |a, b| {
+        err2 += (a - b) * (a - b);
+        ref2 += b * b;
+    }
+    try testing.expect(@sqrt(err2 / @max(ref2, 1e-12)) < 0.15);
 }
