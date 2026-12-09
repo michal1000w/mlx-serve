@@ -247,7 +247,10 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
     // MLX parks freed buffers in a size-keyed pool rather than releasing them —
     // so without this a short turn hands everything it stranded to the next one
     // and the process footprint ratchets across a session (issue #110).
-    if (finishReturnsPool(sch)) _ = mlx.mlx_clear_cache();
+    if (finishReturnsPool(sch)) {
+        _ = mlx.mlx_clear_cache();
+        sch.batched_cache_clear_ticks = 0;
+    }
 }
 
 /// The last finisher returns the pool: company still decoding would re-allocate it on its next tick.

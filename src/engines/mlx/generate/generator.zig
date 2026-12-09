@@ -583,6 +583,14 @@ pub const Generator = struct {
             self.last_cache_clear_step = self.step;
         }
     }
+
+    /// Batched-tick step mover: advances counters without per-slot `mlx_clear_cache()` so staggered
+    /// slots do not flush the Metal buffer pool on every tick; the caller clears once per interval
+    /// and syncs `last_cache_clear_step = step` across the batch.
+    pub fn advanceStepDeferredClear(self: *Generator, n: u32) void {
+        self.completion_tokens += n;
+        self.step += n;
+    }
     pub const hasPrePayloadConstraint = @import("../grammar/constraint.zig").hasPrePayloadConstraint;
     pub const takeConstraintSpan = @import("../grammar/constraint.zig").takeConstraintSpan;
     pub const ConstraintRecovery = @import("../grammar/constraint.zig").ConstraintRecovery;
@@ -1164,5 +1172,16 @@ test "Generator: syncThinkingTemperature switches temperature on think close and
     gen.syncThinkingTemperature();
     try testing.expectApproxEqAbs(@as(f32, 0.6), gen.sampling.temperature, 1e-6);
     try testing.expectEqual(@as(?usize, null), gen.thinkingTempBoundary(CLOSE, &.{ 7, 8 }));
+}
+
+test "Generator: advanceStepDeferredClear advances step without moving last_cache_clear_step" {
+    var gen: Generator = undefined;
+    gen.step = 0;
+    gen.completion_tokens = 0;
+    gen.last_cache_clear_step = 0;
+    for (0..CACHE_CLEAR_INTERVAL + 5) |_| gen.advanceStepDeferredClear(1);
+    try testing.expectEqual(CACHE_CLEAR_INTERVAL + 5, gen.step);
+    try testing.expectEqual(CACHE_CLEAR_INTERVAL + 5, gen.completion_tokens);
+    try testing.expectEqual(@as(usize, 0), gen.last_cache_clear_step);
 }
 

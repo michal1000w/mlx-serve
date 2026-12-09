@@ -122,9 +122,20 @@ pub fn moeSharedGateTail(self: *Trunk, expert_sum: mlx.mlx_array, gate_logit: ml
     var gate_sig = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(gate_sig);
     try mlx.check(mlx.mlx_sigmoid(&gate_sig, gate_logit, self.s));
+    const dsh = mlx.getShape(down);
+    const gsh = mlx.getShape(gate_sig);
+    var gate_sig_b = mlx.mlx_array{ .ctx = null };
+    defer if (gate_sig_b.ctx != null) {
+        _ = mlx.mlx_array_free(gate_sig_b);
+    };
+    const sig_use = if (gsh.len == 1 and dsh.len == 3 and gsh[0] == dsh[0] * dsh[1]) blk: {
+        gate_sig_b = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_reshape(&gate_sig_b, gate_sig, &.{ dsh[0], dsh[1], 1 }, 3, self.s));
+        break :blk gate_sig_b;
+    } else gate_sig;
     var shared_gated = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(shared_gated);
-    try mlx.check(mlx.mlx_multiply(&shared_gated, gate_sig, down, self.s));
+    try mlx.check(mlx.mlx_multiply(&shared_gated, sig_use, down, self.s));
     var result = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(result);
     try mlx.check(mlx.mlx_add(&result, expert_sum, shared_gated, self.s));
@@ -352,23 +363,24 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     defer _ = mlx.mlx_array_free(router_logits);
 
     // Top-K + softmax/renormalize as a single fused kernel (when compiled).
-    // At one decode row the shared-expert gate's logit rides the softmax router kernel (RouterMode.softmax_gate).
+    // At 1 decode row (and 2..8 verify rows on non-NAX GPUs) the shared-expert gate's logit rides
+    // the softmax router kernel (RouterMode.softmax_gate).
     const gate_fold: ?RouterGate = blk: {
         if (router_override != null or skip_shared or mw.shared_gate_vec.ctx == null) break :blk null;
         if (qwen4Standin().moe_shared or qwen4Standin().moe_router) break :blk null;
         const lsh = mlx.getShape(router_logits);
         var rows: usize = 1;
         for (lsh[0 .. lsh.len - 1]) |d| rows *= @intCast(d);
-        if (rows != 1 or mlx.mlx_array_size(expert_x) != mlx.mlx_array_size(mw.shared_gate_vec)) break :blk null;
+        const max_rows: usize = if (verifyQmmNaxAvailable()) 1 else 8;
+        if (rows < 1 or rows > max_rows) break :blk null;
+        if (mlx.mlx_array_size(expert_x) != rows * mlx.mlx_array_size(mw.shared_gate_vec)) break :blk null;
         break :blk .{ .x = expert_x, .w = mw.shared_gate_vec };
     };
     const routed = try self.computeMoeRouting(router_logits, gate_fold);
     defer if (routed.gate_logit.ctx != null) {
         _ = mlx.mlx_array_free(routed.gate_logit);
     };
-    // With the gate's logit in hand the shared expert's down output is built up front: the affine-4
-    // down kernel adds it in its epilogue, and the tail below uses it when another arm served the routed part.
-    const shared_down: ?mlx.mlx_array = if (routed.gate_logit.ctx != null) (try self.moeSharedDown(.qmatmul, expert_x, mw, &.{})) else null;
+    var shared_down: ?mlx.mlx_array = null;
     defer if (shared_down) |sd| {
         _ = mlx.mlx_array_free(sd);
     };
@@ -480,43 +492,63 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     var cost_arm: u8 = 4;
 
     const cuda_fmt = if (mlx.cudaAvailable()) moeCudaFormat(B * S, gate_qp.mode, up_qp.mode, down_qp.mode, cfg.hidden_act == .silu, false, mw.up_expert_scale.ctx != null, cfg.swiglu_clamp or cfg.swiglu_limit > 0.0) else null;
-    const fp4_shared: ?moe_affine4.Shared = if (B * S == 1) if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null else null;
-    if (moeFp4DecodeEligible(B * S, false, swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp), mlx.mlx_array_dtype(expert_x), gate_qp.mode, up_qp.mode, down_qp.mode) and
-        try self.moeFp4Decode(&down_out, expert_x, inds, norm_scores, mw, gate_qp.mode, gate_qp.group_size, fp4_shared))
-    {
-        moe_reduced = true;
-        shared_fused = fp4_shared != null;
-        cost_arm = 1;
-    } else if (B * S == 1 and (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) == 0 and cfg.hidden_act == .silu and
-        gate_qp.mode == .affine and up_qp.mode == .affine and down_qp.mode == .affine and
-        moe_affine4.servesBits(@intCast(gate_qp.bits)) and gate_qp.bits == up_qp.bits and gate_qp.bits == down_qp.bits and gate_qp.group_size == up_qp.group_size and gate_qp.group_size == down_qp.group_size and
-        try self.moeAffine4Decode(&down_out, expert_x, inds, norm_scores, mw, gate_qp.group_size, if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null, null))
-    {
-        moe_reduced = true;
-        shared_fused = shared_down != null;
-        cost_arm = 1;
-    } else if (!verifyQmmNaxAvailable() and
-        moeDecodeDispatchArm(B, S, K, false, (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) != 0) == .rows and
+    const can_fuse_shared_a4 = !verifyQmmNaxAvailable() and !skip_shared and routed.gate_logit.ctx != null and
+        !qwen4Standin().moe_gateup and !qwen4Standin().moe_down and
+        (B * S == 1 or moeDecodeDispatchArm(B, S, K, false, (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) != 0) == .rows) and
+        B * S >= 1 and B * S <= 8 and (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) == 0 and
         cfg.hidden_act == .silu and
         gate_qp.mode == .affine and up_qp.mode == .affine and down_qp.mode == .affine and
-        mw.switch_gate_s.ctx != null and mw.switch_up_s.ctx != null and mw.switch_down_s.ctx != null and
         mw.gate_expert_scale.ctx == null and mw.up_expert_scale.ctx == null and
-        moe_affine4.servesBits(@intCast(gate_qp.bits)) and gate_qp.bits == up_qp.bits and gate_qp.bits == down_qp.bits and gate_qp.group_size == up_qp.group_size and gate_qp.group_size == down_qp.group_size and
-        try self.moeAffine4DecodeRows(&down_out, expert_x, inds, norm_scores, mw, gate_qp.group_size, !skip_shared and mw.shared_expert_gate_w != null and !qwen4Standin().moe_shared, &shared_fused))
-    {
-        gather_qmv_rows.moeStats().moe_rows_fused_layers +%= 1;
+        moe_affine4.servesBits(@intCast(gate_qp.bits)) and gate_qp.bits == up_qp.bits and gate_qp.bits == down_qp.bits and
+        gate_qp.group_size == up_qp.group_size and gate_qp.group_size == down_qp.group_size;
+    const fused_a4_done = can_fuse_shared_a4 and try moeAffine4DecodeFusedShared(self, &down_out, expert_x, inds, norm_scores, mw, gate_qp.group_size, routed.gate_logit);
+    if (fused_a4_done) {
+        if (B * S > 1) gather_qmv_rows.moeStats().moe_rows_fused_layers +%= 1;
         moe_reduced = true;
+        shared_fused = true;
         cost_arm = 1;
-    } else if (moeDecodeDispatchArm(B, S, K, false, (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) != 0) == .rows and
-        useGatherQmvDecode(self, gate_qp, up_qp) and mw.switch_gate_s.ctx != null and mw.switch_up_s.ctx != null and mw.switch_down_s.ctx != null and
-        try self.moeDecodeGatherQmvRows(&down_out, expert_x, inds, norm_scores, &moe_reduced, mw, gate_qp, up_qp, down_qp, D, K, B, S))
-    {
-        gather_qmv_rows.moeStats().moe_rows_fused_layers +%= 1;
-        cost_arm = 1;
-    } else if (cuda_fmt != null and try self.moeCudaDecode(&down_out, expert_x, inds, norm_scores, mw, cuda_fmt.?)) {
-        moe_reduced = true;
-        cost_arm = 1;
-    } else if (do_sort) {
+    } else {
+        // Materialize shared_down lazily only when the fused-shared kernel did not take the call.
+        if (routed.gate_logit.ctx != null) {
+            shared_down = try self.moeSharedDown(.qmatmul, expert_x, mw, &.{});
+        }
+        const fp4_shared: ?moe_affine4.Shared = if (B * S == 1) if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null else null;
+        if (moeFp4DecodeEligible(B * S, false, swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp), mlx.mlx_array_dtype(expert_x), gate_qp.mode, up_qp.mode, down_qp.mode) and
+            try self.moeFp4Decode(&down_out, expert_x, inds, norm_scores, mw, gate_qp.mode, gate_qp.group_size, fp4_shared))
+        {
+            moe_reduced = true;
+            shared_fused = fp4_shared != null;
+            cost_arm = 1;
+        } else if (B * S == 1 and (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) == 0 and cfg.hidden_act == .silu and
+            gate_qp.mode == .affine and up_qp.mode == .affine and down_qp.mode == .affine and
+            moe_affine4.servesBits(@intCast(gate_qp.bits)) and gate_qp.bits == up_qp.bits and gate_qp.bits == down_qp.bits and gate_qp.group_size == up_qp.group_size and gate_qp.group_size == down_qp.group_size and
+            try self.moeAffine4Decode(&down_out, expert_x, inds, norm_scores, mw, gate_qp.group_size, if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null, null))
+        {
+            moe_reduced = true;
+            shared_fused = shared_down != null;
+            cost_arm = 1;
+        } else if (!verifyQmmNaxAvailable() and
+            moeDecodeDispatchArm(B, S, K, false, (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) != 0) == .rows and
+            cfg.hidden_act == .silu and
+            gate_qp.mode == .affine and up_qp.mode == .affine and down_qp.mode == .affine and
+            mw.switch_gate_s.ctx != null and mw.switch_up_s.ctx != null and mw.switch_down_s.ctx != null and
+            mw.gate_expert_scale.ctx == null and mw.up_expert_scale.ctx == null and
+            moe_affine4.servesBits(@intCast(gate_qp.bits)) and gate_qp.bits == up_qp.bits and gate_qp.bits == down_qp.bits and gate_qp.group_size == up_qp.group_size and gate_qp.group_size == down_qp.group_size and
+            try self.moeAffine4DecodeRows(&down_out, expert_x, inds, norm_scores, mw, gate_qp.group_size, !skip_shared and mw.shared_expert_gate_w != null and !qwen4Standin().moe_shared, if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null, &shared_fused))
+        {
+            gather_qmv_rows.moeStats().moe_rows_fused_layers +%= 1;
+            moe_reduced = true;
+            cost_arm = 1;
+        } else if (moeDecodeDispatchArm(B, S, K, false, (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) != 0) == .rows and
+            useGatherQmvDecode(self, gate_qp, up_qp) and mw.switch_gate_s.ctx != null and mw.switch_up_s.ctx != null and mw.switch_down_s.ctx != null and
+            try self.moeDecodeGatherQmvRows(&down_out, expert_x, inds, norm_scores, &moe_reduced, mw, gate_qp, up_qp, down_qp, D, K, B, S))
+        {
+            gather_qmv_rows.moeStats().moe_rows_fused_layers +%= 1;
+            cost_arm = 1;
+        } else if (cuda_fmt != null and try self.moeCudaDecode(&down_out, expert_x, inds, norm_scores, mw, cuda_fmt.?)) {
+            moe_reduced = true;
+            cost_arm = 1;
+        } else if (do_sort) {
         gather_qmv_rows.moeStats().moe_sorted_layers +%= 1;
         cost_arm = 2;
         // ── Global-sort prefill path ──
@@ -656,13 +688,22 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             if (rows_fused.serves(gate_qp.bits, gate_qp.group_size, inter_dim, hidden_dim, bank_e) and
                 rows_fused.serves(down_qp.bits, down_qp.group_size, hidden_dim, inter_dim, bank_e))
             {
+                const qmv_ok = gate_qp.bits <= 3 and down_qp.bits <= 3 and
+                    rows_fused.qmvServes(gate_qp.bits, gate_qp.group_size, inter_dim, hidden_dim, bank_e) and
+                    rows_fused.qmvServes(down_qp.bits, down_qp.group_size, hidden_dim, inter_dim, bank_e);
+                const plan = selectRowsFusedPlan(@intCast(total_inds), bank_e, qmv_ok);
+                const tile_bm: c_int = switch (plan) {
+                    .qmv4 => rows_fused.QMV_BM,
+                    .mma8 => 8,
+                    .mma16 => rows_fused.TILE_BM,
+                };
                 var row_map = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(row_map);
                 try mlx.check(mlx.mlx_astype(&row_map, lhs_idx, .uint32, self.s));
                 var eid_u = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(eid_u);
                 try mlx.check(mlx.mlx_astype(&eid_u, sorted_inds, .uint32, self.s));
-                var tiles = try rows_fused.buildTiles(self.s, eid_u, bank_e, rows_fused.TILE_BM);
+                var tiles = try rows_fused.buildTiles(self.s, eid_u, bank_e, tile_bm);
                 defer tiles.deinit();
                 const bv = mw.bank_views;
                 const gb: rows_fused.Bank = .{
@@ -697,9 +738,17 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
                     .v_s = if (bv) |v| v.down.s else .{},
                     .v_b = if (bv) |v| v.down.b else .{},
                 };
-                if (try rows_fused.fusedGateUp(self.s, x_flat, gb, ub, row_map, tiles, .{ .clamp_limit = clamp_lim, .wk = 4, .tn = 4 })) |act_f| {
+                const act_f_opt = if (plan == .qmv4)
+                    try rows_fused.qmvGateUp(self.s, x_flat, gb, ub, row_map, tiles, .{ .clamp_limit = clamp_lim })
+                else
+                    try rows_fused.fusedGateUp(self.s, x_flat, gb, ub, row_map, tiles, .{ .clamp_limit = clamp_lim, .wk = 4, .tn = 4 });
+                if (act_f_opt) |act_f| {
                     defer _ = mlx.mlx_array_free(act_f);
-                    if (try rows_fused.fusedDown(self.s, act_f, db, tiles, 4, 4)) |dn_f| {
+                    const dn_f_opt = if (plan == .qmv4)
+                        try rows_fused.qmvDown(self.s, act_f, db, tiles)
+                    else
+                        try rows_fused.fusedDownOpts(self.s, act_f, db, tiles, selectRowsFusedDownOpts(tile_bm, inter_dim, @intCast(total_inds), bank_e));
+                    if (dn_f_opt) |dn_f| {
                         fused_down = dn_f;
                     }
                 }
@@ -793,6 +842,9 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             _ = mlx.mlx_array_free(reduce_gl);
         };
         const reduce_sh: ?@import("../../../sdk/blocks/moe/verify_kernels.zig").ReduceShared = if (!verify_reduce and !skip_shared and !shared_fused and mw.shared_expert_gate_w != null and !qwen4Standin().moe_shared and !mlx.cudaAvailable() and (B > 1 or S > 32) and B * S >= 2 and mlx.mlx_array_dtype(expert_x) == .bfloat16) blk_rsh: {
+            if (shared_down) |sd| {
+                if (routed.gate_logit.ctx != null) break :blk_rsh .{ .down = sd, .logit = routed.gate_logit };
+            }
             reduce_sd = (try self.moeSharedDown(.qmatmul, expert_x, mw, &.{})) orelse break :blk_rsh null;
             reduce_gl = try self.qmatmul(expert_x, mw.shared_expert_gate_w.?, mw.shared_expert_gate_s orelse .{}, mw.shared_expert_gate_b orelse .{});
             break :blk_rsh .{ .down = reduce_sd, .logit = reduce_gl };
@@ -888,6 +940,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             try gatherExpertMm(&down_5d, act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, no_idx, inds, down_qp.bits, down_qp.group_size, down_qp.mode, false, self.s);
             try mlx.check(mlx.mlx_squeeze(&down_out, down_5d, self.s)); // [B, S, K, hidden]
         }
+    }
     }
 
     if (self.cost_trace_active) self.cost_moe |= cost_arm;
@@ -1197,6 +1250,67 @@ pub fn moeDecodeGatherQmvRows(
     return true;
 }
 
+/// Fused routed + gated shared expert decode for 1..8 tokens on affine banks: runs the shared
+/// expert's gate+up+SwiGLU and down+sigmoid-gate inside the same two dispatches as the routed
+/// experts, eliminating all standalone shared-expert dispatches.
+pub fn moeAffine4DecodeFusedShared(self: *Trunk, out: *mlx.mlx_array, expert_x: mlx.mlx_array, inds: mlx.mlx_array, norm_scores: mlx.mlx_array, mw: *const MoeMlpWeights, group_size: u32, gate_logit: mlx.mlx_array) !bool {
+    if (!mlx.streamIsGpu(self.s)) return false;
+    const xd = mlx.mlx_array_dtype(expert_x);
+    if (xd != .bfloat16 and xd != .float16) return false;
+    const xs = mlx.getShape(expert_x);
+    if (xs.len != 3) return false;
+    const rows = xs[0] * xs[1];
+    if (rows < 1 or rows > 8) return false;
+    if (mw.shared_gate_w.ctx == null or mw.shared_up_w.ctx == null or mw.shared_down_w.ctx == null) return false;
+    if (self.outsideLinear(mw.shared_gate_w) != null or self.outsideLinear(mw.shared_up_w) != null or self.outsideLinear(mw.shared_down_w) != null) return false;
+    if (mw.shared_gate_s.ctx == null or mw.shared_gate_b.ctx == null or
+        mw.shared_up_s.ctx == null or mw.shared_up_b.ctx == null or
+        mw.shared_down_s.ctx == null or mw.shared_down_b.ctx == null) return false;
+    const sg_qp = self.quantParamsHinted(mw.shared_gate_w, mw.shared_gate_s, lastDim(expert_x));
+    const su_qp = self.quantParamsHinted(mw.shared_up_w, mw.shared_up_s, lastDim(expert_x));
+    const sg_sh = mlx.getShape(mw.shared_gate_w);
+    if (sg_sh.len != 2 or sg_sh[0] <= 0) return false;
+    const sd_qp = self.quantParamsHinted(mw.shared_down_w, mw.shared_down_s, @intCast(sg_sh[0]));
+    if (sg_qp.mode != .affine or su_qp.mode != .affine or sd_qp.mode != .affine) return false;
+    if (sg_qp.group_size != su_qp.group_size or sg_qp.group_size != sd_qp.group_size) return false;
+    if (sg_qp.bits != su_qp.bits or sg_qp.bits != sd_qp.bits) return false;
+    if (!moe_affine4.servesBits(@intCast(sg_qp.bits))) return false;
+    const Bank = moe_affine4.Bank;
+    const gb = Bank{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b };
+    const ub = Bank{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b };
+    const db = Bank{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b };
+    if (!moe_affine4.banksEligible(xd, gb, ub, db, group_size)) return false;
+    const ks = mlx.getShape(inds);
+    const k = ks[ks.len - 1];
+    if (k <= 0) return false;
+    const x_shape: []const c_int = if (rows == 1) &.{xs[2]} else &.{ rows, xs[2] };
+    const k_shape: []const c_int = if (rows == 1) &.{k} else &.{ rows, k };
+    var x_in = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x_in);
+    try mlx.check(mlx.mlx_reshape(&x_in, expert_x, x_shape.ptr, x_shape.len, self.s));
+    var ind_in = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ind_in);
+    try mlx.check(mlx.mlx_reshape(&ind_in, inds, k_shape.ptr, k_shape.len, self.s));
+    var ind_u = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ind_u);
+    try mlx.check(mlx.mlx_astype(&ind_u, ind_in, .uint32, self.s));
+    var sc_in = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sc_in);
+    try mlx.check(mlx.mlx_reshape(&sc_in, norm_scores, k_shape.ptr, k_shape.len, self.s));
+    const sigtab = try swigluSigTable(self.s, xd, std.heap.c_allocator);
+    const fused: moe_affine4.FusedShared = .{
+        .gate = .{ .w = mw.shared_gate_w, .s = mw.shared_gate_s, .b = mw.shared_gate_b },
+        .up = .{ .w = mw.shared_up_w, .s = mw.shared_up_s, .b = mw.shared_up_b },
+        .down = .{ .w = mw.shared_down_w, .s = mw.shared_down_s, .b = mw.shared_down_b },
+        .group_size = sg_qp.group_size,
+        .logit = gate_logit,
+    };
+    const y = (try moe_affine4.decodeFused(self.s, x_in, gb, ub, db, mw.bank_views, fused, ind_u, sc_in, sigtab, group_size)) orelse return false;
+    defer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_reshape(out, y, &.{ xs[0], xs[1], xs[2] }, 3, self.s));
+    return true;
+}
+
 /// Affine-4 banks at ONE decode token: `moe_affine4`'s two dispatches over the token's
 /// experts. Writes the weighted sum [1,1,D] into `out` (with the gated shared expert added when
 /// `shared` is given); false when the kernels decline.
@@ -1229,7 +1343,7 @@ pub fn moeAffine4Decode(self: *Trunk, out: *mlx.mlx_array, expert_x: mlx.mlx_arr
 
 /// Multi-row affine-4 decode (2..8 tokens: MTP verify / small-batch decode), optionally fusing the
 /// gated shared expert into the down+reduce epilogue.
-pub fn moeAffine4DecodeRows(self: *Trunk, out: *mlx.mlx_array, expert_x: mlx.mlx_array, inds: mlx.mlx_array, norm_scores: mlx.mlx_array, mw: *const MoeMlpWeights, group_size: u32, fuse_shared: bool, shared_fused: *bool) !bool {
+pub fn moeAffine4DecodeRows(self: *Trunk, out: *mlx.mlx_array, expert_x: mlx.mlx_array, inds: mlx.mlx_array, norm_scores: mlx.mlx_array, mw: *const MoeMlpWeights, group_size: u32, fuse_shared: bool, pre_shared: ?moe_affine4.Shared, shared_fused: *bool) !bool {
     if (!mlx.streamIsGpu(self.s)) return false;
     const xd = mlx.mlx_array_dtype(expert_x);
     if (xd != .bfloat16 and xd != .float16) return false;
@@ -1266,6 +1380,9 @@ pub fn moeAffine4DecodeRows(self: *Trunk, out: *mlx.mlx_array, expert_x: mlx.mlx
         _ = mlx.mlx_array_free(gl_arr);
     };
     const shared: ?moe_affine4.Shared = if (fuse_shared) blk_sh: {
+        if (pre_shared) |ps| {
+            if (mlx.mlx_array_dtype(ps.down) == xd and mlx.mlx_array_dtype(ps.logit) == xd) break :blk_sh ps;
+        }
         const down = (try self.moeSharedDown(.qmatmul, expert_x, mw, &.{})) orelse break :blk_sh null;
         sd_arr = down;
         const logit = try self.qmatmul(expert_x, mw.shared_expert_gate_w.?, mw.shared_expert_gate_s orelse .{}, mw.shared_expert_gate_b orelse .{});
@@ -1482,4 +1599,46 @@ pub fn moeRoutingClosureCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vect
     const out_arr = [_]mlx.mlx_array{ inds_norm.inds, inds_norm.norm_scores };
     res.* = mlx.mlx_vector_array_new_data(&out_arr, 2);
     return 0;
+}
+
+pub const RowsFusedPlan = enum { qmv4, mma8, mma16 };
+
+/// Selects the sorted-tile block height for non-NAX affine MoE routes from average routes per expert.
+pub fn selectRowsFusedPlan(routes: usize, experts: usize, qmv_ok: bool) RowsFusedPlan {
+    // 2/3-bit very sparse routes (<= 192, <= 0.5 routes/expert) favor BM=4 QMV;
+    // sparse-to-moderate routes (<= 2 routes/expert, or <= 6 for 2/3-bit) keep BM=8 (MAX_TM=1)
+    // for half-register / half-Ps occupancy; denser batches take BM=16 hardware MMA.
+    if (qmv_ok and routes <= 192 and routes * 2 <= experts) return .qmv4;
+    if (routes <= experts * 2) return .mma8;
+    if (qmv_ok and routes <= experts * 6) return .mma8;
+    return .mma16;
+}
+
+/// Selects Down-projection tile parallelism: when K (inter_dim) has an odd-128 tail under WK=4
+/// (e.g. Qwen3.8 I=640 = 5*128, where 3/4 SGs stall on the last pass) and routes are dense enough
+/// to keep the GPU busy, split across M (WK=1, WM=2, zero Ps/barrier) instead of K.
+pub fn selectRowsFusedDownOpts(tile_bm: c_int, inter_dim: usize, routes: usize, experts: usize) rows_fused.DnOpts {
+    if (tile_bm == 16 and inter_dim % 512 != 0 and routes >= experts * 2) {
+        return .{ .wk = 1, .wm = 2, .wn = 1, .tn = 4 };
+    }
+    return .{ .wk = 4, .wm = 1, .wn = 1, .tn = 4 };
+}
+
+test "selectRowsFusedPlan: density-aware BM=4 / BM=8 / BM=16 and Down WK=1 selection" {
+    const testing = std.testing;
+    // 4-bit Qwen3.8 (E=512, topk=10, qmv_ok=false): BM=8 at <= 2 routes/expert, BM=16 denser.
+    try testing.expectEqual(RowsFusedPlan.mma8, selectRowsFusedPlan(160, 512, false));
+    try testing.expectEqual(RowsFusedPlan.mma8, selectRowsFusedPlan(640, 512, false));
+    try testing.expectEqual(RowsFusedPlan.mma16, selectRowsFusedPlan(1280, 512, false));
+    try testing.expectEqual(RowsFusedPlan.mma16, selectRowsFusedPlan(2560, 512, false));
+    try testing.expectEqual(RowsFusedPlan.mma16, selectRowsFusedPlan(5120, 512, false));
+    // 2/3-bit very sparse routes (qmv_ok=true): <= 192 and <= E/2 take qmv4, denser take mma8/mma16.
+    try testing.expectEqual(RowsFusedPlan.qmv4, selectRowsFusedPlan(160, 512, true));
+    try testing.expectEqual(RowsFusedPlan.mma8, selectRowsFusedPlan(640, 512, true));
+    try testing.expectEqual(RowsFusedPlan.mma16, selectRowsFusedPlan(5120, 512, true));
+    // Down WK=1 WM=2 engages on odd-512 K (640) at >= 2 routes/expert, not on 512-aligned or sparse.
+    try testing.expectEqual(@as(c_int, 4), selectRowsFusedDownOpts(16, 640, 640, 512).wk);
+    try testing.expectEqual(@as(c_int, 1), selectRowsFusedDownOpts(16, 640, 1280, 512).wk);
+    try testing.expectEqual(@as(c_int, 2), selectRowsFusedDownOpts(16, 640, 5120, 512).wm);
+    try testing.expectEqual(@as(c_int, 4), selectRowsFusedDownOpts(16, 1024, 5120, 512).wk);
 }

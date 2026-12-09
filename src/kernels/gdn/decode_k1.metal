@@ -13,7 +13,8 @@ uint row0 = part * RB + sg * R;
 float st[R][4];
 for (int j = 0; j < R; ++j) {
   uint base = (hv * DV + row0 + j) * DK + lane * 4;
-  for (int i = 0; i < 4; ++i) st[j][i] = float(state_in[base + i]);
+  const vec<StT, 4> sv = *(const device vec<StT, 4>*)(state_in + base);
+  for (int i = 0; i < 4; ++i) st[j][i] = float(sv[i]);
 }
 if (sg < 3) {
   uint cb = sg == 0 ? hk * DK : (sg == 1 ? HK * DK + hk * DK : 2 * HK * DK + hv * DV);
@@ -71,6 +72,6 @@ for (int j = 0; j < R; ++j) {
   for (int i = 0; i < 4; ++i) { st[j][i] = st[j][i] + kk[i] * delta; out += st[j][i] * qq[i]; }
   out = simd_sum(out);
   uint base = (hv * DV + dv) * DK + lane * 4;
-  for (int i = 0; i < 4; ++i) state_out[base + i] = static_cast<StT>(st[j][i]);
+  *(device vec<StT, 4>*)(state_out + base) = vec<StT, 4>(static_cast<StT>(st[j][0]), static_cast<StT>(st[j][1]), static_cast<StT>(st[j][2]), static_cast<StT>(st[j][3]));
   if (lane == 0) y[hv * DV + dv] = static_cast<T>(out);
 }

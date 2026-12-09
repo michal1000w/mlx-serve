@@ -2312,6 +2312,21 @@ fn batchAdapter(ctxs: []const *const ForwardCtx) u64 {
 }
 
 pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ctxs: []const *ForwardCtx, rope_offsets: []const u32, hidden_rows: ?*?[]Array) ![]Array {
+    const logits = try forwardBatchedStacked(xfm, b, next_tokens, ctxs, rope_offsets, hidden_rows);
+    defer _ = mlx.mlx_array_free(logits);
+    errdefer if (hidden_rows) |dst| {
+        if (dst.*) |rows| {
+            for (rows) |r| _ = mlx.mlx_array_free(r);
+            xfm.allocator.free(rows);
+            dst.* = null;
+        }
+    };
+    return perSlot(xfm, logits, next_tokens.len);
+}
+
+/// Same as `forwardBatched`, returning the stacked `[N, 1, V]` (or `[N, V]`) logits array directly
+/// without per-slot slicing so homogeneous batched sampling avoids an N-way slice + concat round-trip.
+pub fn forwardBatchedStacked(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ctxs: []const *ForwardCtx, rope_offsets: []const u32, hidden_rows: ?*?[]Array) !Array {
     const n = next_tokens.len;
     if (n > MAX_BATCH_ROWS) return error.PluginForwardUnsupported;
     var slots: [MAX_BATCH_ROWS]cache_ops.Slot = undefined;
@@ -2362,7 +2377,10 @@ pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ct
     if (xfm.config.plugin.?.parsed.caps.owns_decode_state) for (ctxs) |c| {
         c.cache.step += 1;
     };
-    if (mg) |m| try m.finish(xfm, ctxs, false);
+    if (mg) |m| m.finish(xfm, ctxs, false) catch |e| {
+        freeOut(&out, &.{});
+        return e;
+    };
     settleTick(xfm, ctxs, f.defer_host, out.owed) catch |e| {
         freeOut(&out, &.{});
         return e;
@@ -2372,9 +2390,9 @@ pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ct
         _ = mlx.mlx_array_free(hidden);
     };
     const logits: Array = .{ .ctx = out.logits.ctx };
-    defer _ = mlx.mlx_array_free(logits);
+    errdefer _ = mlx.mlx_array_free(logits);
     if (hidden_rows) |dst| dst.* = try perSlot(xfm, hidden, n);
-    return perSlot(xfm, logits, n);
+    return logits;
 }
 
 /// The most prompt rows one joined prefill forward carries; a wider group forwards in parts.

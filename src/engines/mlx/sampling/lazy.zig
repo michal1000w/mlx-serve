@@ -212,6 +212,27 @@ pub fn sampleRows(out: []i32, row_logits: []const mlx.mlx_array, params: []Sampl
     for (out, data[0..n]) |*dst, v| dst.* = @intCast(v);
 }
 
+/// Like `sampleRows`, but consumes an already-contiguous `[N, 1, V]` or `[N, V]` logits tensor
+/// without slicing into N views and concatenating them back together. Requires homogeneous,
+/// unseeded sampling params (`sampleRowsHomogeneous(params) and !sampleRowsAnySeed(params)`).
+pub fn sampleStackedRows(out: []i32, stacked_logits: mlx.mlx_array, params: []SamplingParams, s: mlx.mlx_stream) !void {
+    std.debug.assert(out.len == params.len);
+    const n = params.len;
+    if (n == 0) return;
+    std.debug.assert(sampleRowsHomogeneous(params) and !sampleRowsAnySeed(params));
+    const lazy = try sampleStackedRowsLazy(stacked_logits, params, s);
+    defer _ = mlx.mlx_array_free(lazy);
+    for (params) |*p| p.draw +%= 1;
+    sample_rows_evals += 1;
+    try mlx.check(mlx.mlx_array_eval(lazy));
+    if (n == 1) {
+        try mlx.check(mlx.mlx_array_item_int32(&out[0], lazy));
+        return;
+    }
+    const data = mlx.mlx_array_data_uint32(lazy) orelse return error.MlxError;
+    for (out, data[0..n]) |*dst, v| dst.* = @intCast(v);
+}
+
 /// Rows may share one stacked graph only when every filter matches; a seed
 /// always takes the per-row arm so its key stays per row.
 pub fn sampleRowsHomogeneous(params: []const SamplingParams) bool {
@@ -249,10 +270,12 @@ fn concatLogitRows(rows: []const mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_arra
 }
 
 fn logitsAsNV(logits: mlx.mlx_array, n: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    if (logits.ctx == null) return error.BadShape;
     const sh = mlx.getShape(logits);
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     if (sh.len == 2) {
+        if (sh[0] != n) return error.BadShape;
         try mlx.check(mlx.mlx_array_set(&out, logits));
         return out;
     }
@@ -301,12 +324,16 @@ pub fn sampleRowsAnySeed(params: []const SamplingParams) bool {
 }
 
 fn sampleRowsLazy(row_logits: []const mlx.mlx_array, params: []const SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
-    const n: c_int = @intCast(row_logits.len);
     if (row_logits.len == 1 or !sampleRowsHomogeneous(params) or sampleRowsAnySeed(params)) {
         return sampleRowsLazyConcat(row_logits, params, s);
     }
     const stacked = try concatLogitRows(row_logits, s);
     defer _ = mlx.mlx_array_free(stacked);
+    return sampleStackedRowsLazy(stacked, params, s);
+}
+
+fn sampleStackedRowsLazy(stacked: mlx.mlx_array, params: []const SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
+    const n: c_int = @intCast(params.len);
     var current = try logitsAsNV(stacked, n, s);
     var owned = true;
     errdefer if (owned) {
@@ -524,6 +551,29 @@ test "batched stacked seedless rows honour a suppress mask" {
     try testing.expectEqual(@as(i32, @intCast(solo1)), ids[1]);
     try testing.expect(ids[0] != 1);
     try testing.expect(ids[1] != 1);
+
+    // Stacked [2, 1, 4] and 2D [2, 4] paths produce identical draws with zero concat; mismatches reject.
+    const stacked_shape = [_]c_int{ 2, 1, 4 };
+    const stacked = mlx.mlx_array_new_data(&data, &stacked_shape, 3, .float32);
+    defer _ = mlx.mlx_array_free(stacked);
+    var stacked_ids: [2]i32 = undefined;
+    var stacked_params = [_]SamplingParams{ p, p };
+    try sampleStackedRows(&stacked_ids, stacked, &stacked_params, s);
+    try testing.expectEqualSlices(i32, &ids, &stacked_ids);
+
+    const stacked_2d_shape = [_]c_int{ 2, 4 };
+    const stacked_2d = mlx.mlx_array_new_data(&data, &stacked_2d_shape, 2, .float32);
+    defer _ = mlx.mlx_array_free(stacked_2d);
+    var stacked_2d_ids: [2]i32 = undefined;
+    var stacked_2d_params = [_]SamplingParams{ p, p };
+    try sampleStackedRows(&stacked_2d_ids, stacked_2d, &stacked_2d_params, s);
+    try testing.expectEqualSlices(i32, &ids, &stacked_2d_ids);
+
+    const bad_2d_shape = [_]c_int{ 1, 4 };
+    const bad_2d = mlx.mlx_array_new_data(&data[0], &bad_2d_shape, 2, .float32);
+    defer _ = mlx.mlx_array_free(bad_2d);
+    try testing.expectError(error.BadShape, sampleStackedRows(&stacked_2d_ids, bad_2d, &stacked_2d_params, s));
+    try testing.expectError(error.BadShape, sampleStackedRows(&stacked_2d_ids, .{ .ctx = null }, &stacked_2d_params, s));
 }
 
 test "batched seeded draws keep per-row keys" {

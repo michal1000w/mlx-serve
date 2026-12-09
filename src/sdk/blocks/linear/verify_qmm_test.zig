@@ -423,6 +423,24 @@ test "mixedPlainShapeEnabled: adoption is what was MEASURED, per width and per s
     // OFF: measured 1.01-1.04x, inside what this harness resolves. One env var
     // from on — an unmeasured default is the thing this predicate exists to prevent.
     try t.expect(!mixedPlainShapeEnabled(8, 64, 17408));
+    // Pre-M4 (`tile == .off`) adopts 8-bit g64/g128 at M=2..7 for wide projections >= 2560,
+    // leaving M4 (`.shader`), M5 (`.nax`), narrow N, and M>=8 unchanged.
+    const mixedPlainShapeFor = @import("verify_qmm.zig").mixedPlainShapeFor;
+    try t.expect(mixedPlainShapeFor(8, 64, 2560, 2, .off));
+    try t.expect(mixedPlainShapeFor(8, 64, 16384, 5, .off));
+    try t.expect(mixedPlainShapeFor(8, 64, 16384, 7, .off));
+    try t.expect(mixedPlainShapeFor(8, 128, 248320, 4, .off));
+    try t.expect(!mixedPlainShapeFor(8, 64, 16384, 8, .off));
+    try t.expect(!mixedPlainShapeFor(8, 64, 1024, 4, .off));
+    try t.expect(!mixedPlainShapeFor(8, 32, 16384, 4, .off));
+    try t.expect(!mixedPlainShapeFor(8, 64, 16384, 4, .shader));
+    try t.expect(!mixedPlainShapeFor(8, 64, 16384, 4, .nax));
+    const mixedPlainLane = @import("verify_qmm.zig").mixedPlainLane;
+    try t.expectEqual(VqmmLane.msg, mixedPlainLane(.splitk, 8, 16384, 5, .off));
+    try t.expectEqual(VqmmLane.msg, mixedPlainLane(.splitk, 8, 2560, 7, .off));
+    try t.expectEqual(VqmmLane.splitk, mixedPlainLane(.splitk, 8, 2560, 5, .off));
+    try t.expectEqual(VqmmLane.splitk, mixedPlainLane(.splitk, 4, 16384, 5, .off));
+    try t.expectEqual(VqmmLane.splitk, mixedPlainLane(.splitk, 8, 16384, 5, .shader));
     // A width with no unpack arm is never adopted, whatever the shape.
     for ([_]u32{ 2, 3, 7 }) |b| try t.expect(!mixedPlainShapeEnabled(b, 64, 17408));
 }

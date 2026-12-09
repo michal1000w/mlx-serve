@@ -36,6 +36,23 @@ pub fn forwardMoeBatchedDecode(
     return plugin_driver.forwardBatched(self, b, next_tokens, ctxs, rope_offsets, hidden_rows);
 }
 
+/// Same as `forwardMoeBatchedDecode`, returning stacked `[N, 1, V]` or `[N, V]` logits directly for zero-copy homogeneous sampling.
+pub fn forwardMoeBatchedDecodeStacked(
+    self: *Transformer,
+    next_tokens: []const u32,
+    ctxs: []const *ForwardCtx,
+    rope_offsets: []const u32,
+    hidden_rows: ?*?[]mlx.mlx_array,
+) !mlx.mlx_array {
+    std.debug.assert(next_tokens.len == ctxs.len);
+    if (!gdn_batched_logged) {
+        gdn_batched_logged = true;
+        log.info("[batched] gdn batched decode engaged (slots={d})\n", .{next_tokens.len});
+    }
+    const b = self.plugin orelse return error.BatchedDecodeUnsupported;
+    return plugin_driver.forwardBatchedStacked(self, b, next_tokens, ctxs, rope_offsets, hidden_rows);
+}
+
 /// `forwardMoeBatchedDecode` for an attention-only trunk (its own engagement line).
 pub fn forwardBatchedDecode(
     self: *Transformer,
@@ -51,6 +68,22 @@ pub fn forwardBatchedDecode(
     }
     const b = self.plugin orelse return error.BatchedDecodeUnsupported;
     return plugin_driver.forwardBatched(self, b, next_tokens, ctxs, rope_offsets, null);
+}
+
+/// Same as `forwardBatchedDecode`, returning stacked `[N, 1, V]` or `[N, V]` logits directly for zero-copy homogeneous sampling.
+pub fn forwardBatchedDecodeStacked(
+    self: *Transformer,
+    next_tokens: []const u32,
+    ctxs: []const *ForwardCtx,
+    rope_offsets: []const u32,
+) !mlx.mlx_array {
+    std.debug.assert(next_tokens.len == ctxs.len and next_tokens.len == rope_offsets.len);
+    if (!std_batched_logged) {
+        std_batched_logged = true;
+        log.info("[batched] batched decode engaged (slots={d})\n", .{next_tokens.len});
+    }
+    const b = self.plugin orelse return error.BatchedDecodeUnsupported;
+    return plugin_driver.forwardBatchedStacked(self, b, next_tokens, ctxs, rope_offsets, null);
 }
 
 /// Batched spec VERIFY: `[N, S]` rows (every slot's `[t1, drafts…]`, padded to the

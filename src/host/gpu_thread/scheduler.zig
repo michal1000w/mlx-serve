@@ -258,6 +258,8 @@ pub const Scheduler = struct {
     /// Inference thread only. The running decode tick's clock: a slot that finishes inside the tick
     /// is charged its part before `finishSlot` records and publishes its decode time.
     decode_tick: ?io_util.Stopwatch = null,
+    /// Inference thread only. Batched decode ticks since the last group-level `mlx_clear_cache()`.
+    batched_cache_clear_ticks: u32 = 0,
     memory_pressure: PressureGauge = .{},
     promise_ledger: PromiseLedger = .{},
     /// Inference thread only. Greater than 0 while a prefill started at a chunk boundary runs: it may

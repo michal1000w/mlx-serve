@@ -40,7 +40,15 @@ inline float mlxserve_aff_dot16(const device uint32_t* p, size_t chunk, thread c
     return mlxserve_a3_dot16((const device ushort*)p + chunk * 3, x);
   } else if constexpr (BITS == 8) {
     const uint4 w = ((const device uint4*)p)[chunk];
-    return mlxserve_aff_dot8x2<8>(ulong(w.x) | (ulong(w.y) << 32), ulong(w.z) | (ulong(w.w) << 32), x);
+    const uchar4 c0 = as_type<uchar4>(w.x);
+    const uchar4 c1 = as_type<uchar4>(w.y);
+    const uchar4 c2 = as_type<uchar4>(w.z);
+    const uchar4 c3 = as_type<uchar4>(w.w);
+    const float a = x[0] * float(c0.x) + x[1] * float(c0.y) + x[2] * float(c0.z) + x[3] * float(c0.w)
+                  + x[4] * float(c1.x) + x[5] * float(c1.y) + x[6] * float(c1.z) + x[7] * float(c1.w);
+    const float b = x[8] * float(c2.x) + x[9] * float(c2.y) + x[10] * float(c2.z) + x[11] * float(c2.w)
+                  + x[12] * float(c3.x) + x[13] * float(c3.y) + x[14] * float(c3.z) + x[15] * float(c3.w);
+    return a + b;
   } else if constexpr (BITS == 2) {
     const uint w = p[chunk];
     return mlxserve_aff_dot8x2<2>(ulong(w & 0xFFFFu), ulong(w >> 16), x);

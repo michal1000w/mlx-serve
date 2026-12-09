@@ -8,12 +8,33 @@ const std = @import("std");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const KernelCfgCache = @import("../../../mlx/kernel_cache.zig").KernelCfgCache;
 const mlx = @import("../../../mlx/ffi.zig");
+const device = @import("../../../mlx/device.zig");
 const log = @import("../../util/log.zig");
 
 /// Two output rows per simdgroup, four simdgroups per threadgroup: reuses x/act loads across pairs
 /// of rows while keeping register state small (16 | hidden and 16 | inter guarantees 8 | both).
 pub const ROWS: c_int = 2;
 pub const SGS: c_int = 4;
+
+/// Test/benchmark seam to force downred KL (8 or 32); null uses `downRedKl`.
+pub var downred_kl_override: ?c_int = null;
+
+/// Sub-simdgroup lane count for downred: 8 lanes (4 rows/SG) avoids the 75% idle tail when
+/// `I % 512 != 0` and `128 | I` (e.g. Qwen3.8 `I = 640`).
+pub fn downRedKl(inter: c_int, hidden: c_int, si: c_int, nax_on: bool) c_int {
+    if (downred_kl_override) |ov| {
+        if (ov == 8 and inter >= 128 and @rem(inter, 128) == 0 and
+            (si == 0 or @rem(si, 128) == 0) and @rem(hidden, ROWS * 4 * SGS) == 0)
+            return 8;
+        if (ov == 32) return 32;
+    }
+    if (!nax_on and inter >= 128 and @rem(inter, 512) != 0 and @rem(inter, 128) == 0 and
+        (si == 0 or @rem(si, 128) == 0) and @rem(hidden, ROWS * 4 * SGS) == 0)
+    {
+        return 8;
+    }
+    return 32;
+}
 
 pub const DOT16 = kernelSource("kernels/moe/moe_affine4_dot16.metal");
 
@@ -31,8 +52,8 @@ pub const DOWNRED_SOURCE = kernelSource("kernels/moe/moe_affine4_downred.metal")
 
 var gateup_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var downred_kernel: ?mlx.mlx_fast_metal_kernel = null;
-const GuCfgKey = struct { k: c_int, n: c_int, gs: c_int, topk: c_int, se: c_int, toks: c_int, bits: c_int, dt: mlx.mlx_dtype };
-const DrCfgKey = struct { i: c_int, h: c_int, gs: c_int, topk: c_int, toks: c_int, out_2d: bool, shared: bool, si: c_int, bits: c_int, dt: mlx.mlx_dtype };
+const GuCfgKey = struct { k: c_int, n: c_int, gs: c_int, topk: c_int, se: c_int, toks: c_int, bits: c_int, sh_bits: c_int, sh_gs: c_int, dt: mlx.mlx_dtype };
+const DrCfgKey = struct { i: c_int, h: c_int, gs: c_int, topk: c_int, toks: c_int, out_2d: bool, shared: bool, si: c_int, bits: c_int, sh_bits: c_int, sh_gs: c_int, sh_gated: bool, kl: c_int, dt: mlx.mlx_dtype };
 var gateup_cfgs = KernelCfgCache(GuCfgKey, 1, 32){};
 var downred_cfgs = KernelCfgCache(DrCfgKey, 1, 32){};
 var engaged = false;
@@ -118,6 +139,16 @@ pub const Shared = struct { down: mlx.mlx_array, logit: mlx.mlx_array };
 /// as extra gate+up slices and joined to the down sum at weight 1. Its rows are a multiple of N.
 pub const Ungated = struct { gate: Bank, up: Bank, down: Bank };
 
+/// A shared expert fused directly into both gate+up and down+reduce dispatches (1..8 tokens,
+/// independent bit-width and group size from the routed banks, gated when `logit` is set).
+pub const FusedShared = struct {
+    gate: Bank,
+    up: Bank,
+    down: Bank,
+    group_size: u32,
+    logit: ?mlx.mlx_array = null,
+};
+
 /// Pure pre-flight check on routed bank shapes, dtypes, and quantization geometry.
 /// Callers can invoke this before preparing optional shared-expert inputs or SwiGLU tables.
 pub fn banksEligible(dt: mlx.mlx_dtype, gate: Bank, up: Bank, down: Bank, group_size: u32) bool {
@@ -152,7 +183,14 @@ pub fn banksEligible(dt: mlx.mlx_dtype, gate: Bank, up: Bank, down: Bank, group_
 /// `inds` [TOPK] u32, `scores` [TOPK] in x's dtype, `sigtab` the SwiGLU table. Null outside
 /// the kernels' set (caller keeps its path). `views` (of the same banks) are what the kernels bind.
 pub fn decode(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: Bank, views: ?Views, shared: ?Shared, ungated: ?Ungated, inds: mlx.mlx_array, scores: mlx.mlx_array, sigtab: mlx.mlx_array, group_size: u32) !?mlx.mlx_array {
-    return decodeImpl(s, x, gate, up, down, views, shared, ungated, inds, scores, sigtab, group_size, 1, false);
+    const fused: ?FusedShared = if (ungated) |u| blk: {
+        // Legacy `Ungated` requires matching bit-width with routed banks (use `decodeFused` for mixed widths).
+        const gsh = mlx.getShape(gate.w);
+        const ush = mlx.getShape(u.gate.w);
+        if (gsh.len != 3 or ush.len != 2 or gsh[2] != ush[1]) return null;
+        break :blk .{ .gate = u.gate, .up = u.up, .down = u.down, .group_size = group_size, .logit = null };
+    } else null;
+    return decodeImpl(s, x, gate, up, down, views, shared, fused, inds, scores, sigtab, group_size, 1, false);
 }
 
 /// Multi-row twin of `decode` for 1..8 tokens (MTP verify / small-batch decode): `x` [R, hidden],
@@ -164,7 +202,20 @@ pub fn decodeRows(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, dow
     return decodeImpl(s, x, gate, up, down, views, shared, null, inds, scores, sigtab, group_size, xsh[0], true);
 }
 
-fn decodeImpl(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: Bank, views: ?Views, shared: ?Shared, ungated: ?Ungated, inds: mlx.mlx_array, scores: mlx.mlx_array, sigtab: mlx.mlx_array, group_size: u32, toks: c_int, out_2d: bool) !?mlx.mlx_array {
+/// Fused routed + shared expert decode for 1 token (`x` [H]) or 1..8 tokens (`x` [R, H]).
+/// Eliminates standalone shared-expert gate/up/SwiGLU/down/sigmoid dispatches.
+pub fn decodeFused(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: Bank, views: ?Views, fused: FusedShared, inds: mlx.mlx_array, scores: mlx.mlx_array, sigtab: mlx.mlx_array, group_size: u32) !?mlx.mlx_array {
+    const xsh = mlx.getShape(x);
+    if (xsh.len == 1) {
+        return decodeImpl(s, x, gate, up, down, views, null, fused, inds, scores, sigtab, group_size, 1, false);
+    }
+    if (xsh.len == 2 and xsh[0] >= 1 and xsh[0] <= 8) {
+        return decodeImpl(s, x, gate, up, down, views, null, fused, inds, scores, sigtab, group_size, xsh[0], true);
+    }
+    return null;
+}
+
+fn decodeImpl(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: Bank, views: ?Views, shared: ?Shared, fused: ?FusedShared, inds: mlx.mlx_array, scores: mlx.mlx_array, sigtab: mlx.mlx_array, group_size: u32, toks: c_int, out_2d: bool) !?mlx.mlx_array {
     if (!mlx.streamIsGpu(s) or toks < 1 or toks > 8) return null;
     const dt = mlx.mlx_array_dtype(x);
     if (!banksEligible(dt, gate, up, down, group_size)) return null;
@@ -190,14 +241,20 @@ fn decodeImpl(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: B
     }
     if (topk <= 0) return null;
     if (shared) |sh| {
+        if (fused != null) return null;
         if (sh.down.ctx == null or sh.logit.ctx == null) return null;
         if (mlx.mlx_array_dtype(sh.down) != dt or mlx.mlx_array_dtype(sh.logit) != dt) return null;
         if (mlx.mlx_array_size(sh.logit) != @as(usize, @intCast(toks))) return null;
         if (mlx.mlx_array_size(sh.down) != @as(usize, @intCast(toks)) * @as(usize, @intCast(hidden))) return null;
     }
     var si: c_int = 0;
-    if (ungated) |u| {
-        if (shared != null or toks != 1 or out_2d) return null;
+    var sh_bits: c_int = bits;
+    var sh_gs: c_int = gs;
+    var sh_gated: bool = false;
+    if (fused) |u| {
+        if (shared != null) return null;
+        if (u.group_size < 16 or u.group_size % 16 != 0 or u.group_size > std.math.maxInt(c_int)) return null;
+        sh_gs = @intCast(u.group_size);
         inline for (.{ u.gate, u.up, u.down }) |bk| {
             if (bk.w.ctx == null or bk.s.ctx == null or bk.b.ctx == null) return null;
             if (mlx.mlx_array_dtype(bk.s) != dt or mlx.mlx_array_dtype(bk.b) != dt or mlx.mlx_array_dtype(bk.w) != .uint32) return null;
@@ -206,14 +263,20 @@ fn decodeImpl(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: B
         const udsh = mlx.getShape(u.down.w);
         if (ush.len != 2 or udsh.len != 2 or !std.mem.eql(c_int, ush, mlx.getShape(u.up.w))) return null;
         si = ush[0];
-        if (si <= 0 or ush[1] * 32 != hidden * bits or udsh[0] != hidden or udsh[1] * 32 != si * bits) return null;
-        if (@rem(si, inter) != 0 or @rem(si, gs) != 0) return null;
-        // One group size for the whole layer: check exact scale/bias shapes on all three shared banks.
-        const want_sgu_sb = [_]c_int{ si, @divExact(hidden, gs) };
-        const want_sdn_sb = [_]c_int{ hidden, @divExact(si, gs) };
+        if (si <= 0 or @rem(ush[1] * 32, hidden) != 0) return null;
+        sh_bits = @divExact(ush[1] * 32, hidden);
+        if (!servesBits(sh_bits) or udsh[0] != hidden or udsh[1] * 32 != si * sh_bits) return null;
+        if (@rem(si, inter) != 0 or @rem(si, sh_gs) != 0 or @rem(hidden, sh_gs) != 0 or @rem(si, 16) != 0) return null;
+        const want_sgu_sb = [_]c_int{ si, @divExact(hidden, sh_gs) };
+        const want_sdn_sb = [_]c_int{ hidden, @divExact(si, sh_gs) };
         if (!std.mem.eql(c_int, mlx.getShape(u.gate.s), &want_sgu_sb) or !std.mem.eql(c_int, mlx.getShape(u.gate.b), &want_sgu_sb)) return null;
         if (!std.mem.eql(c_int, mlx.getShape(u.up.s), &want_sgu_sb) or !std.mem.eql(c_int, mlx.getShape(u.up.b), &want_sgu_sb)) return null;
         if (!std.mem.eql(c_int, mlx.getShape(u.down.s), &want_sdn_sb) or !std.mem.eql(c_int, mlx.getShape(u.down.b), &want_sdn_sb)) return null;
+        if (u.logit) |gl| {
+            if (gl.ctx == null or mlx.mlx_array_dtype(gl) != dt) return null;
+            if (mlx.mlx_array_size(gl) != @as(usize, @intCast(toks))) return null;
+            sh_gated = true;
+        }
     }
 
     if (gateup_kernel == null) {
@@ -225,35 +288,40 @@ fn decodeImpl(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: B
         downred_kernel = try makeKernel("mlxserve_moe_a4_downred", &ins, DOWNRED_SOURCE);
     }
     const bound = views orelse Views{ .gate = gate, .up = up, .down = down };
-    // Without a shared expert its operands are never read; any array of the right type binds.
-    const ug = ungated orelse Ungated{ .gate = bound.gate, .up = bound.up, .down = bound.down };
+    // Without a fused shared expert its operands are never read; any array of the right type binds.
+    const fs_gate = if (fused) |u| u.gate else bound.gate;
+    const fs_up = if (fused) |u| u.up else bound.up;
+    const fs_down = if (fused) |u| u.down else bound.down;
     const se = @divExact(si, inter);
-    const gu_z = if (toks == 1) topk + se else toks * topk;
-    const gkey = GuCfgKey{ .k = hidden, .n = inter, .gs = gs, .topk = topk, .se = se, .toks = toks, .bits = bits, .dt = dt };
+    const gu_z = toks * (topk + se);
+    const gkey = GuCfgKey{ .k = hidden, .n = inter, .gs = gs, .topk = topk, .se = se, .toks = toks, .bits = bits, .sh_bits = sh_bits, .sh_gs = sh_gs, .dt = dt };
     const gu_cfg = if (gateup_cfgs.get(gkey)) |hit| hit[0] else blk: {
-        const c = try buildCfg(&.{ gu_z, inter }, dt, .{ 32, @divExact(inter, ROWS), gu_z }, &.{ .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "TOKS", toks }, .{ "BITS", bits } });
+        const c = try buildCfg(&.{ gu_z, inter }, dt, .{ 32, @divExact(inter, ROWS), gu_z }, &.{ .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SE", se }, .{ "TOKS", toks }, .{ "BITS", bits }, .{ "SH_BITS", sh_bits }, .{ "SH_GS", sh_gs } });
         gateup_cfgs.put(gkey, .{c});
         break :blk c;
     };
-    const act = try runCfg(gateup_kernel.?, gu_cfg, &.{ x, bound.gate.w, bound.gate.s, bound.gate.b, bound.up.w, bound.up.s, bound.up.b, inds, sigtab, ug.gate.w, ug.gate.s, ug.gate.b, ug.up.w, ug.up.s, ug.up.b }, s);
+    const act = try runCfg(gateup_kernel.?, gu_cfg, &.{ x, bound.gate.w, bound.gate.s, bound.gate.b, bound.up.w, bound.up.s, bound.up.b, inds, sigtab, fs_gate.w, fs_gate.s, fs_gate.b, fs_up.w, fs_up.s, fs_up.b }, s);
     defer _ = mlx.mlx_array_free(act);
-    const sh = shared orelse Shared{ .down = scores, .logit = scores };
-    const dkey = DrCfgKey{ .i = inter, .h = hidden, .gs = gs, .topk = topk, .toks = toks, .out_2d = out_2d, .shared = shared != null, .si = si, .bits = bits, .dt = dt };
+    const sdown_arr = if (shared) |sh| sh.down else scores;
+    const glog_arr = if (fused) |u| (u.logit orelse scores) else if (shared) |sh| sh.logit else scores;
+    const kl = downRedKl(inter, hidden, si, device.naxAvailable());
+    const groups = @divExact(@as(c_int, 32), kl);
+    const dkey = DrCfgKey{ .i = inter, .h = hidden, .gs = gs, .topk = topk, .toks = toks, .out_2d = out_2d, .shared = shared != null, .si = si, .bits = bits, .sh_bits = sh_bits, .sh_gs = sh_gs, .sh_gated = sh_gated, .kl = kl, .dt = dt };
     const dr_cfg = if (downred_cfgs.get(dkey)) |hit| hit[0] else blk: {
         const out_sh: []const c_int = if (!out_2d) &.{hidden} else &.{ toks, hidden };
-        const c = try buildCfg(out_sh, dt, .{ 32, @divExact(hidden, ROWS), toks }, &.{ .{ "I", inter }, .{ "H", hidden }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "TOKS", toks }, .{ "SHARED", @intFromBool(shared != null) }, .{ "SI", si }, .{ "BITS", bits } });
+        const c = try buildCfg(out_sh, dt, .{ 32, @divExact(hidden, ROWS * groups), toks }, &.{ .{ "I", inter }, .{ "H", hidden }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "TOKS", toks }, .{ "SHARED", @intFromBool(shared != null) }, .{ "SI", si }, .{ "BITS", bits }, .{ "SH_BITS", sh_bits }, .{ "SH_GS", sh_gs }, .{ "SH_GATED", @intFromBool(sh_gated) }, .{ "KL", kl } });
         downred_cfgs.put(dkey, .{c});
         break :blk c;
     };
-    const y = try runCfg(downred_kernel.?, dr_cfg, &.{ act, bound.down.w, bound.down.s, bound.down.b, inds, scores, sh.down, sh.logit, ug.down.w, ug.down.s, ug.down.b }, s);
+    const y = try runCfg(downred_kernel.?, dr_cfg, &.{ act, bound.down.w, bound.down.s, bound.down.b, inds, scores, sdown_arr, glog_arr, fs_down.w, fs_down.s, fs_down.b }, s);
     if (out_2d) {
         if (!engaged_rows) {
             engaged_rows = true;
-            log.info("[moe] affine-{d} multi-row decode kernels engaged: toks={d} topk={d} inter={d} hidden={d} gs={d} shared={}\n", .{ bits, toks, topk, inter, hidden, gs, shared != null });
+            log.info("[moe] affine-{d} multi-row decode kernels engaged: toks={d} topk={d} inter={d} hidden={d} gs={d} kl={d} shared={} fused_shared={d}(b{d}/g{d}/gated={})\n", .{ bits, toks, topk, inter, hidden, gs, kl, shared != null, si, sh_bits, sh_gs, sh_gated });
         }
     } else if (!engaged) {
         engaged = true;
-        log.info("[moe] affine-{d} decode kernels engaged: topk={d} inter={d} hidden={d} gs={d} ungated_shared={d}\n", .{ bits, topk, inter, hidden, gs, si });
+        log.info("[moe] affine-{d} decode kernels engaged: topk={d} inter={d} hidden={d} gs={d} kl={d} fused_shared={d}(b{d}/g{d}/gated={})\n", .{ bits, topk, inter, hidden, gs, kl, si, sh_bits, sh_gs, sh_gated });
     }
     return y;
 }
@@ -829,4 +897,192 @@ test "moe_affine4 validates bounds: 2D decode decline, R=0/9, topk=0, mismatched
     try testing.expect((try decodeRows(s, x2_1, gq.b, gq.b, dq.b, null, null, ind0, sc0, sigtab, 64)) == null);
     try testing.expect((try decodeRows(s, x2_1, gq.b, gq.b, dq.b, null, null, ind1, sc1, sigtab, 32)) == null);
     try testing.expect((try decodeRows(s, x2_1, gq.b, gq.b, dq.b, null, null, ind1, sc1, bad_sig, 64)) == null);
+}
+
+test "downRedKl selects KL=8 for non-512-aligned 128-multiple inter off NAX" {
+    try testing.expectEqual(@as(c_int, 8), downRedKl(640, 2560, 640, false));
+    try testing.expectEqual(@as(c_int, 8), downRedKl(640, 2560, 0, false));
+    try testing.expectEqual(@as(c_int, 32), downRedKl(640, 2560, 640, true));
+    try testing.expectEqual(@as(c_int, 32), downRedKl(512, 2560, 512, false));
+    try testing.expectEqual(@as(c_int, 32), downRedKl(640, 2560, 64, false));
+    try testing.expectEqual(@as(c_int, 32), downRedKl(640, 16, 0, false));
+}
+
+fn fusedSharedCase(comptime r_bits: c_int, comptime sh_bits: c_int, comptime gs: u32, comptime dt: mlx.mlx_dtype, comptime H: c_int, comptime I: c_int, comptime SI: c_int, comptime R: c_int, comptime gated: bool) !void {
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0xF5ED + @as(u64, @intCast(r_bits * 7 + sh_bits * 13 + R * 31 + H)));
+    const rnd = prng.random();
+    const E: c_int = 8;
+    const TOPK: c_int = 4;
+    const Q = struct { b: Bank, deq: mlx.mlx_array };
+    var banks: [3]Q = undefined;
+    var sh_banks: [3]Q = undefined;
+    for (&banks, [_][3]c_int{ .{ E, I, H }, .{ E, I, H }, .{ E, H, I } }) |*bk, sh| {
+        const w = try randDtype(rnd, &sh, 0.05, dt, s);
+        defer _ = mlx.mlx_array_free(w);
+        const q = try quantGs(w, r_bits, @intCast(gs), s);
+        bk.* = .{ .b = q.b, .deq = q.deq };
+    }
+    for (&sh_banks, [_][2]c_int{ .{ SI, H }, .{ SI, H }, .{ H, SI } }) |*bk, sh| {
+        const w = try randDtype(rnd, &sh, 0.05, dt, s);
+        defer _ = mlx.mlx_array_free(w);
+        const q = try quantGs(w, sh_bits, @intCast(gs), s);
+        bk.* = .{ .b = q.b, .deq = q.deq };
+    }
+    defer for (banks ++ sh_banks) |bk| {
+        freeBank(bk.b);
+        _ = mlx.mlx_array_free(bk.deq);
+    };
+
+    const x_shape: []const c_int = if (R == 1) &.{H} else &.{ R, H };
+    const k_shape: []const c_int = if (R == 1) &.{TOPK} else &.{ R, TOPK };
+    const x = try randDtype(rnd, x_shape, 1.0, dt, s);
+    defer _ = mlx.mlx_array_free(x);
+    var idx_buf: [8 * TOPK]u32 = undefined;
+    for (0..@intCast(R * TOPK)) |k| idx_buf[k] = @intCast((k * 3 + 1) % @as(usize, @intCast(E)));
+    const inds = mlx.mlx_array_new_data(&idx_buf, k_shape.ptr, @intCast(k_shape.len), .uint32);
+    defer _ = mlx.mlx_array_free(inds);
+    const scores = try randDtype(rnd, k_shape, 0.4, dt, s);
+    defer _ = mlx.mlx_array_free(scores);
+    const glog = try randDtype(rnd, &.{R}, 2.0, dt, s);
+    defer _ = mlx.mlx_array_free(glog);
+    const sigtab = try @import("../mlp/fused_activations.zig").swigluSigTable(s, dt, std.heap.c_allocator);
+
+    const fs: FusedShared = .{
+        .gate = sh_banks[0].b,
+        .up = sh_banks[1].b,
+        .down = sh_banks[2].b,
+        .group_size = gs,
+        .logit = if (gated) glog else null,
+    };
+    const fused = (try decodeFused(s, x, banks[0].b, banks[1].b, banks[2].b, null, fs, inds, scores, sigtab, gs)) orelse return error.DecodeDeclined;
+    defer _ = mlx.mlx_array_free(fused);
+
+    // Reference chain: routed decode + MLX quantized_matmul shared expert + optional sigmoid gate.
+    const routed = if (R == 1)
+        (try decode(s, x, banks[0].b, banks[1].b, banks[2].b, null, null, null, inds, scores, sigtab, gs)) orelse return error.DecodeDeclined
+    else
+        (try decodeRows(s, x, banks[0].b, banks[1].b, banks[2].b, null, null, inds, scores, sigtab, gs)) orelse return error.DecodeDeclined;
+    defer _ = mlx.mlx_array_free(routed);
+
+    var sg = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sg);
+    try mlx.check(mlx.mlx_quantized_matmul(&sg, x, sh_banks[0].b.w, sh_banks[0].b.s, sh_banks[0].b.b, true, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(sh_bits), "affine", s));
+    var su = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(su);
+    try mlx.check(mlx.mlx_quantized_matmul(&su, x, sh_banks[1].b.w, sh_banks[1].b.s, sh_banks[1].b.b, true, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(sh_bits), "affine", s));
+    var ssig = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ssig);
+    try mlx.check(mlx.mlx_sigmoid(&ssig, sg, s));
+    var ssilu = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ssilu);
+    try mlx.check(mlx.mlx_multiply(&ssilu, sg, ssig, s));
+    var sact = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sact);
+    try mlx.check(mlx.mlx_multiply(&sact, ssilu, su, s));
+    var sdown = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sdown);
+    try mlx.check(mlx.mlx_quantized_matmul(&sdown, sact, sh_banks[2].b.w, sh_banks[2].b.s, sh_banks[2].b.b, true, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(sh_bits), "affine", s));
+    var sh_term = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sh_term);
+    if (gated) {
+        var gl_sig = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gl_sig);
+        try mlx.check(mlx.mlx_sigmoid(&gl_sig, glog, s));
+        var gl_b = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gl_b);
+        if (R == 1) {
+            try mlx.check(mlx.mlx_array_set(&gl_b, gl_sig));
+        } else {
+            try mlx.check(mlx.mlx_reshape(&gl_b, gl_sig, &.{ R, 1 }, 2, s));
+        }
+        try mlx.check(mlx.mlx_multiply(&sh_term, gl_b, sdown, s));
+    } else {
+        try mlx.check(mlx.mlx_array_set(&sh_term, sdown));
+    }
+    var chain = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(chain);
+    try mlx.check(mlx.mlx_add(&chain, routed, sh_term, s));
+
+    // f64 truth over dequantized weights.
+    const xh = try readF32(x, s);
+    defer testing.allocator.free(xh);
+    const sch = try readF32(scores, s);
+    defer testing.allocator.free(sch);
+    const glh = try readF32(glog, s);
+    defer testing.allocator.free(glh);
+    var deq: [6][]f32 = undefined;
+    for (&deq, banks ++ sh_banks) |*o, bk| o.* = try readF32(bk.deq, s);
+    defer for (deq) |d| testing.allocator.free(d);
+    const truth = try testing.allocator.alloc(f64, @intCast(R * H));
+    defer testing.allocator.free(truth);
+    @memset(truth, 0);
+    const act_e = try testing.allocator.alloc(f64, @intCast(@max(I, SI)));
+    defer testing.allocator.free(act_e);
+    for (0..@intCast(R)) |r| {
+        const xr = xh[r * @as(usize, @intCast(H)) ..][0..@intCast(H)];
+        const out_r = truth[r * @as(usize, @intCast(H)) ..][0..@intCast(H)];
+        for (0..@intCast(TOPK)) |k| {
+            const e: usize = idx_buf[r * @as(usize, @intCast(TOPK)) + k];
+            const w: f64 = sch[r * @as(usize, @intCast(TOPK)) + k];
+            for (0..@intCast(I)) |n| {
+                var gs_v: f64 = 0;
+                var us_v: f64 = 0;
+                const base = (e * @as(usize, @intCast(I)) + n) * @as(usize, @intCast(H));
+                for (0..@intCast(H)) |j| {
+                    gs_v += @as(f64, deq[0][base + j]) * xr[j];
+                    us_v += @as(f64, deq[1][base + j]) * xr[j];
+                }
+                act_e[n] = gs_v / (1.0 + @exp(-gs_v)) * us_v;
+            }
+            for (0..@intCast(H)) |h| {
+                var acc: f64 = 0;
+                const base = (e * @as(usize, @intCast(H)) + h) * @as(usize, @intCast(I));
+                for (0..@intCast(I)) |n| acc += @as(f64, deq[2][base + n]) * act_e[n];
+                out_r[h] += w * acc;
+            }
+        }
+        const sh_w: f64 = if (gated) 1.0 / (1.0 + @exp(-@as(f64, glh[r]))) else 1.0;
+        for (0..@intCast(SI)) |n| {
+            var gs_v: f64 = 0;
+            var us_v: f64 = 0;
+            const base = n * @as(usize, @intCast(H));
+            for (0..@intCast(H)) |j| {
+                gs_v += @as(f64, deq[3][base + j]) * xr[j];
+                us_v += @as(f64, deq[4][base + j]) * xr[j];
+            }
+            act_e[n] = gs_v / (1.0 + @exp(-gs_v)) * us_v;
+        }
+        for (0..@intCast(H)) |h| {
+            var acc: f64 = 0;
+            const base = h * @as(usize, @intCast(SI));
+            for (0..@intCast(SI)) |n| acc += @as(f64, deq[5][base + n]) * act_e[n];
+            out_r[h] += sh_w * acc;
+        }
+    }
+
+    const hf = try readF32(fused, s);
+    defer testing.allocator.free(hf);
+    const hc = try readF32(chain, s);
+    defer testing.allocator.free(hc);
+    var se_f: f64 = 0;
+    var se_c: f64 = 0;
+    for (hf, hc, truth) |f, c, t| {
+        try testing.expect(std.math.isFinite(f));
+        se_f += (f - t) * (f - t);
+        se_c += (c - t) * (c - t);
+    }
+    const rms_f = @sqrt(se_f / @as(f64, @floatFromInt(R * H)));
+    const rms_c = @sqrt(se_c / @as(f64, @floatFromInt(R * H)));
+    try testing.expect(rms_f <= rms_c * 1.15 + 1e-5);
+}
+
+test "moe_affine4.decodeFused: 4-bit routed + 8-bit gated shared (Flash Next I=640 KL=8, R=1 and R=4, bf16 and fp16)" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    downred_kl_override = 8;
+    defer downred_kl_override = null;
+    try fusedSharedCase(4, 8, 64, .bfloat16, 256, 640, 640, 1, true);
+    try fusedSharedCase(4, 8, 64, .bfloat16, 256, 640, 640, 4, true);
+    try fusedSharedCase(4, 8, 64, .float16, 256, 640, 640, 3, true);
+    try fusedSharedCase(4, 4, 64, .bfloat16, 256, 384, 768, 2, false);
 }

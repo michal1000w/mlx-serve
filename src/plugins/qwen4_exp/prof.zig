@@ -59,15 +59,16 @@ pub const Qwen4FwdProf = struct {
         self.layer_ns = 0;
     }
 
-    pub fn report(self: *const Qwen4FwdProf, seq_len: c_int, kv: usize, capture: bool, gdn_layers: u32, attn_layers: u32) void {
-        if (self.ops) log.info("[qwen4-ops] S={d} ple {d} hcRead {d} gdn {d} attn {d} hcWrite {d} mlp {d} moeFused {d} moeSorted {d}\n", .{ seq_len, self.op_ns[0], self.op_ns[1], self.op_ns[2], self.op_ns[3], self.op_ns[4], self.op_ns[5], gather_qmv_rows.moeStats().moe_rows_fused_layers, gather_qmv_rows.moeStats().moe_sorted_layers });
+    pub fn report(self: *const Qwen4FwdProf, batch: c_int, seq_len: c_int, kv: usize, capture: bool, gdn_layers: u32, attn_layers: u32) void {
+        if (self.ops) log.info("[qwen4-ops] B={d} S={d} ple {d} hcRead {d} gdn {d} attn {d} hcWrite {d} mlp {d} moeFused {d} moeSorted {d}\n", .{ batch, seq_len, self.op_ns[0], self.op_ns[1], self.op_ns[2], self.op_ns[3], self.op_ns[4], self.op_ns[5], gather_qmv_rows.moeStats().moe_rows_fused_layers, gather_qmv_rows.moeStats().moe_sorted_layers });
         if (!self.timing) return;
         const ms = struct {
             fn f(n: u64) f64 {
                 return @as(f64, @floatFromInt(n)) / 1e6;
             }
         }.f;
-        log.info("[qwen4-prof] S={d} kv={d} capture={} gdn {d:.3} ms ({d} us, {d} layers, {d:.3}/layer) attn {d:.3} ms ({d} us, {d} layers, {d:.3}/layer) ple-layer {d:.3} ms ({d} us)\n", .{
+        log.info("[qwen4-prof] B={d} S={d} kv={d} capture={} gdn {d:.3} ms ({d} us, {d} layers, {d:.3}/layer) attn {d:.3} ms ({d} us, {d} layers, {d:.3}/layer) ple-layer {d:.3} ms ({d} us)\n", .{
+            batch,
             seq_len,
             kv,
             capture,

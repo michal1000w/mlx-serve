@@ -432,7 +432,7 @@ pub const Slot = struct {
         self.cache.deinit();
         if (self.ssm_entries) |entries| {
             if (self.model.transformer) |xfm| {
-                if (xfm.qwen4Trunk()) |t| t.group_kv_qsa.dropEntries(entries);
+                if (xfm.qwen4Trunk()) |t| t.ssmGroupDrop(entries);
                 xfm.ssmGroupDrop(entries);
             }
             for (entries) |*e| {

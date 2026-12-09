@@ -90,7 +90,7 @@ fn vqmmAccLines(comptime m: usize, comptime j: usize, comptime idx: []const u8) 
 fn vqmmColumnLoad(comptime j: usize) []const u8 {
     comptime {
         @setEvalBranchQuota(200_000);
-        return std.fmt.comptimePrint(kernelSource("kernels/linear/vqmm_column_load.fmt.metal"), .{ j, j, j, j, j, j, j, j, j, j, j });
+        return std.fmt.comptimePrint(kernelSource("kernels/linear/vqmm_column_load.fmt.metal"), .{ j, j, j, j, j, j, j, j, j, j, j, j });
     }
 }
 
@@ -103,7 +103,7 @@ fn vqmmColumnChain(comptime m: usize, comptime j: usize) []const u8 {
         @setEvalBranchQuota(200_000);
         const acc_ki = vqmmAccLines(m, j, "ki");
         const acc_hi = vqmmAccLines(m, j, "4 + ki");
-        return std.fmt.comptimePrint(kernelSource("kernels/linear/vqmm_column_chain.fmt.metal"), .{ j, j, j, acc_ki, j, acc_ki, j, acc_ki, j, acc_ki, j, acc_hi });
+        return std.fmt.comptimePrint(kernelSource("kernels/linear/vqmm_column_chain.fmt.metal"), .{ j, j, j, acc_ki, j, j, acc_ki, acc_hi, j, acc_ki, j, acc_ki, j, acc_hi });
     }
 }
 
@@ -447,6 +447,13 @@ pub fn mixedPlainShapeEnabled(bits: u32, group_size: u32, n: c_int) bool {
     return (group_size == 64 or group_size == 128) and n >= MIXED_PLAIN_MIN_N;
 }
 
+/// Extends `mixedPlainShapeEnabled` with the measured pre-M4 (`tile == .off`) 8-bit verify lane
+/// at M 2..7 (wide projections >= MIXED_PLAIN_MIN_N), leaving M4/M5 dispatch unchanged.
+pub fn mixedPlainShapeFor(bits: u32, group_size: u32, n: c_int, m: c_int, tile: VqmmTile) bool {
+    if (mixedPlainShapeEnabled(bits, group_size, n)) return true;
+    return tile == .off and bits == 8 and (group_size == 64 or group_size == 128) and n >= MIXED_PLAIN_MIN_N and m >= 2 and m <= 7;
+}
+
 /// The N below which the byte-addressed unpack loses to stock (27B's 1024-wide
 /// K/V projections), and the reason force-all-shapes gives back most of the win.
 pub const MIXED_PLAIN_MIN_N: c_int = 2560;
@@ -462,6 +469,11 @@ pub var vqmm_mixed_nax_test_force: ?bool = null;
 pub fn mixedPlainEnabled(bits: u32, group_size: u32, n: c_int) bool {
     if (vqmm_mixed_plain_test_force) |v| return v;
     return mixedPlainShapeEnabled(bits, group_size, n);
+}
+
+pub fn mixedPlainEnabledFor(bits: u32, group_size: u32, n: c_int, m: c_int, tile: VqmmTile) bool {
+    if (vqmm_mixed_plain_test_force) |v| return v;
+    return mixedPlainShapeFor(bits, group_size, n, m, tile);
 }
 
 /// Pure lane selection for the verify-qmm family (hermetically pinned by
@@ -511,6 +523,13 @@ pub fn vqmmLaneForTile(m: c_int, K: c_int, N: c_int, tile: VqmmTile, nax_min_m: 
     return if (N >= 100000) .msg else .splitk;
 }
 
+/// On pre-M4 GPUs at 8-bit, wide projections (N >= 8192, e.g. GDN in_proj_qkvz) and M=7
+/// avoid split-K's tiny-TG thrash by taking the barrier-free multi-simdgroup tile.
+pub fn mixedPlainLane(base: VqmmLane, bits: u32, N: c_int, m: c_int, tile: VqmmTile) VqmmLane {
+    if (base == .splitk and bits == 8 and tile == .off and (N >= 8192 or m == 7)) return .msg;
+    return base;
+}
+
 /// Verify-width qmm dispatch (three lanes; see vqmmLaneFor). Returns the
 /// [.., M, N] product when the shape is eligible — split-K (M 2..7),
 /// msg wide tile (M 2..7 at huge N), or the NAX m16 tile (M 8..16,
@@ -547,7 +566,7 @@ pub fn verifyQmm(
     // values (5/6-bit rows are byte-packed but still exposed as uint32 arrays).
     if (@as(i64, wsh[1]) * 32 != @as(i64, K) * @as(i64, bits)) return null;
     const tile = verifyQmmTile();
-    const lane = vqmmLaneForTile(m, K, N, tile, naxMinMForBits(bits));
+    const lane = mixedPlainLane(vqmmLaneForTile(m, K, N, tile, naxMinMForBits(bits)), bits, N, m, tile);
     // The shader tile is measured at 4-bit only; other widths stay on stock.
     if (lane == .nax and tile == .shader and bits != 4) return null;
     if (bits != 4) switch (lane) {
@@ -556,7 +575,7 @@ pub fn verifyQmm(
         // NAX tile validated, so 5/6/8-bit no longer fall through to stock on
         // every M1-M4 machine — but adoption is per-shape and measured.
         .splitk, .msg => {
-            if (!mixedPlainEnabled(bits, group_size, N)) return null;
+            if (!mixedPlainEnabledFor(bits, group_size, N, m, tile)) return null;
             // A lane that silently declines is indistinguishable from one that
             // is merely slow, so every A/B arm has to be readable from its own
             // log rather than from the env it was launched with.

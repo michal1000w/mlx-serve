@@ -28,8 +28,8 @@ var qmv_gu_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var qmv_dn_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 const TilesCfgKey = struct { max_t: usize, bm: c_int };
-const GuCfgKey = struct { routes: c_int, max_t: usize, dt: mlx.mlx_dtype, bits: u32, gs: u32, k: usize, n: usize, wk: c_int, tn: c_int, max_tm: c_int, joined: bool, clamp: bool, wts: bool, gsc: bool, usc: bool };
-const DnCfgKey = struct { routes: c_int, max_t: usize, dt: mlx.mlx_dtype, bits: u32, gs: u32, k: usize, n: usize, wk: c_int, tn: c_int, max_tm: c_int };
+const GuCfgKey = struct { routes: c_int, max_t: usize, dt: mlx.mlx_dtype, bits: u32, gs: u32, k: usize, n: usize, wk: c_int, wm: c_int, wn: c_int, tn: c_int, max_tm: c_int, joined: bool, clamp: bool, wts: bool, gsc: bool, usc: bool };
+const DnCfgKey = struct { routes: c_int, max_t: usize, dt: mlx.mlx_dtype, bits: u32, gs: u32, k: usize, n: usize, wk: c_int, wm: c_int, wn: c_int, tn: c_int, max_tm: c_int };
 const QmvGuCfgKey = struct { routes: c_int, max_t: usize, dt: mlx.mlx_dtype, bits: u32, gs: u32, k: usize, n: usize, joined: bool, clamp: bool, wts: bool, gsc: bool, usc: bool };
 const QmvDnCfgKey = struct { routes: c_int, max_t: usize, dt: mlx.mlx_dtype, bits: u32, gs: u32, k: usize, n: usize };
 
@@ -74,7 +74,8 @@ pub fn serves(bits: u32, gs: u32, n: usize, k: usize, experts: usize) bool {
 }
 
 pub fn qmvServes(bits: u32, gs: u32, n: usize, k: usize, experts: usize) bool {
-    return serves(bits, gs, n, k, experts) and k >= 256 and k % 256 == 0;
+    // At K == 128 half the simdgroup stays idle on the tail pass; real models have K >= 256 (e.g. 640).
+    return k >= 256 and serves(bits, gs, n, k, experts);
 }
 
 pub fn maxTiles(routes: usize, experts: usize, bm: usize) usize {
@@ -137,14 +138,29 @@ pub const GuOpts = struct {
     clamp_limit: f32 = 0,
     wts: mlx.mlx_array = .{ .ctx = null },
     wk: c_int = 4,
+    wm: c_int = 1,
+    wn: c_int = 1,
+    tn: c_int = 4,
+};
+
+pub const DnOpts = struct {
+    wk: c_int = 4,
+    wm: c_int = 1,
+    wn: c_int = 1,
     tn: c_int = 4,
 };
 
 /// Fused Gate+Up+SwiGLU over sorted tiles: returns `[R, inter]` in `x`'s dtype.
 /// For joined `[E, 2*inter, K_w]` bank (DeepSeek-V4.1), set `opts.joined = true` and pass the same bank for `gate` and `up`.
 pub fn fusedGateUp(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, xrow: mlx.mlx_array, t: Tiles, opts: GuOpts) !?mlx.mlx_array {
-    if (!mlx.streamIsGpu(s) or gate.b.ctx == null or up.b.ctx == null or (t.bm != 8 and t.bm != 16) or t.max_tiles == 0) return null;
-    if (opts.wk < 1 or opts.wk > 32 or opts.tn < 1) return null;
+    if (!mlx.streamIsGpu(s) or gate.b.ctx == null or up.b.ctx == null or t.max_tiles == 0) return null;
+    if (opts.wk < 1 or opts.wm < 1 or opts.wn < 1 or opts.tn < 1) return null;
+    if (opts.wk > 1 and (opts.wm != 1 or opts.wn != 1)) return null;
+    const n_sgs: c_int = opts.wk * opts.wm * opts.wn;
+    if (n_sgs < 1 or n_sgs > 32) return null;
+    if (@rem(t.bm, 8 * opts.wm) != 0) return null;
+    const max_tm: c_int = @divExact(t.bm, 8 * opts.wm);
+    if (max_tm != 1 and max_tm != 2) return null;
     if (gate.bits != up.bits or gate.gs != up.gs) return null;
     const dt = mlx.mlx_array_dtype(x);
     if (dt != .bfloat16 and dt != .float16) return null;
@@ -162,7 +178,7 @@ pub fn fusedGateUp(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, xr
     const e: usize = @intCast(ws[0]);
     const n: usize = if (opts.joined) @as(usize, @intCast(ws[1])) / 2 else @intCast(ws[1]);
     const k: usize = @intCast(xs[1]);
-    const bn: usize = @intCast(8 * opts.tn);
+    const bn: usize = @intCast(8 * opts.tn * opts.wn);
     if (!serves(gate.bits, gate.gs, n, k, e) or n % bn != 0 or @as(usize, @intCast(ws[2])) * 32 != k * gate.bits) return null;
     const routes: c_int = xrs[0];
 
@@ -191,8 +207,7 @@ pub fn fusedGateUp(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, xr
     defer _ = mlx.mlx_array_free(us_f);
     if (has_us) try mlx.check(mlx.mlx_astype(&us_f, up.expert_scale, .float32, s)) else _ = mlx.mlx_array_set(&us_f, lim_arr);
 
-    const tg_x: c_int = 32 * opts.wk;
-    const max_tm: c_int = @divExact(t.bm, 8);
+    const tg_x: c_int = 32 * n_sgs;
     const gkey = GuCfgKey{
         .routes = routes,
         .max_t = t.max_tiles,
@@ -202,6 +217,8 @@ pub fn fusedGateUp(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, xr
         .k = k,
         .n = n,
         .wk = opts.wk,
+        .wm = opts.wm,
+        .wn = opts.wn,
         .tn = opts.tn,
         .max_tm = max_tm,
         .joined = opts.joined,
@@ -223,6 +240,8 @@ pub fn fusedGateUp(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, xr
             .{ "K", @as(c_int, @intCast(k)) },
             .{ "N", @as(c_int, @intCast(n)) },
             .{ "WK", opts.wk },
+            .{ "WM", opts.wm },
+            .{ "WN", opts.wn },
             .{ "TN", opts.tn },
             .{ "MAX_TM", max_tm },
             .{ "JOINED", @as(c_int, @intFromBool(opts.joined)) },
@@ -264,8 +283,18 @@ pub fn fusedGateUp(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, xr
 
 /// Fast register-direct QMV-MMA Down projection over sorted tiles: `x` `[R, K]` -> `[R, N]`.
 pub fn fusedDown(s: mlx.mlx_stream, x: mlx.mlx_array, down: Bank, t: Tiles, wk: c_int, tn: c_int) !?mlx.mlx_array {
-    if (!mlx.streamIsGpu(s) or down.b.ctx == null or (t.bm != 8 and t.bm != 16) or t.max_tiles == 0) return null;
-    if (wk < 1 or wk > 32 or tn < 1) return null;
+    return fusedDownOpts(s, x, down, t, .{ .wk = wk, .tn = tn });
+}
+
+pub fn fusedDownOpts(s: mlx.mlx_stream, x: mlx.mlx_array, down: Bank, t: Tiles, opts: DnOpts) !?mlx.mlx_array {
+    if (!mlx.streamIsGpu(s) or down.b.ctx == null or t.max_tiles == 0) return null;
+    if (opts.wk < 1 or opts.wm < 1 or opts.wn < 1 or opts.tn < 1) return null;
+    if (opts.wk > 1 and (opts.wm != 1 or opts.wn != 1)) return null;
+    const n_sgs: c_int = opts.wk * opts.wm * opts.wn;
+    if (n_sgs < 1 or n_sgs > 32) return null;
+    if (@rem(t.bm, 8 * opts.wm) != 0) return null;
+    const max_tm: c_int = @divExact(t.bm, 8 * opts.wm);
+    if (max_tm != 1 and max_tm != 2) return null;
     const dt = mlx.mlx_array_dtype(x);
     if (dt != .bfloat16 and dt != .float16) return null;
     if (mlx.mlx_array_dtype(down.w) != .uint32 or mlx.mlx_array_dtype(down.s) != dt or mlx.mlx_array_dtype(down.b) != dt) return null;
@@ -276,7 +305,7 @@ pub fn fusedDown(s: mlx.mlx_stream, x: mlx.mlx_array, down: Bank, t: Tiles, wk: 
     const e: usize = @intCast(ws[0]);
     const n: usize = @intCast(ws[1]);
     const k: usize = @intCast(xs[1]);
-    const bn: usize = @intCast(8 * tn);
+    const bn: usize = @intCast(8 * opts.tn * opts.wn);
     if (!serves(down.bits, down.gs, n, k, e) or n % bn != 0 or @as(usize, @intCast(ws[2])) * 32 != k * down.bits) return null;
     const routes: c_int = xs[0];
 
@@ -288,9 +317,8 @@ pub fn fusedDown(s: mlx.mlx_stream, x: mlx.mlx_array, down: Bank, t: Tiles, wk: 
         DN_SOURCE,
         HEADER_SOURCE,
     );
-    const tg_x: c_int = 32 * wk;
-    const max_tm: c_int = @divExact(t.bm, 8);
-    const dkey = DnCfgKey{ .routes = routes, .max_t = t.max_tiles, .dt = dt, .bits = down.bits, .gs = down.gs, .k = k, .n = n, .wk = wk, .tn = tn, .max_tm = max_tm };
+    const tg_x: c_int = 32 * n_sgs;
+    const dkey = DnCfgKey{ .routes = routes, .max_t = t.max_tiles, .dt = dt, .bits = down.bits, .gs = down.gs, .k = k, .n = n, .wk = opts.wk, .wm = opts.wm, .wn = opts.wn, .tn = opts.tn, .max_tm = max_tm };
     const cfg = if (dn_cfgs.get(dkey)) |hit| hit[0] else blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
@@ -303,8 +331,10 @@ pub fn fusedDown(s: mlx.mlx_stream, x: mlx.mlx_array, down: Bank, t: Tiles, wk: 
             .{ "GS", @as(c_int, @intCast(down.gs)) },
             .{ "K", @as(c_int, @intCast(k)) },
             .{ "N", @as(c_int, @intCast(n)) },
-            .{ "WK", wk },
-            .{ "TN", tn },
+            .{ "WK", opts.wk },
+            .{ "WM", opts.wm },
+            .{ "WN", opts.wn },
+            .{ "TN", opts.tn },
             .{ "MAX_TM", max_tm },
         }) |kv| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, kv[0], kv[1]));
         dn_cfgs.put(dkey, .{c});
@@ -330,7 +360,7 @@ pub fn fusedDown(s: mlx.mlx_stream, x: mlx.mlx_array, down: Bank, t: Tiles, wk: 
     return out;
 }
 
-/// Coalesced multi-row affine QMV fused Gate+Up+SwiGLU over sorted `QMV_BM`-row tiles (sparse batches, `K % 256 == 0`).
+/// Coalesced multi-row affine QMV fused Gate+Up+SwiGLU over sorted `QMV_BM`-row tiles (sparse batches, `K % 128 == 0`).
 pub fn qmvGateUp(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, xrow: mlx.mlx_array, t: Tiles, opts: GuOpts) !?mlx.mlx_array {
     if (!mlx.streamIsGpu(s) or gate.b.ctx == null or up.b.ctx == null or t.bm != QMV_BM or t.max_tiles == 0) return null;
     if (gate.bits != up.bits or gate.gs != up.gs) return null;
@@ -441,7 +471,7 @@ pub fn qmvGateUp(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, xrow
     return out;
 }
 
-/// Coalesced multi-row affine QMV Down projection over sorted `QMV_BM`-row tiles (sparse batches, `K % 256 == 0`).
+/// Coalesced multi-row affine QMV Down projection over sorted `QMV_BM`-row tiles (sparse batches, `K % 128 == 0`).
 pub fn qmvDown(s: mlx.mlx_stream, x: mlx.mlx_array, down: Bank, t: Tiles) !?mlx.mlx_array {
     if (!mlx.streamIsGpu(s) or down.b.ctx == null or t.bm != QMV_BM or t.max_tiles == 0) return null;
     const dt = mlx.mlx_array_dtype(x);
@@ -771,4 +801,228 @@ test "rowsFused joined bank, expert_scale, float16, BM=8, and route pack/reduce 
         for (0..K_r) |j| acc += dn_h[inv_p[t * K_r + j] * INTER + h];
         try testing.expectApproxEqAbs(acc, red_h[t * INTER + h], 1e-4);
     };
+}
+
+// Bar: rows_qmv declines K=128 and handles K >= 256, K % 128 == 0 odd-128 tails (384, 640) accurately across widths and group sizes.
+test "rowsQmv odd-128 K tails (384, 640) match fusedGateUp/fusedDown reference and decline K=128" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const E = 4;
+    const runs = [_]u32{ 1, 4, 5, 2 };
+    var eid_h: [12]u32 = undefined;
+    var xrow_h: [12]u32 = undefined;
+    var R: usize = 0;
+    for (runs, 0..) |len, e| for (0..len) |_| {
+        eid_h[R] = @intCast(e);
+        xrow_h[R] = @intCast(R % 7);
+        R += 1;
+    };
+    const eid = mlx.mlx_array_new_data(&eid_h, &[_]c_int{@intCast(R)}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(eid);
+    const xrow = mlx.mlx_array_new_data(&xrow_h, &[_]c_int{@intCast(R)}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(xrow);
+    var mtiles = try buildTiles(s, eid, E, TILE_BM);
+    defer mtiles.deinit();
+    var qtiles = try buildTiles(s, eid, E, QMV_BM);
+    defer qtiles.deinit();
+
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 73));
+
+    for ([_]usize{ 128, 384, 640 }) |K_dim| {
+        const N_dim: usize = 128;
+        var x = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x);
+        try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ 7, @intCast(K_dim) }, 2, .bfloat16, 0, 1, key, s));
+        var wf_g = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wf_g);
+        try mlx.check(mlx.mlx_random_normal(&wf_g, &[_]c_int{ E, N_dim, @intCast(K_dim) }, 3, .bfloat16, 0, 0.2, key, s));
+        var wf_u = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wf_u);
+        try mlx.check(mlx.mlx_random_normal(&wf_u, &[_]c_int{ E, N_dim, @intCast(K_dim) }, 3, .bfloat16, 0, 0.2, key, s));
+        var wf_d = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wf_d);
+        try mlx.check(mlx.mlx_random_normal(&wf_d, &[_]c_int{ E, N_dim, @intCast(K_dim) }, 3, .bfloat16, 0, 0.2, key, s));
+        var x_dn = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_dn);
+        try mlx.check(mlx.mlx_random_normal(&x_dn, &[_]c_int{ @intCast(R), @intCast(K_dim) }, 2, .bfloat16, 0, 1, key, s));
+
+        for ([_][2]u32{ .{ 4, 64 }, .{ 3, 64 }, .{ 8, 32 }, .{ 6, 128 } }) |bg| {
+            const bits = bg[0];
+            const gs = bg[1];
+            var qg = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(qg);
+            try mlx.check(mlx.mlx_quantize(&qg, wf_g, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{}, s));
+            var qu = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(qu);
+            try mlx.check(mlx.mlx_quantize(&qu, wf_u, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{}, s));
+            var qd = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(qd);
+            try mlx.check(mlx.mlx_quantize(&qd, wf_d, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{}, s));
+            var g_t: [3]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
+            var u_t: [3]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
+            var d_t: [3]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
+            defer for (g_t) |a| {
+                _ = mlx.mlx_array_free(a);
+            };
+            defer for (u_t) |a| {
+                _ = mlx.mlx_array_free(a);
+            };
+            defer for (d_t) |a| {
+                _ = mlx.mlx_array_free(a);
+            };
+            for (&g_t, 0..) |*a, i| try mlx.check(mlx.mlx_vector_array_get(a, qg, i));
+            for (&u_t, 0..) |*a, i| try mlx.check(mlx.mlx_vector_array_get(a, qu, i));
+            for (&d_t, 0..) |*a, i| try mlx.check(mlx.mlx_vector_array_get(a, qd, i));
+
+            const gb: Bank = .{ .w = g_t[0], .s = g_t[1], .b = g_t[2], .bits = bits, .gs = gs };
+            const ub: Bank = .{ .w = u_t[0], .s = u_t[1], .b = u_t[2], .bits = bits, .gs = gs };
+            const db: Bank = .{ .w = d_t[0], .s = d_t[1], .b = d_t[2], .bits = bits, .gs = gs };
+            if (K_dim < 256) {
+                try testing.expect((try qmvGateUp(s, x, gb, ub, xrow, qtiles, .{})) == null);
+                try testing.expect((try qmvDown(s, x_dn, db, qtiles)) == null);
+                continue;
+            }
+            const ref_gu = (try fusedGateUp(s, x, gb, ub, xrow, mtiles, .{})).?;
+            defer _ = mlx.mlx_array_free(ref_gu);
+            const rgu = try hostF32(s, ref_gu);
+            defer testing.allocator.free(rgu);
+            const got_gu = (try qmvGateUp(s, x, gb, ub, xrow, qtiles, .{})).?;
+            defer _ = mlx.mlx_array_free(got_gu);
+            const ggu = try hostF32(s, got_gu);
+            defer testing.allocator.free(ggu);
+            var peak: f32 = 0;
+            var err: f32 = 0;
+            for (rgu, ggu) |a, b| {
+                peak = @max(peak, @abs(a));
+                err = @max(err, @abs(a - b));
+            }
+            try testing.expect(err <= 0.03 * peak);
+
+            const ref_d = (try fusedDown(s, x_dn, db, mtiles, 4, 4)).?;
+            defer _ = mlx.mlx_array_free(ref_d);
+            const rd = try hostF32(s, ref_d);
+            defer testing.allocator.free(rd);
+            const got_dn = (try qmvDown(s, x_dn, db, qtiles)).?;
+            defer _ = mlx.mlx_array_free(got_dn);
+            const gdn = try hostF32(s, got_dn);
+            defer testing.allocator.free(gdn);
+            var dpeak: f32 = 0;
+            var derr: f32 = 0;
+            for (rd, gdn) |a, b| {
+                dpeak = @max(dpeak, @abs(a));
+                derr = @max(derr, @abs(a - b));
+            }
+            try testing.expect(derr <= 0.03 * dpeak);
+        }
+    }
+}
+
+// Bar: WK=1 multi-SG (WM/WN) configs at BM=16 and BM=32 match WK=4 reference across partial and full tiles.
+test "rowsFused WK=1 WM/WN configs (BM=16, BM=32) match WK=4 reference" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const E = 4;
+    const runs = [_]u32{ 3, 11, 27, 16 };
+    var eid_h: [57]u32 = undefined;
+    var xrow_h: [57]u32 = undefined;
+    var R: usize = 0;
+    for (runs, 0..) |len, e| for (0..len) |_| {
+        eid_h[R] = @intCast(e);
+        xrow_h[R] = @intCast(R % 19);
+        R += 1;
+    };
+    const eid = mlx.mlx_array_new_data(&eid_h, &[_]c_int{@intCast(R)}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(eid);
+    const xrow = mlx.mlx_array_new_data(&xrow_h, &[_]c_int{@intCast(R)}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(xrow);
+
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 91));
+    var x = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x);
+    try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ 19, 256 }, 2, .bfloat16, 0, 1, key, s));
+    var wf_g = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wf_g);
+    try mlx.check(mlx.mlx_random_normal(&wf_g, &[_]c_int{ E, 128, 256 }, 3, .bfloat16, 0, 0.2, key, s));
+    var wf_u = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wf_u);
+    try mlx.check(mlx.mlx_random_normal(&wf_u, &[_]c_int{ E, 128, 256 }, 3, .bfloat16, 0, 0.2, key, s));
+    var wf_d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wf_d);
+    try mlx.check(mlx.mlx_random_normal(&wf_d, &[_]c_int{ E, 256, 128 }, 3, .bfloat16, 0, 0.2, key, s));
+
+    var qg = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(qg);
+    var qu = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(qu);
+    var qd = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(qd);
+    try mlx.check(mlx.mlx_quantize(&qg, wf_g, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{}, s));
+    try mlx.check(mlx.mlx_quantize(&qu, wf_u, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{}, s));
+    try mlx.check(mlx.mlx_quantize(&qd, wf_d, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{}, s));
+    var g_t: [3]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
+    var u_t: [3]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
+    var d_t: [3]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
+    defer for (g_t) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    defer for (u_t) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    defer for (d_t) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    for (&g_t, 0..) |*a, i| try mlx.check(mlx.mlx_vector_array_get(a, qg, i));
+    for (&u_t, 0..) |*a, i| try mlx.check(mlx.mlx_vector_array_get(a, qu, i));
+    for (&d_t, 0..) |*a, i| try mlx.check(mlx.mlx_vector_array_get(a, qd, i));
+
+    const gb: Bank = .{ .w = g_t[0], .s = g_t[1], .b = g_t[2], .bits = 4, .gs = 64 };
+    const ub: Bank = .{ .w = u_t[0], .s = u_t[1], .b = u_t[2], .bits = 4, .gs = 64 };
+    const db: Bank = .{ .w = d_t[0], .s = d_t[1], .b = d_t[2], .bits = 4, .gs = 64 };
+    var ref_tiles = try buildTiles(s, eid, E, 16);
+    defer ref_tiles.deinit();
+    const ref_gu = (try fusedGateUp(s, x, gb, ub, xrow, ref_tiles, .{})).?;
+    defer _ = mlx.mlx_array_free(ref_gu);
+    const ref_dn = (try fusedDown(s, ref_gu, db, ref_tiles, 4, 4)).?;
+    defer _ = mlx.mlx_array_free(ref_dn);
+    const rgu = try hostF32(s, ref_gu);
+    defer testing.allocator.free(rgu);
+    const rdn = try hostF32(s, ref_dn);
+    defer testing.allocator.free(rdn);
+
+    const Cfgs = [_]struct { bm: c_int, wm: c_int, wn: c_int, tn: c_int }{
+        .{ .bm = 16, .wm = 2, .wn = 2, .tn = 2 },
+        .{ .bm = 16, .wm = 2, .wn = 1, .tn = 4 },
+        .{ .bm = 32, .wm = 4, .wn = 1, .tn = 4 },
+        .{ .bm = 8, .wm = 1, .wn = 2, .tn = 2 },
+    };
+    for (Cfgs) |c| {
+        var tiles = try buildTiles(s, eid, E, c.bm);
+        defer tiles.deinit();
+        const got_gu = (try fusedGateUp(s, x, gb, ub, xrow, tiles, .{ .wk = 1, .wm = c.wm, .wn = c.wn, .tn = c.tn })).?;
+        defer _ = mlx.mlx_array_free(got_gu);
+        const got_dn = (try fusedDownOpts(s, ref_gu, db, tiles, .{ .wk = 1, .wm = c.wm, .wn = c.wn, .tn = c.tn })).?;
+        defer _ = mlx.mlx_array_free(got_dn);
+        const ggu = try hostF32(s, got_gu);
+        defer testing.allocator.free(ggu);
+        const gdn = try hostF32(s, got_dn);
+        defer testing.allocator.free(gdn);
+        var peak: f32 = 0;
+        var err: f32 = 0;
+        for (rgu, ggu) |a, b| {
+            peak = @max(peak, @abs(a));
+            err = @max(err, @abs(a - b));
+        }
+        try testing.expect(err <= 0.02 * peak);
+        var dpeak: f32 = 0;
+        var derr: f32 = 0;
+        for (rdn, gdn) |a, b| {
+            dpeak = @max(dpeak, @abs(a));
+            derr = @max(derr, @abs(a - b));
+        }
+        try testing.expect(derr <= 0.02 * dpeak);
+    }
 }

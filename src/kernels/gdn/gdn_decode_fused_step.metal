@@ -55,31 +55,90 @@ if (sg == 3 && lane == 31) {
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-float kk[4], qq[4];
-for (int i = 0; i < 4; ++i) { kk[i] = ks[lane * 4 + i]; qq[i] = qs[lane * 4 + i]; }
 const float g = gb[0], beta = gb[1];
 const size_t st_head = (size_t(b) * HV + hv) * DV * DK;
 const uint row0 = sg * R;
-for (int j = 0; j < R; ++j) {
-  const uint dv = row0 + j;
-  const size_t base = st_head + size_t(dv) * DK + lane * 4;
-  const float4 sv = float4(*(const device vec<StT, 4>*)(state_in + base));
-  float st[4];
-  float kv_mem = 0.0f;
-  for (int i = 0; i < 4; ++i) {
-    st[i] = sv[i] * g;
-    kv_mem += st[i] * kk[i];
+if constexpr (sizeof(StT) == 2 && DK == 128 && (R % 2 == 0)) {
+  // 16-bit states: 2 rows per simdgroup, 16 lanes/row, 128-bit uint4 loads/stores with packed prefetch.
+  const uint sub_sg = lane >> 4;
+  const uint sub_lane = lane & 15u;
+  float kk[8], qq[8];
+  #pragma clang loop unroll(full)
+  for (int i = 0; i < 8; ++i) {
+    kk[i] = ks[sub_lane * 8 + i];
+    qq[i] = qs[sub_lane * 8 + i];
   }
-  kv_mem = simd_sum(kv_mem);
-  const float delta = (vs[dv] - kv_mem) * beta;
-  float out = 0.0f;
-  for (int i = 0; i < 4; ++i) {
-    st[i] = st[i] + kk[i] * delta;
-    out += st[i] * qq[i];
+  uint4 raw_cur = *(const device uint4*)(state_in + st_head + size_t(row0 + sub_sg) * DK + sub_lane * 8);
+  for (int j = 0; j < R; j += 2) {
+    const uint dv = row0 + uint(j) + sub_sg;
+    const size_t base = st_head + size_t(dv) * DK + sub_lane * 8;
+    const uint4 raw_next = (j + 2 < R)
+        ? *(const device uint4*)(state_in + st_head + size_t(dv + 2u) * DK + sub_lane * 8)
+        : uint4(0u);
+    float st[8];
+    float kp[8];
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 4; ++i) {
+      const vec<StT, 2> p = as_type<vec<StT, 2>>(raw_cur[i]);
+      st[2 * i] = float(p.x) * g;
+      st[2 * i + 1] = float(p.y) * g;
+      kp[2 * i] = st[2 * i] * kk[2 * i];
+      kp[2 * i + 1] = st[2 * i + 1] * kk[2 * i + 1];
+    }
+    float kv_mem = ((kp[0] + kp[1]) + (kp[2] + kp[3])) + ((kp[4] + kp[5]) + (kp[6] + kp[7]));
+    kv_mem += simd_shuffle_xor(kv_mem, 1u);
+    kv_mem += simd_shuffle_xor(kv_mem, 2u);
+    kv_mem += simd_shuffle_xor(kv_mem, 4u);
+    kv_mem += simd_shuffle_xor(kv_mem, 8u);
+    const float delta = (vs[dv] - kv_mem) * beta;
+    float qp[8];
+    uint4 out_raw;
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 4; ++i) {
+      const float s0 = st[2 * i] + kk[2 * i] * delta;
+      const float s1 = st[2 * i + 1] + kk[2 * i + 1] * delta;
+      qp[2 * i] = s0 * qq[2 * i];
+      qp[2 * i + 1] = s1 * qq[2 * i + 1];
+      out_raw[i] = as_type<uint>(vec<StT, 2>(static_cast<StT>(s0), static_cast<StT>(s1)));
+    }
+    float out = ((qp[0] + qp[1]) + (qp[2] + qp[3])) + ((qp[4] + qp[5]) + (qp[6] + qp[7]));
+    out += simd_shuffle_xor(out, 1u);
+    out += simd_shuffle_xor(out, 2u);
+    out += simd_shuffle_xor(out, 4u);
+    out += simd_shuffle_xor(out, 8u);
+    *(device uint4*)(state_out + base) = out_raw;
+    if (sub_lane == 0u) ys[dv] = float(static_cast<T>(out));
+    raw_cur = raw_next;
   }
-  out = simd_sum(out);
-  *(device vec<StT, 4>*)(state_out + base) = vec<StT, 4>(static_cast<StT>(st[0]), static_cast<StT>(st[1]), static_cast<StT>(st[2]), static_cast<StT>(st[3]));
-  if (lane == 0) ys[dv] = float(static_cast<T>(out));
+} else {
+  float kk[4], qq[4];
+  for (int i = 0; i < 4; ++i) { kk[i] = ks[lane * 4 + i]; qq[i] = qs[lane * 4 + i]; }
+  vec<StT, 4> sv_cur = *(const device vec<StT, 4>*)(state_in + st_head + size_t(row0) * DK + lane * 4);
+  for (int j = 0; j < R; ++j) {
+    const uint dv = row0 + uint(j);
+    const size_t base = st_head + size_t(dv) * DK + lane * 4;
+    const vec<StT, 4> sv_next = (j + 1 < R)
+        ? *(const device vec<StT, 4>*)(state_in + st_head + size_t(dv + 1u) * DK + lane * 4)
+        : vec<StT, 4>(0);
+    const float4 sv = float4(sv_cur);
+    float st[4];
+    float kv_mem = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+      st[i] = sv[i] * g;
+      kv_mem += st[i] * kk[i];
+    }
+    kv_mem = simd_sum(kv_mem);
+    const float delta = (vs[dv] - kv_mem) * beta;
+    float out = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+      st[i] = st[i] + kk[i] * delta;
+      out += st[i] * qq[i];
+    }
+    out = simd_sum(out);
+    *(device vec<StT, 4>*)(state_out + base) = vec<StT, 4>(static_cast<StT>(st[0]), static_cast<StT>(st[1]), static_cast<StT>(st[2]), static_cast<StT>(st[3]));
+    if (lane == 0) ys[dv] = float(static_cast<T>(out));
+    sv_cur = sv_next;
+  }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 

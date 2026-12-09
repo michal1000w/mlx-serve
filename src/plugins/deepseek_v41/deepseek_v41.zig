@@ -4274,7 +4274,7 @@ pub fn ffnDecode(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: 
     // mxfp8 has no biases: its scales fill the input the MX dot never reads.
     const sgb = if (sgu.b.ctx == null) sgu.s else sgu.b;
     const sdb = if (sdn.b.ctx == null) sdn.s else sdn.b;
-    if (L > 1 and inter % (moe_sm_nsg * moe_sm_rps) == 0 and d % (moe_sm_nsg * moe_sm_rps) == 0) {
+    if (L > 1 and d >= 256 and inter >= 256 and inter % (moe_sm_nsg * moe_sm_rps) == 0 and d % (moe_sm_nsg * moe_sm_rps) == 0) {
         const act = try moeSmKernel(sc, m.moe_gu_sm_kernel.?, &.{ h, vgu.w, vgu.s, vgu.b, sgu.w, sgu.s, sgb, flat, try sc.reshape(wts, &.{ci(L * k)}), lim }, &.{ ci(L * (k + 1)), ci(inter) }, dt, gu.qp, sgu.qp, d, inter, k, L);
         return try moeSmKernel(sc, m.moe_dn_sm_kernel.?, &.{ act, vdn.w, vdn.s, vdn.b, sdn.w, sdn.s, sdb, flat, x1, sp.post, sp.comb }, mlx.getShape(x1), dt, dn.qp, sdn.qp, inter, d, k, L);
     }

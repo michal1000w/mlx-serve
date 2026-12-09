@@ -57,6 +57,13 @@ const ssmFreeQsaState = @import("qsa/history.zig").ssmFreeQsaState;
 /// Serial decode and other arches keep `decode_async_ladder`.
 pub const QWEN4_DECODE_ASYNC_LADDER_DEFAULT: u32 = 4;
 
+/// Tightens the batched decode ladder stride at wide batches so each Metal command buffer holds bounded GDN state.
+pub fn effectiveBatchedLadder(base: u32, batch: c_int) u32 {
+    if (base == 0) return 0;
+    if (batch >= 256) return @min(base, 2);
+    return base;
+}
+
 pub fn qwen4VerifyRowsEligible(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx) bool {
     // A tensor shard's MoE is half of each expert until `moeTensorParallel` adds the
     // peer's half; the grouped arm calls `moeVerifyRows` directly and would skip it.
@@ -574,7 +581,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     var pending: ?HcPending = null;
     defer if (pending) |*pd| pd.deinit();
 
-    const ladder = if (ctx.batch_slots != null) self.decode_async_ladder_qwen4 else self.decode_async_ladder;
+    const ladder = if (ctx.batch_slots != null) effectiveBatchedLadder(self.decode_async_ladder_qwen4, batch) else self.decode_async_ladder;
     var ladder_blocked = false;
     for (0..layerCap(cfg.num_hidden_layers)) |layer_idx| {
         const li: u32 = @intCast(layer_idx);
@@ -675,7 +682,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     if (ctx.capture_stream_all != null or ctx.capture_hidden != null or ctx.capture_hidden_all != null) try self.hcFlush(&h, batch, seq_len, &pending);
     ctx.moe_seq_offset.* += @intCast(seq_len);
     dt.end(h);
-    prof.report(seq_len, @as(usize, @intCast(offset)) + @as(usize, @intCast(seq_len)), ctx.capture_ssm_seq, cfg.num_hidden_layers - cfg.attnCacheLayerCount(), cfg.attnCacheLayerCount());
+    prof.report(batch, seq_len, @as(usize, @intCast(offset)) + @as(usize, @intCast(seq_len)), ctx.capture_ssm_seq, cfg.num_hidden_layers - cfg.attnCacheLayerCount(), cfg.attnCacheLayerCount());
     Qwen4AttnProf.flush(seq_len, @as(usize, @intCast(offset)) + @as(usize, @intCast(seq_len)));
     if (ctx.capture_stream_all) |target| _ = mlx.mlx_array_set(target, h);
     // On this arch the spec "hidden" IS the pre-mixer stream: the MTP head
@@ -2440,4 +2447,13 @@ test "qwen4 decode ladder: batched N=2 decode fills the PLE leaf first, logits a
             }
         }
     }
+}
+
+test "effectiveBatchedLadder clamps stride only at wide batches while honoring base=0" {
+    try testing.expectEqual(@as(u32, 0), effectiveBatchedLadder(0, 512));
+    try testing.expectEqual(@as(u32, 4), effectiveBatchedLadder(4, 16));
+    try testing.expectEqual(@as(u32, 4), effectiveBatchedLadder(4, 128));
+    try testing.expectEqual(@as(u32, 2), effectiveBatchedLadder(4, 256));
+    try testing.expectEqual(@as(u32, 2), effectiveBatchedLadder(4, 512));
+    try testing.expectEqual(@as(u32, 1), effectiveBatchedLadder(1, 512));
 }

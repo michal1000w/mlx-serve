@@ -13,6 +13,7 @@ const mlx = @import("../../mlx/ffi.zig");
 const kernelSource = @import("../../mlx/kernels.zig").source;
 const KernelCfgCache = @import("../../mlx/kernel_cache.zig").KernelCfgCache;
 const log = @import("../../sdk/util/log.zig");
+const system = @import("../../sdk/util/system.zig");
 const Trunk = @import("trunk.zig").Trunk;
 const ForwardCtx = @import("../../engines/mlx/forward_ctx.zig").ForwardCtx;
 const KVCache = @import("../../engines/mlx/kv/cache.zig").KVCache;
@@ -27,10 +28,59 @@ pub const QSA_BATCHED_POOL_ROPE_SOURCE = kernelSource("plugins/qwen4_exp/kernels
 
 /// Minimum group width to bind persistent KV/QSA buffers (keeps B=2 proof tape untouched).
 pub const MIN_GROUP_SLOTS: usize = 4;
-/// Maximum dead-gap KV bytes allowed across all full-attention layers when binding heterogeneous slots.
+/// Floor for dead-gap KV bytes when binding heterogeneous slots (<= 32 GiB Macs).
 pub const MAX_DEAD_GAP_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_DEAD_GAP_CEILING_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const KV_CAP_STEP: c_int = 128;
 const POOLED_CAP_STEP: c_int = 64;
+const CONCAT_CHUNK_MAX: usize = 64;
+const FLUSH_EVAL_BATCH: usize = 16;
+
+/// RAM-scaled dead-gap cap (`clamp(total_ram / 128, 256 MiB, 2 GiB)`) so wide heterogeneous batches
+/// (e.g. 512 slots on 512 GiB UMA) stay on persistent group KV+QSA while bounded by the 1.5x pad guard.
+pub fn deadGapCapBytes(total_ram: u64) u64 {
+    if (total_ram == 0) return MAX_DEAD_GAP_BYTES;
+    return @max(MAX_DEAD_GAP_BYTES, @min(MAX_DEAD_GAP_CEILING_BYTES, total_ram / 128));
+}
+
+fn evalBatchStride(n: usize) usize {
+    if (n >= 256) return 2;
+    if (n >= 64) return 4;
+    return 0;
+}
+
+fn concatAxis0Chunked(s: mlx.mlx_stream, parts: []const mlx.mlx_array) !mlx.mlx_array {
+    if (parts.len <= CONCAT_CHUNK_MAX) {
+        const vec = mlx.mlx_vector_array_new_data(parts.ptr, parts.len);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_concatenate_axis(&out, vec, 0, s));
+        return out;
+    }
+    var chunks: [(MAX_BATCH_ROWS + CONCAT_CHUNK_MAX - 1) / CONCAT_CHUNK_MAX]mlx.mlx_array = undefined;
+    var n_chunks: usize = 0;
+    defer for (chunks[0..n_chunks]) |c| {
+        _ = mlx.mlx_array_free(c);
+    };
+    var i: usize = 0;
+    while (i < parts.len) : (i += CONCAT_CHUNK_MAX) {
+        const end = @min(parts.len, i + CONCAT_CHUNK_MAX);
+        const vec = mlx.mlx_vector_array_new_data(parts[i..end].ptr, end - i);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var ch = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(ch);
+        try mlx.check(mlx.mlx_concatenate_axis(&ch, vec, 0, s));
+        chunks[n_chunks] = ch;
+        n_chunks += 1;
+    }
+    const vec = mlx.mlx_vector_array_new_data(chunks[0..n_chunks].ptr, n_chunks);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_concatenate_axis(&out, vec, 0, s));
+    return out;
+}
 
 const PoolRopeKey = struct {
     n: c_int,
@@ -362,10 +412,10 @@ pub const GroupKvQsaState = struct {
         const n_u: u64 = ctxs.len;
         // Pad waste guard: at most 1.5x when max_init >= 64.
         if (max_init >= 64 and max_init * n_u * 2 > sum_init * 3) return false;
-        // Dead-gap OOM guard: dead tokens across all full-attention layers <= 256 MiB.
+        // Dead-gap OOM guard: scales with host RAM (256 MiB..2 GiB) alongside the 1.5x pad guard above.
         const dead_tokens = max_init * n_u - sum_init;
         const dead_bytes = dead_tokens * n_attn * 2 * @as(u64, cfg.num_key_value_heads) * @as(u64, cfg.head_dim) * 2;
-        if (dead_bytes > MAX_DEAD_GAP_BYTES) return false;
+        if (dead_bytes > deadGapCapBytes(system.getTotalMemBytes())) return false;
         return true;
     }
 
@@ -469,6 +519,9 @@ pub const GroupKvQsaState = struct {
         var v_parts: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
         var r_parts: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
 
+        const eval_stride = evalBatchStride(n);
+        var eval_from: usize = 0;
+
         for (self.attn_layers, 0..) |layer, ai| {
             const lb = &self.layers[ai];
             // Build k_buf and v_buf: [N, kv_h, cap, hd] with each slot's pre-bind KV at [0..init_len[b]).
@@ -503,14 +556,8 @@ pub const GroupKvQsaState = struct {
                     v_parts[i] = vp;
                     built = i + 1;
                 }
-                const kv_k_vec = mlx.mlx_vector_array_new_data(k_parts[0..n].ptr, n);
-                defer _ = mlx.mlx_vector_array_free(kv_k_vec);
-                const kv_v_vec = mlx.mlx_vector_array_new_data(v_parts[0..n].ptr, n);
-                defer _ = mlx.mlx_vector_array_free(kv_v_vec);
-                lb.k_buf = mlx.mlx_array_new();
-                lb.v_buf = mlx.mlx_array_new();
-                try mlx.check(mlx.mlx_concatenate_axis(&lb.k_buf, kv_k_vec, 0, s));
-                try mlx.check(mlx.mlx_concatenate_axis(&lb.v_buf, kv_v_vec, 0, s));
+                lb.k_buf = try concatAxis0Chunked(s, k_parts[0..n]);
+                lb.v_buf = try concatAxis0Chunked(s, v_parts[0..n]);
             }
 
             // Build QSA circular ring [N, 32, 128] aligned so every slot's most recent pre-bind raw key sits at index 31.
@@ -541,10 +588,7 @@ pub const GroupKvQsaState = struct {
                     r_parts[i] = rp;
                     r_built = i + 1;
                 }
-                const r_vec = mlx.mlx_vector_array_new_data(r_parts[0..n].ptr, n);
-                defer _ = mlx.mlx_vector_array_free(r_vec);
-                lb.ring_buf = mlx.mlx_array_new();
-                try mlx.check(mlx.mlx_concatenate_axis(&lb.ring_buf, r_vec, 0, s));
+                lb.ring_buf = try concatAxis0Chunked(s, r_parts[0..n]);
 
                 lb.pooled_pending = mlx.mlx_array_new();
                 try mlx.check(mlx.mlx_zeros(&lb.pooled_pending, &[_]c_int{ n_c, 1, self.idx_hd }, 3, self.dt, s));
@@ -552,6 +596,10 @@ pub const GroupKvQsaState = struct {
                 lb.pooled_written = 0;
                 lb.pooled_buf = mlx.mlx_array_new();
                 try mlx.check(mlx.mlx_zeros(&lb.pooled_buf, &[_]c_int{ n_c, lb.pooled_cap, self.idx_hd }, 3, self.dt, s));
+            }
+            if (eval_stride > 0 and ((ai + 1 - eval_from) >= eval_stride or ai + 1 == self.attn_layers.len)) {
+                try evalLayerBufs(self.layers[eval_from .. ai + 1]);
+                eval_from = ai + 1;
             }
         }
         self.live = true;
@@ -723,25 +771,33 @@ pub const GroupKvQsaState = struct {
         var pad = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(pad);
         try mlx.check(mlx.mlx_zeros(&pad, &[_]c_int{ n_c, self.kv_h, grow, self.hd }, 4, self.dt, s));
-        for (self.layers) |*lb| {
-            const ks = [_]mlx.mlx_array{ lb.k_buf, pad };
-            const kv_k = mlx.mlx_vector_array_new_data(&ks, 2);
-            defer _ = mlx.mlx_vector_array_free(kv_k);
-            var nk = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(nk);
-            try mlx.check(mlx.mlx_concatenate_axis(&nk, kv_k, 2, s));
+        const eval_stride: usize = if (self.n >= 64) 2 else 0;
+        var eval_from: usize = 0;
+        for (self.layers, 0..) |*lb, ai| {
+            {
+                const ks = [_]mlx.mlx_array{ lb.k_buf, pad };
+                const kv_k = mlx.mlx_vector_array_new_data(&ks, 2);
+                defer _ = mlx.mlx_vector_array_free(kv_k);
+                var nk = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(nk);
+                try mlx.check(mlx.mlx_concatenate_axis(&nk, kv_k, 2, s));
 
-            const vs = [_]mlx.mlx_array{ lb.v_buf, pad };
-            const kv_v = mlx.mlx_vector_array_new_data(&vs, 2);
-            defer _ = mlx.mlx_vector_array_free(kv_v);
-            var nv = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(nv);
-            try mlx.check(mlx.mlx_concatenate_axis(&nv, kv_v, 2, s));
+                const vs = [_]mlx.mlx_array{ lb.v_buf, pad };
+                const kv_v = mlx.mlx_vector_array_new_data(&vs, 2);
+                defer _ = mlx.mlx_vector_array_free(kv_v);
+                var nv = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(nv);
+                try mlx.check(mlx.mlx_concatenate_axis(&nv, kv_v, 2, s));
 
-            _ = mlx.mlx_array_free(lb.k_buf);
-            lb.k_buf = nk;
-            _ = mlx.mlx_array_free(lb.v_buf);
-            lb.v_buf = nv;
+                _ = mlx.mlx_array_free(lb.k_buf);
+                lb.k_buf = nk;
+                _ = mlx.mlx_array_free(lb.v_buf);
+                lb.v_buf = nv;
+            }
+            if (eval_stride > 0 and ((ai + 1 - eval_from) >= eval_stride or ai + 1 == self.layers.len)) {
+                try evalLayerBufs(self.layers[eval_from .. ai + 1]);
+                eval_from = ai + 1;
+            }
         }
         self.cap += grow;
     }
@@ -849,16 +905,84 @@ pub const GroupKvQsaState = struct {
         self.clear();
     }
 
+    fn evalStagedFlushBatch(
+        self: *GroupKvQsaState,
+        idxs: []const usize,
+        vecs: []mlx.mlx_vector_array,
+        counts: []const usize,
+        first_err: *?anyerror,
+    ) void {
+        defer for (vecs) |v| {
+            _ = mlx.mlx_vector_array_free(v);
+        };
+        const merged = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(merged);
+        var total: usize = 0;
+        for (vecs, counts) |v, c| {
+            for (0..c) |k| {
+                var a = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(a);
+                if (mlx.mlx_vector_array_get(&a, v, k) == 0) {
+                    _ = mlx.mlx_vector_array_append_value(merged, a);
+                    total += 1;
+                }
+            }
+        }
+        if (total == 0) {
+            for (idxs) |bi| self.members[bi].flushed = true;
+            return;
+        }
+        if (mlx.check(mlx.mlx_eval(merged))) {
+            for (idxs) |bi| self.members[bi].flushed = true;
+            return;
+        } else |e| {
+            if (first_err.* == null) first_err.* = e;
+            // Fall back per member so healthy survivors still materialize and break group-buffer aliasing.
+            for (idxs, vecs, counts) |bi, v, c| {
+                if (c == 0) {
+                    self.members[bi].flushed = true;
+                } else if (mlx.check(mlx.mlx_eval(v))) {
+                    self.members[bi].flushed = true;
+                } else |me| {
+                    if (first_err.* == null) first_err.* = me;
+                }
+            }
+        }
+    }
+
     pub fn flushAll(self: *GroupKvQsaState, trunk: *Trunk) !void {
         if (!self.live) return;
         defer self.clear();
         var first_err: ?anyerror = null;
+        var batch_idxs: [FLUSH_EVAL_BATCH]usize = undefined;
+        var batch_vecs: [FLUSH_EVAL_BATCH]mlx.mlx_vector_array = undefined;
+        var batch_counts: [FLUSH_EVAL_BATCH]usize = undefined;
+        var batch_n: usize = 0;
+
         for (0..self.n) |i| {
-            if (!self.members[i].flushed) {
-                self.flushMember(trunk, i) catch |e| {
-                    if (first_err == null) first_err = e;
-                };
+            if (self.members[i].flushed) continue;
+            if (self.group_ticks == 0) {
+                self.members[i].flushed = true;
+                continue;
             }
+            const mvec = mlx.mlx_vector_array_new();
+            var mcount: usize = 0;
+            self.stageFlushMember(trunk, i, mvec, &mcount) catch |e| {
+                _ = mlx.mlx_vector_array_free(mvec);
+                if (first_err == null) first_err = e;
+                continue;
+            };
+            batch_idxs[batch_n] = i;
+            batch_vecs[batch_n] = mvec;
+            batch_counts[batch_n] = mcount;
+            batch_n += 1;
+            if (batch_n >= FLUSH_EVAL_BATCH) {
+                self.evalStagedFlushBatch(batch_idxs[0..batch_n], batch_vecs[0..batch_n], batch_counts[0..batch_n], &first_err);
+                batch_n = 0;
+            }
+        }
+        if (batch_n > 0) {
+            self.evalStagedFlushBatch(batch_idxs[0..batch_n], batch_vecs[0..batch_n], batch_counts[0..batch_n], &first_err);
         }
         if (first_err) |e| return e;
     }
@@ -870,7 +994,17 @@ pub const GroupKvQsaState = struct {
             m.flushed = true;
             return;
         }
+        const eval_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(eval_vec);
+        var eval_count: usize = 0;
+        try self.stageFlushMember(trunk, idx, eval_vec, &eval_count);
+        // Materialize flushed per-slot arrays so HotPrefixCache snapshots never pin the N-slot group buffers.
+        if (eval_count > 0) try mlx.check(mlx.mlx_eval(eval_vec));
+        m.flushed = true;
+    }
 
+    fn stageFlushMember(self: *GroupKvQsaState, trunk: *Trunk, idx: usize, eval_vec: mlx.mlx_vector_array, eval_count: *usize) !void {
+        const m = &self.members[idx];
         const s = trunk.s;
         const b_c: c_int = @intCast(idx);
         const cur_len = m.init_len + self.group_ticks;
@@ -878,9 +1012,6 @@ pub const GroupKvQsaState = struct {
         const new_blocks = cur_blocks - m.init_pooled_blocks;
         const strides4 = [_]c_int{ 1, 1, 1, 1 };
         const strides3 = [_]c_int{ 1, 1, 1 };
-        const eval_vec = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(eval_vec);
-        var eval_count: usize = 0;
 
         for (self.attn_layers, 0..) |layer, ai| {
             const lb = &self.layers[ai];
@@ -918,7 +1049,7 @@ pub const GroupKvQsaState = struct {
             inline for (.{ m.cache.entries[layer].keys, m.cache.entries[layer].values }) |arr| {
                 if (arr.ctx != null) {
                     _ = mlx.mlx_vector_array_append_value(eval_vec, arr);
-                    eval_count += 1;
+                    eval_count.* += 1;
                 }
             }
 
@@ -961,16 +1092,28 @@ pub const GroupKvQsaState = struct {
                 inline for (.{ e.aux_state, e.qsa_key_buf, e.qsa_pooled, e.qsa_pooled_buf }) |arr| {
                     if (arr.ctx != null) {
                         _ = mlx.mlx_vector_array_append_value(eval_vec, arr);
-                        eval_count += 1;
+                        eval_count.* += 1;
                     }
                 }
             }
         }
-        // Materialize flushed per-slot arrays so HotPrefixCache snapshots never pin the N-slot group buffers.
-        if (eval_count > 0) try mlx.check(mlx.mlx_eval(eval_vec));
-        m.flushed = true;
     }
 };
+
+fn evalLayerBufs(bufs: []const LayerBuf) !void {
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var count: usize = 0;
+    for (bufs) |*lb| {
+        inline for (.{ lb.k_buf, lb.v_buf, lb.ring_buf, lb.pooled_pending, lb.pooled_buf }) |arr| {
+            if (arr.ctx != null) {
+                _ = mlx.mlx_vector_array_append_value(vec, arr);
+                count += 1;
+            }
+        }
+    }
+    if (count > 0) try mlx.check(mlx.mlx_eval(vec));
+}
 
 fn scalarZero(dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     const zf = mlx.mlx_array_new_float(0.0);
@@ -1189,5 +1332,15 @@ test "group_kv_qsa qsaBatchedPoolRope: declines out-of-bounds ring_pos, negative
     try testing.expect((try qsaBatchedPoolRope(s, ring, prev, init_1d, nw, cs, cs, QSA_RING_ROWS, 0, 4, 64, 1e-6)) == null);
     try testing.expect((try qsaBatchedPoolRope(s, ring, prev, init_1d, nw, cs, cs, 0, -1, 4, 64, 1e-6)) == null);
     try testing.expect((try qsaBatchedPoolRope(s, ring, prev, init_0d, nw, cs, cs, 0, 0, 4, 64, 1e-6)) == null);
+}
+
+test "group_kv_qsa deadGapCapBytes: clamps to 256 MiB..2 GiB by host RAM" {
+    const mib: u64 = 1024 * 1024;
+    const gib: u64 = 1024 * mib;
+    try testing.expectEqual(256 * mib, deadGapCapBytes(0));
+    try testing.expectEqual(256 * mib, deadGapCapBytes(16 * gib));
+    try testing.expectEqual(256 * mib, deadGapCapBytes(32 * gib));
+    try testing.expectEqual(1 * gib, deadGapCapBytes(128 * gib));
+    try testing.expectEqual(2 * gib, deadGapCapBytes(512 * gib));
 }
 

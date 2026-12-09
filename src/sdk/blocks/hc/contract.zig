@@ -29,15 +29,15 @@ const K = HC * HID;
 const R = 320;
 const EPS: f32 = 1e-6;
 
-/// Threadgroup bytes: `partial[32]`, `inv` and `ipart[32 * HC]` (f32).
+/// Threadgroup bytes: `partial[32 * HC]` and `inv[HC]` (f32).
 const norm_launch: metal.Launch = .{
     .name = "msv_hc_prefill_norm",
     .inputs = &.{ "x", "w", "eps", "wo", "wi", "iw" },
     .outputs = &.{ "normed", "stream", "raw" },
     .source = kernelSource("kernels/hc/hc_prefill_norm.metal"),
-    .tg_bytes = 132 + 4 * 32 * HC,
-    .m1 = 1024,
-    .m2 = 1024,
+    .tg_bytes = 4 * 33 * HC,
+    .m1 = 768,
+    .m2 = 768,
 };
 
 const mix_launch: metal.Launch = .{
@@ -62,6 +62,18 @@ const upmix_launch: metal.Launch = .{
     .m2 = 1024,
     .offline = false,
     .min_gen = 17,
+};
+
+/// Threadgroup bytes: `smem[2048]` (bf16; As[16][72] in K-loop, Up[4][16][32] in epilogue).
+const upmix_simd_launch: metal.Launch = .{
+    .name = "msv_hc_prefill_upmix_simd",
+    .inputs = &.{ "down", "w", "scales", "biases", "xn", "sigtab" },
+    .outputs = &.{"mixed"},
+    .source = kernelSource("kernels/hc/hc_prefill_upmix_simd.metal"),
+    .header = kernelSource("kernels/hc/hc_prefill_simd_header.metal"),
+    .tg_bytes = 2 * 2048,
+    .m1 = 512,
+    .m2 = 512,
 };
 
 /// Threadgroup bytes: `xs[H]` (bf16), `npart[8]`, `tgi[8 * HC]` (f32).
@@ -140,7 +152,7 @@ const PrefillNorm = struct {
         const s: c_int = @intCast(shape.n);
         const hc: c_int = @intCast(shape.rows);
         const h: c_int = @intCast(shape.k);
-        if (shape.n <= 16 or shape.k % 128 != 0 or shape.k > 4096) return null;
+        if (shape.rows == 0 or shape.rows > 4 or shape.n <= 16 or shape.k % 128 != 0 or shape.k > 3072) return null;
         var g = metal.Geometry{ .grid = .{ s * @divTrunc(h, 4), 1, 1 }, .tg = .{ @divTrunc(h, 4), 1, 1 } };
         g.out(&.{ 1, s, hc, h }, .bfloat16);
         if (self.wr) g.out(&.{ 1, s, hc * h }, .bfloat16) else g.out(&.{ 1, 1, 1 }, .bfloat16);
@@ -602,6 +614,168 @@ const PrefillUpMix = struct {
     fn wrapper(self: *PrefillUpMix) ![]const u8 {
         const x = self.args;
         const out = (try hp.upMix(self.rig.stream(), x[0], x[1], x[2], x[3], x[4], self.bits, 64, 1, @intCast(self.shape.rows))) orelse return error.Declined;
+        defer _ = mlx.mlx_array_free(out);
+        return self.rig.bytesOf(&.{out});
+    }
+};
+
+// ── prefill silu + up + mix (non-NAX SIMD MMA) ──
+
+const PrefillUpMixSimd = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    bits: u32,
+    gs: u32,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    down: []f64 = &.{},
+    xn: []f64 = &.{},
+    tab: []f64 = &.{},
+    uw: host.Quant = undefined,
+    wb: []f64 = &.{},
+    args: [6]mlx.mlx_array = undefined,
+
+    fn init(a: std.mem.Allocator, bits: u32, gs: u32) PrefillUpMixSimd {
+        return .{ .rig = metal.Rig.init(a), .launch = &upmix_simd_launch, .bits = bits, .gs = gs, .arena = .init(a) };
+    }
+
+    pub fn deinit(self: *PrefillUpMixSimd) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    pub fn geometry(self: *const PrefillUpMixSimd, shape: Shape) ?metal.Geometry {
+        if (shape.rows == 0 or shape.n < 32 or shape.n % 32 != 0 or shape.k < 64 or shape.k % 64 != 0 or shape.k % self.gs != 0) return null;
+        const m: c_int = @intCast(shape.rows);
+        const h: c_int = @intCast(shape.n);
+        var g = metal.Geometry{ .grid = .{ 128 * @divExact(h, 32), @divTrunc(m + 15, 16), 1 }, .tg = .{ 128, 1, 1 } };
+        g.out(&.{ 1, m, h }, .bfloat16);
+        g.dtype("T", .bfloat16);
+        g.int("BITS", self.bits);
+        g.int("GS", self.gs);
+        g.int("R", shape.k);
+        g.int("H", shape.n);
+        return g;
+    }
+
+    pub fn prepare(self: *PrefillUpMixSimd, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const n = shape.rows;
+        const r = shape.k;
+        const width = HC * shape.n;
+        self.down = try host.uniform(a, rng, n * r, -2, 2, .bfloat16);
+        self.xn = try host.uniform(a, rng, n * width, -3, 3, .bfloat16);
+        self.uw = try host.quantize(a, rng, width, r, self.bits, self.gs, .bfloat16);
+        switch (fill) {
+            .random => {},
+            .nonfinite => {
+                host.plant(self.down, n, r);
+                host.plant(self.xn, n, width);
+            },
+            .stress => {
+                // Odd base 101 with 1024 terms forces rounding loss in fp16/bf16 across sequential, pairwise, and strided sums even for 2-bit unit weights.
+                for (0..n) |t| for (0..r / 2) |k| {
+                    const v: f64 = if (k == 0) 101 else 1024;
+                    self.down[t * r + k] = v;
+                    self.down[t * r + k + r / 2] = v + @as(f64, if (k == 0) 1 else 0);
+                };
+                for (self.xn) |*v| v.* = @floatFromInt(rng.intRangeAtMost(i32, -8, 8));
+                try integerWeights(a, rng, &self.uw, width, r, self.bits, self.gs, true);
+            },
+        }
+        self.wb = try a.alloc(f64, self.uw.w.len);
+        for (self.wb, self.uw.w) |*o, w| o.* = host.rt(.bfloat16, host.rt(.float32, w));
+        const rig = &self.rig;
+        rig.reset();
+        self.tab = try host.read(a, try hp.sigmoidTable(rig.stream()), rig.stream());
+        const wr: c_int = @intCast(width);
+        self.args = .{
+            try rig.input(.bfloat16, &.{ @intCast(n), @intCast(r) }, self.down),
+            try rig.input(.uint32, &.{ wr, @intCast(r * self.bits / 32) }, self.uw.words),
+            try rig.input(.bfloat16, &.{ wr, @intCast(r / self.gs) }, self.uw.scales),
+            try rig.input(.bfloat16, &.{ wr, @intCast(r / self.gs) }, self.uw.biases),
+            try rig.input(.bfloat16, &.{ 1, @intCast(n), HC, @intCast(shape.n) }, self.xn),
+            try rig.input(.bfloat16, &.{65536}, self.tab),
+        };
+        return true;
+    }
+
+    pub fn run(self: *PrefillUpMixSimd) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const PrefillUpMixSimd) usize {
+        return self.shape.rows * self.shape.n;
+    }
+
+    fn sig(self: *const PrefillUpMixSimd, u: Val) Val {
+        const at = struct {
+            fn f(tab: []const f64, x: f64) f64 {
+                return tab[spec.toBf16(@floatCast(x))];
+            }
+        }.f;
+        const v = at(self.tab, u.v);
+        if (u.e == 0 or !std.math.isFinite(u.v)) return .{ .v = v };
+        return .{ .v = v, .e = @max(@abs(at(self.tab, u.v + u.e) - v), @abs(at(self.tab, u.v - u.e) - v)) };
+    }
+
+    fn outputsIn(self: *const PrefillUpMixSimd, want: []f64, mag: ?[]f64, acc: ?spec.Accum, order: spec.Order) !void {
+        const a = self.rig.a;
+        const h = self.shape.n;
+        const r = self.shape.k;
+        const act_row = try a.alloc(f64, r);
+        defer a.free(act_row);
+        const terms = try a.alloc(f64, r);
+        defer a.free(terms);
+        for (0..self.shape.rows) |t| {
+            const drow = self.down[t * r ..][0..r];
+            for (act_row, drow) |*o, dv| {
+                const sv = self.tab[spec.toBf16(@floatCast(dv))];
+                o.* = host.rt(.bfloat16, dv * sv);
+            }
+            for (0..h) |j| {
+                var value = Val.exact(0);
+                for (0..HC) |s| {
+                    const w = self.wb[(s * h + j) * r ..][0..r];
+                    var dot: f64 = undefined;
+                    var m: f64 = undefined;
+                    if (acc) |ac| {
+                        for (terms, act_row, w) |*o, xv, wv| o.* = xv * wv;
+                        dot = spec.sumIn(ac, order, terms);
+                        m = host.sumAbs(terms);
+                    } else {
+                        const d = host.dot(act_row, w);
+                        dot = d[0];
+                        m = d[1];
+                    }
+                    const u = host.round(.bfloat16, .{ .v = dot, .e = spec.gamma(@floatFromInt(r), U) * m });
+                    const g = self.sig(u);
+                    const xv = self.xn[(t * HC + s) * h + j];
+                    const p = host.round(.bfloat16, .{ .v = g.v * xv, .e = @abs(xv) * g.e });
+                    value = if (s == 0) p else host.round(.bfloat16, .{ .v = p.v + value.v, .e = p.e + value.e });
+                }
+                want[t * h + j] = value.v * 0.25;
+                if (mag) |mg| mg[t * h + j] = host.allowance(0.25 * value.e);
+            }
+        }
+    }
+
+    pub fn reference(self: *const PrefillUpMixSimd, want: []f64, mag: []f64) !void {
+        try self.outputsIn(want, mag, null, .sequential);
+    }
+
+    pub fn simulate(self: *const PrefillUpMixSimd, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        try self.outputsIn(out, null, acc, order);
+    }
+
+    fn wrapper(self: *PrefillUpMixSimd) ![]const u8 {
+        const x = self.args;
+        const out = (try hp.upMixSimd(self.rig.stream(), x[0], x[1], x[2], x[3], x[4], self.bits, self.gs, 1, @intCast(self.shape.rows))) orelse return error.Declined;
         defer _ = mlx.mlx_array_free(out);
         return self.rig.bytesOf(&.{out});
     }
@@ -1097,6 +1271,12 @@ pub fn register(set: *kc.Set) !void {
         up_mix.nax = true;
         try set.add(PrefillUpMix, .init(a, bits), up_mix, null);
     }
+    const upmix_simd_shapes: []const Shape = &.{ .{ .rows = 17, .n = 256, .k = 128 }, .{ .rows = 64, .n = 256, .k = 320 } };
+    inline for (.{ .{ 2, 64 }, .{ 3, 64 }, .{ 4, 64 }, .{ 5, 32 }, .{ 6, 128 }, .{ 8, 64 } }) |bg| {
+        var sp = decodeSpec(std.fmt.comptimePrint("hc_prefill_upmix_simd {d}-bit g{d}", .{ bg[0], bg[1] }), .bf16, if (bg[1] == 128) &.{.{ .rows = 33, .n = 256, .k = 256 }} else upmix_simd_shapes, .{});
+        sp.tiles = .{ .{ .size = 16, .step = 1, .min = 1 }, .{ .size = 32, .step = 32, .min = 32 }, .{ .size = 64, .step = @max(64, bg[1]), .min = @max(64, bg[1]) } };
+        try set.add(PrefillUpMixSimd, .init(a, bg[0], bg[1]), sp, null);
+    }
     const exact: spec.Sums = .{};
     try set.add(Nd, .init(a, &nd8, .{ .bits = 8 }, .streams), decodeSpec("hc_read_nd 8-bit (normed + written streams)", .bf16, decode_rows, norm_sums), null);
     try set.add(Nd, .init(a, &nd8, .{ .bits = 8 }, .partials), decodeSpec("hc_read_nd 8-bit (down + inject partials)", .f32, decode_rows, exact), null);
@@ -1167,6 +1347,14 @@ test "kernel contract hc: each declared launch is the shipped wrapper's, byte fo
         const ours = try a.dupe(u8, m.rig.outputBytes());
         defer a.free(ours);
         try std.testing.expectEqualSlices(u8, try m.wrapper(), ours);
+    } else {
+        var m = PrefillUpMixSimd.init(a, 8, 64);
+        defer m.deinit();
+        try std.testing.expect(try m.prepare(.{ .rows = 33, .n = 256, .k = 320 }, .random, 6));
+        try m.run();
+        const ours = try a.dupe(u8, m.rig.outputBytes());
+        defer a.free(ours);
+        try std.testing.expectEqualSlices(u8, try m.wrapper(), ours);
     }
     // The down weights the wrapper reads are the nd test's; the up launch binds them through `u`'s slots.
     inline for (.{ .{ Cfg{ .bits = 8 }, &nd8, &upv8, true, 4 }, .{ Cfg{ .bits = 4 }, &nd4, &up4, false, 3 }, .{ Cfg{ .bits = 16, .inj = false }, &nd16, &up16, false, 1 } }) |case| {
@@ -1232,4 +1420,22 @@ test "kernel contract hc: hc_decode2_nd multi-row outputs match row-by-row singl
             }
         }
     }
+}
+
+test "kernel contract hc: hc_prefill_upmix_simd passes gates 1-4" {
+    if (!@import("builtin").os.tag.isDarwin() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try register(&set);
+    var mine: std.ArrayList(kc.gates.Kernel) = .empty;
+    defer mine.deinit(a);
+    for (set.kernels.items) |k| {
+        if (std.mem.startsWith(u8, k.spec.name, "hc_prefill_upmix_simd")) try mine.append(a, k);
+    }
+    try std.testing.expect(mine.items.len > 0);
+    var t: kc.gates.Tally = .{};
+    try kc.gates.runAll(a, mine.items, 0xc0de, &t);
+    try std.testing.expectEqual(mine.items.len, t.passed);
+    try std.testing.expectEqual(@as(usize, 0), t.problems());
 }

@@ -3114,6 +3114,10 @@ const RowsFused = struct {
     mode: Mode,
     qmv: bool = false,
     dt: mlx.mlx_dtype = .bfloat16,
+    wk: c_int = 4,
+    wm: c_int = 1,
+    wn: c_int = 1,
+    tn: c_int = 4,
     max_tm: c_int = 2,
     joined: bool = false,
     clamp_limit: f32 = 0,
@@ -3154,7 +3158,7 @@ const RowsFused = struct {
         };
     }
     fn bm(self: *const RowsFused) usize {
-        return if (self.qmv) @intCast(rfused.QMV_BM) else @intCast(self.max_tm * 8);
+        return if (self.qmv) @intCast(rfused.QMV_BM) else @intCast(self.max_tm * self.wm * 8);
     }
     pub fn deinit(self: *RowsFused) void {
         const a = self.rig.a;
@@ -3170,8 +3174,9 @@ const RowsFused = struct {
         const ok = if (self.qmv) rfused.qmvServes(b.bits, @intCast(b.gs), shape.n, shape.k, E) else rfused.serves(b.bits, @intCast(b.gs), shape.n, shape.k, E);
         if (shape.rows == 0 or !ok) return null;
         const max_t = rfused.maxTiles(shape.rows, E, self.bm());
-        const bn: usize = if (self.qmv) 16 else 32;
-        var g: metal.Geometry = .{ .grid = .{ @intCast(max_t * 128), @intCast(shape.n / bn), 1 }, .tg = .{ 128, 1, 1 } };
+        const bn: usize = if (self.qmv) 16 else @intCast(8 * self.tn * self.wn);
+        const tg_x: c_int = if (self.qmv) 128 else 32 * self.wk * self.wm * self.wn;
+        var g: metal.Geometry = .{ .grid = .{ @intCast(max_t * @as(usize, @intCast(tg_x))), @intCast(shape.n / bn), 1 }, .tg = .{ tg_x, 1, 1 } };
         g.out(&.{ @intCast(shape.rows), @intCast(shape.n) }, self.dt);
         g.dtype("T", self.dt);
         g.int("BITS", b.bits);
@@ -3179,8 +3184,10 @@ const RowsFused = struct {
         g.int("K", shape.k);
         g.int("N", shape.n);
         if (!self.qmv) {
-            g.int("WK", 4);
-            g.int("TN", 4);
+            g.int("WK", self.wk);
+            g.int("WM", self.wm);
+            g.int("WN", self.wn);
+            g.int("TN", self.tn);
             g.int("MAX_TM", self.max_tm);
         }
         if (self.mode == .gu) {
@@ -3591,6 +3598,7 @@ fn registerRowsFused(set: *kc.Set) !void {
     const a = set.a;
     try set.add(RowsTiles, RowsTiles.init(a), routeSpec("rows_tiles (BM 16)", &.{ .{ .rows = 48, .n = 1, .k = 1 }, .{ .rows = 256, .n = 1, .k = 1 } }, null), null);
     const served: []const Shape = &.{ .{ .rows = 32, .n = 128, .k = 256 }, .{ .rows = 48, .n = 128, .k = 512 } };
+    const qmv_served: []const Shape = &.{ .{ .rows = 32, .n = 128, .k = 384 }, .{ .rows = 48, .n = 128, .k = 640 } };
     inline for (.{ .{ 2, 64 }, .{ 3, 64 }, .{ 4, 64 }, .{ 5, 32 }, .{ 6, 128 }, .{ 8, 32 } }) |bg| {
         var gu = RowsFused.init(a, .gu, bg[0], bg[1]);
         gu.sp = .{ .name = std.fmt.comptimePrint("rows_fused_gu bf16 ({d}-bit g{d})", .{ bg[0], bg[1] }), .accum = .f32, .depth = depthK, .out = .bf16, .tiles = .{ .{ .size = 16, .step = 1, .min = 1 }, .{ .size = 32, .step = 32, .min = 32 }, .{ .size = 128, .step = 128, .min = 128 } }, .served = served };
@@ -3599,10 +3607,10 @@ fn registerRowsFused(set: *kc.Set) !void {
         dn.sp = .{ .name = std.fmt.comptimePrint("rows_fused_dn bf16 ({d}-bit g{d})", .{ bg[0], bg[1] }), .accum = .f32, .depth = depthK, .out = .bf16, .tiles = .{ .{ .size = 16, .step = 1, .min = 1 }, .{ .size = 32, .step = 32, .min = 32 }, .{ .size = 128, .step = 128, .min = 128 } }, .served = served };
         try set.add(RowsFused, dn, dn.sp, null);
         var qgu = RowsFused.initQmv(a, .gu, bg[0], bg[1]);
-        qgu.sp = .{ .name = std.fmt.comptimePrint("rows_qmv_gu bf16 ({d}-bit g{d})", .{ bg[0], bg[1] }), .accum = .f32, .depth = depthK, .out = .bf16, .tiles = .{ .{ .size = 4, .step = 1, .min = 1 }, .{ .size = 32, .step = 32, .min = 32 }, .{ .size = 256, .step = 256, .min = 256 } }, .served = served };
+        qgu.sp = .{ .name = std.fmt.comptimePrint("rows_qmv_gu bf16 ({d}-bit g{d})", .{ bg[0], bg[1] }), .accum = .f32, .depth = depthK, .out = .bf16, .tiles = .{ .{ .size = 4, .step = 1, .min = 1 }, .{ .size = 32, .step = 32, .min = 32 }, .{ .size = 256, .step = 128, .min = 256 } }, .served = qmv_served };
         try set.add(RowsFused, qgu, qgu.sp, null);
         var qdn = RowsFused.initQmv(a, .dn, bg[0], bg[1]);
-        qdn.sp = .{ .name = std.fmt.comptimePrint("rows_qmv_dn bf16 ({d}-bit g{d})", .{ bg[0], bg[1] }), .accum = .f32, .depth = depthK, .out = .bf16, .tiles = .{ .{ .size = 4, .step = 1, .min = 1 }, .{ .size = 32, .step = 32, .min = 32 }, .{ .size = 256, .step = 256, .min = 256 } }, .served = served };
+        qdn.sp = .{ .name = std.fmt.comptimePrint("rows_qmv_dn bf16 ({d}-bit g{d})", .{ bg[0], bg[1] }), .accum = .f32, .depth = depthK, .out = .bf16, .tiles = .{ .{ .size = 4, .step = 1, .min = 1 }, .{ .size = 32, .step = 32, .min = 32 }, .{ .size = 256, .step = 128, .min = 256 } }, .served = qmv_served };
         try set.add(RowsFused, qdn, qdn.sp, null);
     }
     // float16 arms and option arms (joined bank, clamp/wts/scales, MAX_TM=1).
@@ -3617,11 +3625,11 @@ fn registerRowsFused(set: *kc.Set) !void {
         try set.add(RowsFused, dn16, dn16.sp, null);
         var qgu16 = RowsFused.initQmv(a, .gu, 4, 64);
         qgu16.dt = .float16;
-        qgu16.sp = .{ .name = "rows_qmv_gu f16 (4-bit g64)", .accum = .f32, .depth = depthK, .out = .f16, .tiles = .{ .{ .size = 4, .step = 1, .min = 1 }, .{ .size = 32, .step = 32, .min = 32 }, .{ .size = 256, .step = 256, .min = 256 } }, .served = served };
+        qgu16.sp = .{ .name = "rows_qmv_gu f16 (4-bit g64)", .accum = .f32, .depth = depthK, .out = .f16, .tiles = .{ .{ .size = 4, .step = 1, .min = 1 }, .{ .size = 32, .step = 32, .min = 32 }, .{ .size = 256, .step = 128, .min = 256 } }, .served = qmv_served };
         try set.add(RowsFused, qgu16, qgu16.sp, null);
         var qdn16 = RowsFused.initQmv(a, .dn, 4, 64);
         qdn16.dt = .float16;
-        qdn16.sp = .{ .name = "rows_qmv_dn f16 (4-bit g64)", .accum = .f32, .depth = depthK, .out = .f16, .tiles = .{ .{ .size = 4, .step = 1, .min = 1 }, .{ .size = 32, .step = 32, .min = 32 }, .{ .size = 256, .step = 256, .min = 256 } }, .served = served };
+        qdn16.sp = .{ .name = "rows_qmv_dn f16 (4-bit g64)", .accum = .f32, .depth = depthK, .out = .f16, .tiles = .{ .{ .size = 4, .step = 1, .min = 1 }, .{ .size = 32, .step = 32, .min = 32 }, .{ .size = 256, .step = 128, .min = 256 } }, .served = qmv_served };
         try set.add(RowsFused, qdn16, qdn16.sp, null);
         var gu_opts = RowsFused.init(a, .gu, 3, 64);
         gu_opts.joined = true;
@@ -3632,13 +3640,37 @@ fn registerRowsFused(set: *kc.Set) !void {
         gu_opts.max_tm = 1;
         gu_opts.sp = .{ .name = "rows_fused_gu bf16 (3-bit g64, joined, clamp+wts+scales, BM 8)", .accum = .f32, .depth = depthK, .out = .bf16, .tiles = .{ .{ .size = 8, .step = 1, .min = 1 }, .{ .size = 32, .step = 32, .min = 32 }, .{ .size = 128, .step = 128, .min = 128 } }, .served = served };
         try set.add(RowsFused, gu_opts, gu_opts.sp, null);
+        var dn_wk1 = RowsFused.init(a, .dn, 4, 64);
+        dn_wk1.wk = 1;
+        dn_wk1.wm = 2;
+        dn_wk1.wn = 1;
+        dn_wk1.tn = 4;
+        dn_wk1.max_tm = 1;
+        dn_wk1.sp = .{ .name = "rows_fused_dn bf16 (4-bit g64, WK 1 WM 2, BM 16)", .accum = .f32, .depth = depthK, .out = .bf16, .tiles = .{ .{ .size = 16, .step = 1, .min = 1 }, .{ .size = 32, .step = 32, .min = 32 }, .{ .size = 128, .step = 128, .min = 128 } }, .served = served };
+        try set.add(RowsFused, dn_wk1, dn_wk1.sp, null);
+        var gu_wk1 = RowsFused.init(a, .gu, 4, 64);
+        gu_wk1.wk = 1;
+        gu_wk1.wm = 2;
+        gu_wk1.wn = 2;
+        gu_wk1.tn = 2;
+        gu_wk1.max_tm = 1;
+        gu_wk1.sp = .{ .name = "rows_fused_gu bf16 (4-bit g64, WK 1 WM 2 WN 2, BM 16)", .accum = .f32, .depth = depthK, .out = .bf16, .tiles = .{ .{ .size = 16, .step = 1, .min = 1 }, .{ .size = 32, .step = 32, .min = 32 }, .{ .size = 128, .step = 128, .min = 128 } }, .served = served };
+        try set.add(RowsFused, gu_wk1, gu_wk1.sp, null);
+        var dn_wn2 = RowsFused.init(a, .dn, 4, 64);
+        dn_wn2.wk = 1;
+        dn_wn2.wm = 2;
+        dn_wn2.wn = 2;
+        dn_wn2.tn = 2;
+        dn_wn2.max_tm = 1;
+        dn_wn2.sp = .{ .name = "rows_fused_dn bf16 (4-bit g64, WK 1 WM 2 WN 2, BM 16)", .accum = .f32, .depth = depthK, .out = .bf16, .tiles = .{ .{ .size = 16, .step = 1, .min = 1 }, .{ .size = 32, .step = 32, .min = 32 }, .{ .size = 128, .step = 128, .min = 128 } }, .served = served };
+        try set.add(RowsFused, dn_wn2, dn_wn2.sp, null);
         var qgu_opts = RowsFused.initQmv(a, .gu, 3, 64);
         qgu_opts.joined = true;
         qgu_opts.clamp_limit = 10.0;
         qgu_opts.has_wts = true;
         qgu_opts.has_gscale = true;
         qgu_opts.has_uscale = true;
-        qgu_opts.sp = .{ .name = "rows_qmv_gu bf16 (3-bit g64, joined, clamp+wts+scales)", .accum = .f32, .depth = depthK, .out = .bf16, .tiles = .{ .{ .size = 4, .step = 1, .min = 1 }, .{ .size = 32, .step = 32, .min = 32 }, .{ .size = 256, .step = 256, .min = 256 } }, .served = served };
+        qgu_opts.sp = .{ .name = "rows_qmv_gu bf16 (3-bit g64, joined, clamp+wts+scales)", .accum = .f32, .depth = depthK, .out = .bf16, .tiles = .{ .{ .size = 4, .step = 1, .min = 1 }, .{ .size = 32, .step = 32, .min = 32 }, .{ .size = 256, .step = 128, .min = 256 } }, .served = qmv_served };
         try set.add(RowsFused, qgu_opts, qgu_opts.sp, null);
     }
     var red = ExpertReduceF32.init(a);
@@ -4145,6 +4177,49 @@ test "kernel contract moe: rows_fused and rows_qmv launches match their wrappers
             defer _ = mlx.mlx_array_free(y);
             try std.testing.expectEqualSlices(u8, try t.rig.bytesOf(&.{y}), ours);
         }
+    }
+    // Drift guards for WK=1 WM=2 fusedDownOpts and odd-128 K (384) rows_qmv.
+    {
+        var t = RowsFused.init(a, .dn, 4, 64);
+        defer t.deinit();
+        t.wk = 1;
+        t.wm = 2;
+        t.wn = 1;
+        t.tn = 4;
+        t.max_tm = 1;
+        try std.testing.expect(try t.prepare(.{ .rows = 32, .n = 128, .k = 384 }, .random, 13));
+        try t.run();
+        const ours = try a.dupe(u8, t.rig.outputBytes());
+        defer a.free(ours);
+        const tiles = rfused.Tiles{ .tiles = t.args[4], .count = t.args[5], .max_tiles = t.max_t, .bm = @intCast(t.bm()) };
+        const b0 = rfused.Bank{ .w = t.args[1], .s = t.args[2], .b = t.args[3], .bits = 4, .gs = 64 };
+        const y = (try rfused.fusedDownOpts(t.rig.stream(), t.args[0], b0, tiles, .{ .wk = 1, .wm = 2, .wn = 1, .tn = 4 })) orelse return error.Declined;
+        defer _ = mlx.mlx_array_free(y);
+        try std.testing.expectEqualSlices(u8, try t.rig.bytesOf(&.{y}), ours);
+    }
+    inline for (.{ RowsFused.Mode.gu, RowsFused.Mode.dn }) |mode| {
+        var t = RowsFused.initQmv(a, mode, 3, 64);
+        defer t.deinit();
+        try std.testing.expect(try t.prepare(.{ .rows = 32, .n = 128, .k = 384 }, .random, 19));
+        try t.run();
+        const ours = try a.dupe(u8, t.rig.outputBytes());
+        defer a.free(ours);
+        const tiles = rfused.Tiles{
+            .tiles = if (mode == .dn) t.args[4] else t.args[8],
+            .count = if (mode == .dn) t.args[5] else t.args[9],
+            .max_tiles = t.max_t,
+            .bm = @intCast(t.bm()),
+        };
+        const b0 = rfused.Bank{ .w = t.args[1], .s = t.args[2], .b = t.args[3], .bits = 3, .gs = 64 };
+        const y = switch (mode) {
+            .gu => blk: {
+                const b1 = rfused.Bank{ .w = t.args[4], .s = t.args[5], .b = t.args[6], .bits = 3, .gs = 64 };
+                break :blk (try rfused.qmvGateUp(t.rig.stream(), t.args[0], b0, b1, t.args[7], tiles, .{})) orelse return error.Declined;
+            },
+            .dn => (try rfused.qmvDown(t.rig.stream(), t.args[0], b0, tiles)) orelse return error.Declined,
+        };
+        defer _ = mlx.mlx_array_free(y);
+        try std.testing.expectEqualSlices(u8, try t.rig.bytesOf(&.{y}), ours);
     }
 }
 

@@ -13,7 +13,8 @@ uint row0 = part * RB + sg * R;
 float st[R][4];
 for (int j = 0; j < R; ++j) {
   uint base = (hv * DV + row0 + j) * DK + lane * 4;
-  for (int i = 0; i < 4; ++i) st[j][i] = float(state_in[base + i]);
+  const vec<StT, 4> sv = *(const device vec<StT, 4>*)(state_in + base);
+  for (int i = 0; i < 4; ++i) st[j][i] = float(sv[i]);
 }
 // one (q | k | v, token) pair per simdgroup at a time: a pair's arithmetic does not depend on which one runs it
 for (int pw = int(sg); pw < 3 * TL; pw += NSG) {

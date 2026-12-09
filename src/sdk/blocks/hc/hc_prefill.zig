@@ -9,12 +9,16 @@ const log = @import("../../util/log.zig");
 
 var kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var upmix_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var upmix_simd_kernel: ?mlx.mlx_fast_metal_kernel = null;
 const NormCfgKey = struct { batch: c_int, seq: c_int, hc: c_int, hidden: c_int, wr: bool };
 const MixCfgKey = struct { batch: c_int, seq: c_int, hc: c_int, hidden: c_int };
+const UpMixSimdCfgKey = struct { batch: c_int, seq: c_int, hidden: c_int, r: c_int, bits: u32, gs: u32 };
 var norm_cfgs = KernelCfgCache(NormCfgKey, 1, 16){};
 var mix_cfgs = KernelCfgCache(MixCfgKey, 1, 16){};
+var upmix_simd_cfgs = KernelCfgCache(UpMixSimdCfgKey, 1, 16){};
 var announced = false;
 var upmix_announced = false;
+var upmix_simd_announced = false;
 
 // Include the final remainder that the chunker may merge into an 8192-token chunk.
 pub const max_seq: c_int = 8192 + @as(c_int, @intCast(@import("../../bases/run.zig").TAIL_MERGE_MAX)) - 1;
@@ -65,7 +69,8 @@ pub fn norm(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, iw: mlx.mlx_a
     if (ws.len != 2) return null;
     const hc = ws[0];
     const hidden = ws[1];
-    if (hc < 1 or hc > 8 or hidden < 128 or hidden > 4096 or @mod(hidden, 128) != 0) return null;
+    // Batched-HC norm keeps `vec<T,4> xv[HC]` across barriers (M1/M2 limit: 768 threads at HC=4 -> H <= 3072).
+    if (hc < 1 or hc > 4 or hidden < 128 or hidden > 3072 or @mod(hidden, 128) != 0) return null;
     const width = hc * hidden;
     if (mlx.mlx_array_size(x) != @as(usize, @intCast(batch * seq * width)) or mlx.mlx_array_size(iw) != @as(usize, @intCast(width * hc))) return null;
     if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w) != .bfloat16 or mlx.mlx_array_dtype(iw) != .bfloat16) return null;
@@ -215,6 +220,131 @@ pub fn upMix(s: mlx.mlx_stream, act: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.ml
         log.info("[hc-prefill] up+mix NAX engaged: S={d} H={d} R={d} bits={d}\n", .{ seq, hidden, r, bits });
     }
     return out;
+}
+
+/// Non-NAX fused `SiLU(down) @ up_w^T -> sigmoid -> mix(xn) -> mean(hc=4)` via simdgroup MMA (BM=16, BN=32, BK=64).
+/// Eliminates the standalone SiLU dispatch, `[rows, 4*H]` `up` allocation, and separate `hc_prefill_mix` pass.
+pub fn upMixSimd(s: mlx.mlx_stream, down: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, normalized: mlx.mlx_array, bits: u32, group: u32, batch: c_int, seq: c_int) !?mlx.mlx_array {
+    if (!mlx.streamIsGpu(s) or !geometry(batch, seq) or @import("../../../mlx/device.zig").naxAvailable()) return null;
+    const bits_ok = switch (bits) {
+        2, 3, 4, 5, 6, 8 => true,
+        else => false,
+    };
+    if (!bits_ok or (group != 32 and group != 64 and group != 128) or bi.ctx == null) return null;
+    const n4 = mlx.getShape(normalized);
+    const ds = mlx.getShape(down);
+    if (n4.len != 4 or n4[2] != 4 or ds.len < 2) return null;
+    const hidden = n4[3];
+    const r = ds[ds.len - 1];
+    const rows = batch * seq;
+    const grp: c_int = @intCast(group);
+    if (hidden < 32 or @mod(hidden, 32) != 0 or r < 64 or @mod(r, 64) != 0 or @mod(r, grp) != 0) return null;
+    if (n4[0] * n4[1] != rows or mlx.mlx_array_size(normalized) != @as(usize, @intCast(rows)) * 4 * @as(usize, @intCast(hidden))) return null;
+    if (mlx.mlx_array_size(down) != @as(usize, @intCast(rows * r))) return null;
+    if (mlx.mlx_array_dtype(down) != .bfloat16 or mlx.mlx_array_dtype(normalized) != .bfloat16 or mlx.mlx_array_dtype(w) != .uint32 or
+        mlx.mlx_array_dtype(sc) != .bfloat16 or mlx.mlx_array_dtype(bi) != .bfloat16) return null;
+    const ws = mlx.getShape(w);
+    const ss = mlx.getShape(sc);
+    const bs = mlx.getShape(bi);
+    if (ws.len != 2 or ws[0] != 4 * hidden or @as(i64, ws[1]) * 32 != @as(i64, r) * bits or ss.len != 2 or ss[0] != 4 * hidden or ss[1] != @divExact(r, grp) or !std.mem.eql(c_int, bs, ss)) return null;
+    if (upmix_simd_kernel == null) {
+        const ins = [_][*:0]const u8{ "down", "w", "scales", "biases", "xn", "sigtab" };
+        const outs = [_][*:0]const u8{"mixed"};
+        const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_string_free(iv);
+        const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+        defer _ = mlx.mlx_vector_string_free(ov);
+        const k = mlx.mlx_fast_metal_kernel_new("msv_hc_prefill_upmix_simd", iv, ov, kernelSource("kernels/hc/hc_prefill_upmix_simd.metal"), kernelSource("kernels/hc/hc_prefill_simd_header.metal"), true, false);
+        if (k.ctx == null) return error.MetalKernelCompileFailed;
+        upmix_simd_kernel = k;
+    }
+    var d2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(d2);
+    try mlx.check(mlx.mlx_reshape(&d2, down, &[_]c_int{ rows, r }, 2, s));
+    const ukey = UpMixSimdCfgKey{ .batch = batch, .seq = seq, .hidden = hidden, .r = r, .bits = bits, .gs = group };
+    const cfg = if (upmix_simd_cfgs.get(ukey)) |hit| hit[0] else blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ batch, seq, hidden }, 3, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 128 * @divExact(hidden, 32), @divTrunc(rows + 15, 16), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "BITS", @intCast(bits)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "GS", grp));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "R", r));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "H", hidden));
+        upmix_simd_cfgs.put(ukey, .{c});
+        break :blk c;
+    };
+    const ins = mlx.mlx_vector_array_new_data(&.{ d2, w, sc, bi, normalized, try sigmoidTable(s) }, 6);
+    defer _ = mlx.mlx_vector_array_free(ins);
+    var outs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, upmix_simd_kernel.?, ins, cfg, s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, outs, 0));
+    if (!upmix_simd_announced) {
+        upmix_simd_announced = true;
+        log.info("[hc-prefill] silu+up+mix SIMD engaged: B={d} S={d} H={d} R={d} bits={d} gs={d}\n", .{ batch, seq, hidden, r, bits, group });
+    }
+    return out;
+}
+
+test "hc prefill up+mix SIMD: matches silu -> qmm -> mix across widths, groups, and non-tile row counts" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or @import("../../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+    const rand = @import("../attention/attn256.zig").attn256RandBf16;
+    const maxDiff = @import("../attention/attn256.zig").attn256MaxDiff;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x51a9);
+    const rnd = prng.random();
+    const cases = [_][5]c_int{
+        .{ 17, 256, 128, 2, 32 },
+        .{ 33, 256, 192, 3, 64 },
+        .{ 64, 2560, 320, 4, 64 },
+        .{ 128, 256, 128, 5, 32 },
+        .{ 49, 256, 256, 6, 128 },
+        .{ 128, 2560, 320, 8, 64 },
+    };
+    for (cases) |c| {
+        const rows = c[0];
+        const hidden = c[1];
+        const r = c[2];
+        const bits: u32 = @intCast(c[3]);
+        const gs: u32 = @intCast(c[4]);
+        const down = try rand(rnd, &.{ rows, 1, r }, s);
+        defer _ = mlx.mlx_array_free(down);
+        const normed = try rand(rnd, &.{ rows, 1, 4, hidden }, s);
+        defer _ = mlx.mlx_array_free(normed);
+        const wf = try rand(rnd, &.{ 4 * hidden, r }, s);
+        defer _ = mlx.mlx_array_free(wf);
+        var qv = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(qv);
+        try mlx.check(mlx.mlx_quantize(&qv, wf, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{}, s));
+        var q: [3]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
+        defer for (q) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        for (&q, 0..) |*a, i| try mlx.check(mlx.mlx_vector_array_get(a, qv, i));
+        var sig = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sig);
+        try mlx.check(mlx.mlx_sigmoid(&sig, down, s));
+        var act = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(act);
+        try mlx.check(mlx.mlx_multiply(&act, down, sig, s));
+        var up = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(up);
+        try mlx.check(mlx.mlx_quantized_matmul(&up, act, q[0], q[1], q[2], true, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(@intCast(bits)), "affine", s));
+        var up4 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(up4);
+        try mlx.check(mlx.mlx_reshape(&up4, up, &[_]c_int{ rows, 1, 4, hidden }, 4, s));
+        const want = (try mix(s, up4, normed, rows, 1)).?;
+        defer _ = mlx.mlx_array_free(want);
+        const got = (try upMixSimd(s, down, q[0], q[1], q[2], normed, bits, gs, rows, 1)) orelse return error.UpMixSimdDeclined;
+        defer _ = mlx.mlx_array_free(got);
+        const diff = try maxDiff(got, want, s);
+        try std.testing.expect(diff <= 0.05);
+    }
 }
 
 test "hc prefill up+mix: bit-equal to the quantized up projection then the mix, declines off its shapes" {

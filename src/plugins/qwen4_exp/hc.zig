@@ -306,41 +306,50 @@ pub fn hcReadNormed(self: *Trunk, n4: mlx.mlx_array, w: *const HcWeights, batch:
     // down/inject carry the reference's `/hc` in their weights (load-time fold).
     const down = try self.qmatmul(n_flat, w.down_w, w.down_s, w.down_b);
     defer _ = mlx.mlx_array_free(down);
-    const act = (try applyClosure(self.compiled_hc_silu, &.{down})) orelse try self.silu(down);
-    defer _ = mlx.mlx_array_free(act);
     const hp = @import("../../sdk/blocks/hc/hc_prefill.zig");
     const hp_ok = hp.eligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, w.inject_flat, mlx.mlx_array_dtype(n4));
-    const fused_upmix = if (hp_ok) blk: {
-        const uqp = if (w.up_s.ctx != null) self.quantParamsHinted(w.up_w, w.up_s, upInputDim(w)) else null;
-        break :blk if (uqp != null and uqp.?.mode == .affine) try hp.upMix(self.s, act, w.up_w, w.up_s, w.up_b, n4, uqp.?.bits, uqp.?.group_size, batch, seq_len) else null;
-    } else null;
+    const uqp = if (hp_ok and w.up_s.ctx != null) self.quantParamsHinted(w.up_w, w.up_s, upInputDim(w)) else null;
+    const fused_simd = if (uqp != null and uqp.?.mode == .affine)
+        try hp.upMixSimd(self.s, down, w.up_w, w.up_s, w.up_b, n4, uqp.?.bits, uqp.?.group_size, batch, seq_len)
+    else
+        null;
     var mixed: mlx.mlx_array = undefined;
-    if (fused_upmix) |m| {
+    if (fused_simd) |m| {
         mixed = m;
     } else {
-        const up = try self.qmatmul(act, w.up_w, w.up_s, w.up_b);
-        defer _ = mlx.mlx_array_free(up);
-        const shape4 = [_]c_int{ batch, seq_len, hc, hidden };
-        var up4 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(up4);
-        try mlx.check(mlx.mlx_reshape(&up4, up, &shape4, 4, self.s));
-        const prefill_mix = if (hp_ok)
-            (try hp.mix(self.s, up4, n4, batch, seq_len)) orelse try @import("../../sdk/blocks/hc/hc_prefill_cuda.zig").mix(self.s, up4, n4)
+        const act = (try applyClosure(self.compiled_hc_silu, &.{down})) orelse try self.silu(down);
+        defer _ = mlx.mlx_array_free(act);
+        const fused_upmix = if (uqp != null and uqp.?.mode == .affine)
+            try hp.upMix(self.s, act, w.up_w, w.up_s, w.up_b, n4, uqp.?.bits, uqp.?.group_size, batch, seq_len)
         else
             null;
-        if (prefill_mix) |m| {
-            mixed = m;
-        } else if (try applyClosure(self.compiled_hc_mix, &.{ up4, n4 })) |m| {
+        if (fused_upmix) |m| {
             mixed = m;
         } else {
-            var mix = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(mix);
-            try mlx.check(mlx.mlx_sigmoid(&mix, up4, self.s));
-            var prod = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(prod);
-            try mlx.check(mlx.mlx_multiply(&prod, mix, n4, self.s));
-            mixed = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_mean_axis(&mixed, prod, 2, false, self.s));
+            const up = try self.qmatmul(act, w.up_w, w.up_s, w.up_b);
+            defer _ = mlx.mlx_array_free(up);
+            const shape4 = [_]c_int{ batch, seq_len, hc, hidden };
+            var up4 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(up4);
+            try mlx.check(mlx.mlx_reshape(&up4, up, &shape4, 4, self.s));
+            const prefill_mix = if (hp_ok)
+                (try hp.mix(self.s, up4, n4, batch, seq_len)) orelse try @import("../../sdk/blocks/hc/hc_prefill_cuda.zig").mix(self.s, up4, n4)
+            else
+                null;
+            if (prefill_mix) |m| {
+                mixed = m;
+            } else if (try applyClosure(self.compiled_hc_mix, &.{ up4, n4 })) |m| {
+                mixed = m;
+            } else {
+                var mix = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(mix);
+                try mlx.check(mlx.mlx_sigmoid(&mix, up4, self.s));
+                var prod = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(prod);
+                try mlx.check(mlx.mlx_multiply(&prod, mix, n4, self.s));
+                mixed = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_mean_axis(&mixed, prod, 2, false, self.s));
+            }
         }
     }
     errdefer _ = mlx.mlx_array_free(mixed);

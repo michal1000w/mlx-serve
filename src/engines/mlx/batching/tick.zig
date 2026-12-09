@@ -165,18 +165,38 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
             }
         }
     }
+    var sample_params: [MAX_BATCH_GROUP]generate_mod.SamplingParams = undefined;
+    var sample_rows: [MAX_BATCH_GROUP]mlx.mlx_array = undefined;
+    var sample_ids: [MAX_BATCH_GROUP]i32 = undefined;
+    std.debug.assert(live_n <= sample_params.len);
+    for (batch, 0..) |slot, i| sample_params[i] = slot.legacy_gen.?.sampling;
+
+    const use_stacked = xfm_ptr.plugin != null and live_n > 1 and
+        generate_mod.sampleRowsHomogeneous(sample_params[0..live_n]) and
+        !generate_mod.sampleRowsAnySeed(sample_params[0..live_n]);
     var hidden_rows: ?[]mlx.mlx_array = null;
     defer if (hidden_rows) |rows| {
         for (rows) |a| _ = mlx.mlx_array_free(a);
         allocator.free(rows);
     };
-    const logits_arr = if (use_gdn)
-        try xfm_ptr.forwardMoeBatchedDecode(next_tokens, ctxs, rope_offsets, if (want_hidden) &hidden_rows else null)
-    else
-        try xfm_ptr.forwardBatchedDecode(next_tokens, ctxs, rope_offsets);
-    defer {
-        for (logits_arr) |a| _ = mlx.mlx_array_free(a);
-        allocator.free(logits_arr);
+    var stacked_logits: mlx.mlx_array = .{ .ctx = null };
+    defer if (stacked_logits.ctx != null) {
+        _ = mlx.mlx_array_free(stacked_logits);
+    };
+    var logits_arr: ?[]mlx.mlx_array = null;
+    defer if (logits_arr) |arr| {
+        for (arr) |a| _ = mlx.mlx_array_free(a);
+        allocator.free(arr);
+    };
+    if (use_stacked) {
+        stacked_logits = if (use_gdn)
+            try xfm_ptr.forwardMoeBatchedDecodeStacked(next_tokens, ctxs, rope_offsets, if (want_hidden) &hidden_rows else null)
+        else
+            try xfm_ptr.forwardBatchedDecodeStacked(next_tokens, ctxs, rope_offsets);
+    } else if (use_gdn) {
+        logits_arr = try xfm_ptr.forwardMoeBatchedDecode(next_tokens, ctxs, rope_offsets, if (want_hidden) &hidden_rows else null);
+    } else {
+        logits_arr = try xfm_ptr.forwardBatchedDecode(next_tokens, ctxs, rope_offsets);
     }
     if (hidden_rows) |rows| {
         for (batch, 0..) |slot, i| {
@@ -200,17 +220,15 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     // the initWithOptions chokepoint and carries the model's
     // reserved-token suppression mask; the slot's copy is the raw
     // request params.
-    var sample_params: [MAX_BATCH_GROUP]generate_mod.SamplingParams = undefined;
-    var sample_rows: [MAX_BATCH_GROUP]mlx.mlx_array = undefined;
-    var sample_ids: [MAX_BATCH_GROUP]i32 = undefined;
-    std.debug.assert(live_n == logits_arr.len);
-    std.debug.assert(live_n <= sample_params.len);
-    for (batch, 0..) |slot, i| {
-        sample_params[i] = slot.legacy_gen.?.sampling;
-        sample_rows[i] = logits_arr[i];
-    }
     if (live_n > 0) {
-        try generate_mod.sampleRows(sample_ids[0..live_n], sample_rows[0..live_n], sample_params[0..live_n], xfm_ptr.s);
+        if (use_stacked) {
+            try generate_mod.sampleStackedRows(sample_ids[0..live_n], stacked_logits, sample_params[0..live_n], xfm_ptr.s);
+        } else {
+            const arr = logits_arr.?;
+            std.debug.assert(live_n == arr.len);
+            for (0..live_n) |i| sample_rows[i] = arr[i];
+            try generate_mod.sampleRows(sample_ids[0..live_n], sample_rows[0..live_n], sample_params[0..live_n], xfm_ptr.s);
+        }
         for (batch, 0..) |slot, i| slot.legacy_gen.?.sampling.draw = sample_params[i].draw;
     }
 
@@ -225,7 +243,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
             slot.markError(@errorName(err));
             continue;
         };
-        gen.advanceStep(1);
+        gen.advanceStepDeferredClear(1);
         if (emit != 0) slot.was_pad_only = false;
         const val = sampled orelse continue;
         gen.next_token_id = @intCast(val);
@@ -263,6 +281,16 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
         if (slot.completion_tokens >= slot.max_tokens) {
             finishSlot(sch, slot, "length");
             continue;
+        }
+    }
+    if (live_n > 0) {
+        sch.batched_cache_clear_ticks +|= 1;
+        if (sch.batched_cache_clear_ticks >= generate_mod.CACHE_CLEAR_INTERVAL) {
+            _ = mlx.mlx_clear_cache();
+            sch.batched_cache_clear_ticks = 0;
+            for (batch) |slot| {
+                if (slot.legacy_gen) |*gen| gen.last_cache_clear_step = gen.step;
+            }
         }
     }
     if (price_clean and live_n == N) {

@@ -36,7 +36,8 @@ threadgroup vec<T, 4> Xs[4][8][9];
 float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
 for (int k = 0; k < K; k += BK) {
-  if (x_load_base != nullptr) {
+  const bool tail = (K % BK != 0) && (k + BK > K);
+  if (x_load_base != nullptr && (!tail || lu < 16u)) {
     Xs[lm][l_kl][l_g] = *(const device vec<T, 4>*)(x_load_base + k);
     Xs[lm][l_kl][l_g + 1u] = *(const device vec<T, 4>*)(x_load_base + k + 4);
   } else {
@@ -45,61 +46,63 @@ for (int k = 0; k < K; k += BK) {
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  float xsum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  #pragma clang loop unroll(full)
-  for (short m = 0; m < 4; m++) {
+  if (!tail || kl < 4u) {
+    float xsum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     #pragma clang loop unroll(full)
-    for (short g = 0; g < 8; g++) {
-      const float4 xv = float4(Xs[m][kl][g]);
-      xsum[m] += (xv.x + xv.y) + (xv.z + xv.w);
-    }
-  }
-  const bool x_bad = !metal::isfinite(xsum[0]) || !metal::isfinite(xsum[1]) || !metal::isfinite(xsum[2]) || !metal::isfinite(xsum[3]);
-  const int64_t si = (k + int(kl) * 32) / GS;
-
-  uint ww[BITS];
-  msv_load_w32<BITS>(wl + (k / 8) * BITS, ww);
-  const float sc = float(sl[si]);
-  const float raw_b = float(bl[si]);
-  const float bs = fma(-1024.0f, sc, raw_b);
-  if (x_bad || metal::isinf(sc) || metal::isinf(raw_b) || metal::isinf(bs)) {
-    for (short g = 0; g < 4; g++) {
-      uint p[4];
-      msv_unpack_4pairs<BITS>(ww, g, p);
-      for (short i = 0; i < 4; i++) {
-        const float q0 = float(p[i] & 0xffffu);
-        const float q1 = float(p[i] >> 16);
-        const float w0 = fma(q0, sc, raw_b);
-        const float w1 = fma(q1, sc, raw_b);
-        for (short m = 0; m < 4; m++) {
-          acc[m] += w0 * float(Xs[m][kl][g][i]) + w1 * float(Xs[m][kl][4 + g][i]);
-        }
+    for (short m = 0; m < 4; m++) {
+      #pragma clang loop unroll(full)
+      for (short g = 0; g < 8; g++) {
+        const float4 xv = float4(Xs[m][kl][g]);
+        xsum[m] += (xv.x + xv.y) + (xv.z + xv.w);
       }
     }
-  } else {
-    float dot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    #pragma clang loop unroll(full)
-    for (short g = 0; g < 4; g++) {
-      uint p[4];
-      msv_unpack_4pairs<BITS>(ww, g, p);
-      float4 qlo, qhi;
+    const bool x_bad = !metal::isfinite(xsum[0]) || !metal::isfinite(xsum[1]) || !metal::isfinite(xsum[2]) || !metal::isfinite(xsum[3]);
+    const int64_t si = (k + int(kl) * 32) / GS;
+
+    uint ww[BITS];
+    msv_load_w32<BITS>(wl + (k / 8) * BITS, ww);
+    const float sc = float(sl[si]);
+    const float raw_b = float(bl[si]);
+    const float bs = fma(-1024.0f, sc, raw_b);
+    if (x_bad || metal::isinf(sc) || metal::isinf(raw_b) || metal::isinf(bs)) {
+      for (short g = 0; g < 4; g++) {
+        uint p[4];
+        msv_unpack_4pairs<BITS>(ww, g, p);
+        for (short i = 0; i < 4; i++) {
+          const float q0 = float(p[i] & 0xffffu);
+          const float q1 = float(p[i] >> 16);
+          const float w0 = fma(q0, sc, raw_b);
+          const float w1 = fma(q1, sc, raw_b);
+          for (short m = 0; m < 4; m++) {
+            acc[m] += w0 * float(Xs[m][kl][g][i]) + w1 * float(Xs[m][kl][4 + g][i]);
+          }
+        }
+      }
+    } else {
+      float dot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
       #pragma clang loop unroll(full)
-      for (short i = 0; i < 4; i++) {
-        const half2 v = as_type<half2>(p[i] | 0x64006400u);
-        qlo[i] = float(v.x);
-        qhi[i] = float(v.y);
+      for (short g = 0; g < 4; g++) {
+        uint p[4];
+        msv_unpack_4pairs<BITS>(ww, g, p);
+        float4 qlo, qhi;
+        #pragma clang loop unroll(full)
+        for (short i = 0; i < 4; i++) {
+          const half2 v = as_type<half2>(p[i] | 0x64006400u);
+          qlo[i] = float(v.x);
+          qhi[i] = float(v.y);
+        }
+        #pragma clang loop unroll(full)
+        for (short m = 0; m < 4; m++) {
+          const float4 xl = float4(Xs[m][kl][g]);
+          const float4 xh = float4(Xs[m][kl][4 + g]);
+          dot[m] = fma(qlo.x, xl.x, fma(qlo.y, xl.y, fma(qlo.z, xl.z, fma(qlo.w, xl.w, dot[m]))));
+          dot[m] = fma(qhi.x, xh.x, fma(qhi.y, xh.y, fma(qhi.z, xh.z, fma(qhi.w, xh.w, dot[m]))));
+        }
       }
       #pragma clang loop unroll(full)
       for (short m = 0; m < 4; m++) {
-        const float4 xl = float4(Xs[m][kl][g]);
-        const float4 xh = float4(Xs[m][kl][4 + g]);
-        dot[m] = fma(qlo.x, xl.x, fma(qlo.y, xl.y, fma(qlo.z, xl.z, fma(qlo.w, xl.w, dot[m]))));
-        dot[m] = fma(qhi.x, xh.x, fma(qhi.y, xh.y, fma(qhi.z, xh.z, fma(qhi.w, xh.w, dot[m]))));
+        acc[m] += fma(sc, dot[m], bs * xsum[m]);
       }
-    }
-    #pragma clang loop unroll(full)
-    for (short m = 0; m < 4; m++) {
-      acc[m] += fma(sc, dot[m], bs * xsum[m]);
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);

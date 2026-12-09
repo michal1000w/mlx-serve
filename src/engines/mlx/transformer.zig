@@ -565,8 +565,10 @@ pub const Transformer = struct {
     pub const concatAxis1 = @import("../../mlx/array.zig").concatAxis1;
     // engines/mlx/batched/layered.zig
     pub const forwardMoeBatchedDecode = @import("batched/layered.zig").forwardMoeBatchedDecode;
+    pub const forwardMoeBatchedDecodeStacked = @import("batched/layered.zig").forwardMoeBatchedDecodeStacked;
     pub const forwardMoeBatchedVerify = @import("batched/layered.zig").forwardMoeBatchedVerify;
     pub const forwardBatchedDecode = @import("batched/layered.zig").forwardBatchedDecode;
+    pub const forwardBatchedDecodeStacked = @import("batched/layered.zig").forwardBatchedDecodeStacked;
     pub const sliceBatchRows = @import("batched/layered.zig").sliceBatchRows;
     pub const flushDeferredPle = @import("plugin/settle.zig").flush;
     pub const flushDeferredPleGroup = @import("plugin/settle.zig").flushGroup;

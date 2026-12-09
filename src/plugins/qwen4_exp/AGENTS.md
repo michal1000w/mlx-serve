@@ -77,7 +77,9 @@ attention past `indexer_budget`, an in-checkpoint MTP layer, a Qwen3-VL tower. P
 - Decode is kernel-time and dispatch bound: a kernel that replaces ONE dispatch loses to MLX's qmv; rows per simdgroup
   is an occupancy decision (sweep in situ). Meters: `tests/fwd_ubench.sh`, `MLX_SERVE_DIAG=step-trace`.
 
-- `moe_affine4` uses `ROWS=2, SGS=4` (`decode`) and multi-row `decodeRows` (`2..8` rows with fused gated shared expert, non-NAX only to preserve `applegpu_g17d` proof tapes); Gate 5 M1/M2 limit for `gateup` is 576 threads.
+- `moe_affine4` uses `ROWS=2, SGS=4` (`decode`), `KL=8` sub-simdgroup downred for odd-512 `128 | I` (`I=640`), and multi-row `decodeRows`/`decodeFused` (`1..8` rows with mixed-width fused gated shared expert, non-NAX only to preserve `applegpu_g17d` proof tapes); Gate 5 M1/M2 limit for `gateup` is 576 threads.
+- Non-NAX HC prefill uses single-pass batched 4-stream `hc_prefill_norm` (M1/M2 limit 768 threads -> `hc <= 4, H <= 3072`) and `hc_prefill_upmix_simd` (`BM=16, BN=32, sigtab`, all 6 affine widths); non-NAX sorted MoE keeps `BM=8` (`MAX_TM=1`) at `<= 2` routes/expert and uses `WK=1 WM=2` `rows_fused_dn` on dense odd-512 `K`.
+- Wide batched groups (`N >= 64..512`) chunk axis-0 concats (`<= 64`) and layer evals in both `ssm/group.zig` (run-coalesced repack + bounded one-shot `pool.Cap.raise` past 8 GB SSM, restored unconditionally in `clear()`) and `group_kv_qsa.zig` (RAM-scaled `deadGapCapBytes` + per-member fallback on batched flush eval); `effectiveBatchedLadder` caps stride at 2 for `batch >= 256`.
 - MTP specifics: the head projects only the consumed row (`Qwen4MtpProject`) and rides the slot's M-RoPE table on image turns; the grouped-expert NAX tile is a LOSS; solo greedy rounds pad the head history and pre-draft lazily, lagging one round at auto depth BY DESIGN.
 
 ## Nulls (measured, reverted)
