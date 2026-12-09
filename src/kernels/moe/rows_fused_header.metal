@@ -62,6 +62,26 @@ inline void msv_unpack_4pairs(const thread uint* w, short g, thread uint* p) {
     for (short i = 0; i < 4; i++) {
       p[i] = (q >> (2 * i)) & 0x00030003u;
     }
+  } else if constexpr (BITS == 3) {
+    uint lo, hi;
+    if (g == 0) {
+      lo = w[0];
+      hi = w[1] >> 16;
+    } else if (g == 1) {
+      lo = w[0] >> 12;
+      hi = (w[1] >> 28) | (w[2] << 4);
+    } else if (g == 2) {
+      lo = (w[0] >> 24) | (w[1] << 8);
+      hi = w[2] >> 8;
+    } else {
+      lo = w[1] >> 4;
+      hi = w[2] >> 20;
+    }
+    const uint q = (lo & 0x0fffu) | ((hi & 0x0fffu) << 16);
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < 4; i++) {
+      p[i] = (q >> (3 * i)) & 0x00070007u;
+    }
   } else if constexpr (BITS == 4) {
     const uint lo = w[g / 2];
     const uint hi = w[2 + g / 2];

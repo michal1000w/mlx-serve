@@ -203,15 +203,19 @@
     const int dv_idx = int(sg) + 32 * j;
     constexpr int n_per_t = DK / 32;
     const int dk_idx = int(lane);
+    const size_t row_base = (size_t(h) * DK + dv_idx) * DK + size_t(n_per_t * dk_idx);
     float state[n_per_t];
-    for (int i = 0; i < n_per_t; ++i) {
-      auto s_idx = n_per_t * dk_idx + i;
 #if HAS_STATE
-      state[i] = static_cast<float>(state_in[(size_t(h) * DK + dv_idx) * DK + s_idx]);
-#else
-      state[i] = 0.0f;
-#endif
+    {
+      const float4 sv = float4(*((const device vec<ST, 4>*)(state_in + row_base)));
+      state[0] = sv.x;
+      state[1] = sv.y;
+      state[2] = sv.z;
+      state[3] = sv.w;
     }
+#else
+    for (int i = 0; i < n_per_t; ++i) state[i] = 0.0f;
+#endif
     for (int t = 0; t < TOK; ++t) {
       float kv_mem = 0.0f;
       for (int i = 0; i < n_per_t; ++i) {
@@ -232,10 +236,8 @@
 #if !NO_STATE_SEQ
       if (CAP) {
         // A spec verify keeps every row's state for the partial-accept rollback.
-        for (int i = 0; i < n_per_t; ++i) {
-          auto s_idx = n_per_t * dk_idx + i;
-          state_seq[((size_t(t) * (QKV / DK) + h) * DK + dv_idx) * DK + s_idx] = state[i];
-        }
+        const size_t seq_base = ((size_t(t) * (QKV / DK) + h) * DK + dv_idx) * DK + size_t(n_per_t * dk_idx);
+        *((device vec<ST, 4>*)(state_seq + seq_base)) = vec<ST, 4>(ST(state[0]), ST(state[1]), ST(state[2]), ST(state[3]));
       }
 #endif
       out = simd_sum(out);
@@ -243,10 +245,7 @@
         ys[t][dv_idx] = static_cast<T>(out);
       }
     }
-    for (int i = 0; i < n_per_t; ++i) {
-      auto s_idx = n_per_t * dk_idx + i;
-      state_out[(size_t(h) * DK + dv_idx) * DK + s_idx] = static_cast<float>(state[i]);
-    }
+    *((device vec<ST, 4>*)(state_out + row_base)) = vec<ST, 4>(ST(state[0]), ST(state[1]), ST(state[2]), ST(state[3]));
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 

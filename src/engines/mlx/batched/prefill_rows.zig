@@ -96,8 +96,12 @@ pub const Row = struct {
         if (@as(usize, @intCast(mlx.getShape(token_ids)[1])) != span.len) return error.PrefilledSpanMismatch;
         row.next += 1;
         if (row.next == row.n_spans) ctx.prefilled = null;
-        if (ctx.capture_hidden) |t| _ = mlx.mlx_array_set(t, span.last);
-        if (ctx.capture_hidden_all) |t| _ = mlx.mlx_array_set(t, span.all);
+        if (ctx.capture_hidden) |t| if (span.last.ctx != null) {
+            _ = mlx.mlx_array_set(t, span.last);
+        };
+        if (ctx.capture_hidden_all) |t| if (span.all.ctx != null) {
+            _ = mlx.mlx_array_set(t, span.all);
+        };
         var out = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_array_set(&out, span.logits));
         return out;
@@ -209,7 +213,11 @@ pub const Group = struct {
             const ids = if (which == .chunk) row.chunk else row.tail;
             if (ids.len == 0) continue;
             const span = &row.spans[row.n_spans];
-            span.* = .{ .len = ids.len, .last = mlx.mlx_array_new(), .all = mlx.mlx_array_new() };
+            span.* = .{
+                .len = ids.len,
+                .last = if (capture) mlx.mlx_array_new() else .{ .ctx = null },
+                .all = if (capture) mlx.mlx_array_new() else .{ .ctx = null },
+            };
             row.n_spans += 1;
             tokens[m] = mlx.mlx_array_new_data(@ptrCast(ids.ptr), &[_]c_int{ 1, @intCast(ids.len) }, 2, .int32);
             ctxs[m] = row.ctx;

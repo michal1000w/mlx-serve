@@ -69,6 +69,7 @@ const Core = struct {
     launch: *const metal.Launch,
     plan: Plan,
     part: Part,
+    st_dt: mlx.mlx_dtype = .float32,
     arena: std.heap.ArenaAllocator,
     shape: Shape = undefined,
     q: []f64 = &.{},
@@ -85,6 +86,10 @@ const Core = struct {
         return .{ .rig = metal.Rig.init(a), .launch = launch, .plan = plan, .part = part, .arena = .init(a) };
     }
 
+    fn initSt(a: std.mem.Allocator, launch: *const metal.Launch, plan: Plan, st_dt: mlx.mlx_dtype, part: Part) Core {
+        return .{ .rig = metal.Rig.init(a), .launch = launch, .plan = plan, .st_dt = st_dt, .part = part, .arena = .init(a) };
+    }
+
     pub fn deinit(self: *Core) void {
         self.rig.deinit();
         self.arena.deinit();
@@ -95,9 +100,10 @@ const Core = struct {
         const p = self.plan;
         var g = metal.Geometry{ .grid = .{ p.mr * 8 * p.ntg, 1, 1 }, .tg = .{ p.mr * 8, 1, 1 } };
         g.out(&.{ 1, @intCast(shape.rows), H, D }, .bfloat16);
-        g.out(&.{ 1, H, D, D }, .float32);
+        g.out(&.{ 1, H, D, D }, self.st_dt);
         g.unread = if (self.part == .act) 0b10 else 0b1;
         g.dtype("InT", .bfloat16);
+        g.dtype("StT", self.st_dt);
         inline for (.{ .{ "Dk", D }, .{ "Dv", D }, .{ "H", H } }) |kv| g.int(kv[0], kv[1]);
         g.int("NTG", p.ntg);
         g.int("MR", p.mr);
@@ -121,7 +127,7 @@ const Core = struct {
         self.alog = try a.alloc(f64, H);
         for (self.alog) |*x| x.* = host.rt(.float32, @log(1 + 15 * rng.float(f64)));
         self.dtb = try host.uniform(a, rng, QKV, -0.2, 0.2, .float32);
-        self.s0 = try host.uniform(a, rng, PLANE, -0.3, 0.3, .float32);
+        self.s0 = try host.uniform(a, rng, PLANE, -0.3, 0.3, self.st_dt);
         switch (fill) {
             .random => {},
             .nonfinite => {
@@ -141,7 +147,8 @@ const Core = struct {
                 @memset(self.beta, 1);
                 @memset(self.alog, 0);
                 @memset(self.dtb, 0);
-                for (self.s0) |*x| x.* = @floatFromInt(rng.intRangeAtMost(i32, 1, 255) * 256);
+                const max_s: i32 = if (self.st_dt == .float16) 16 else 255;
+                for (self.s0) |*x| x.* = @floatFromInt(rng.intRangeAtMost(i32, 1, max_s) * 256);
             },
         }
         const rig = &self.rig;
@@ -156,7 +163,7 @@ const Core = struct {
             try rig.input(.float32, &.{H}, self.alog),
             try rig.input(.float32, &.{QKV}, self.dtb),
             try rig.input(.float32, &.{1}, &.{LB}),
-            try rig.input(.float32, &.{ 1, H, D, D }, self.s0),
+            try rig.input(self.st_dt, &.{ 1, H, D, D }, self.s0),
             try host.intScalar(rig, Ti),
         };
         return true;
@@ -203,8 +210,9 @@ const Core = struct {
                 }
             }
             if (self.part == .state) for (st, 0..) |s, i| {
-                want[row + i] = s.v;
-                if (mag) |m| m[row + i] = host.allowance(s.e);
+                const o = if (self.st_dt == .float16) host.round(.float16, s) else s;
+                want[row + i] = o.v;
+                if (mag) |m| m[row + i] = host.allowance(o.e);
             };
         };
     }
@@ -243,7 +251,7 @@ fn stepLaunch(comptime bits: Bits) metal.Launch {
         .m1 = if (bits == .b8) 640 else 1024,
         .m2 = if (bits == .b8) 640 else 1024,
         .caps = switch (bits) {
-            .b4 => &.{ .{ .rows = 2, .m1 = 96, .m2 = 96 }, .{ .rows = 3, .m1 = 128, .m2 = 128 }, .{ .rows = 4, .m1 = 224, .m2 = 224 }, .{ .rows = 5, .m1 = 448, .m2 = 448 }, .{ .rows = 6, .m1 = 448, .m2 = 448 }, .{ .rows = 7, .m1 = 448, .m2 = 448 }, .{ .rows = 8, .m1 = 448, .m2 = 448 } },
+            .b4 => &.{ .{ .rows = 2, .m1 = 64, .m2 = 64 }, .{ .rows = 3, .m1 = 128, .m2 = 128 }, .{ .rows = 4, .m1 = 224, .m2 = 224 }, .{ .rows = 5, .m1 = 448, .m2 = 448 }, .{ .rows = 6, .m1 = 448, .m2 = 448 }, .{ .rows = 7, .m1 = 448, .m2 = 448 }, .{ .rows = 8, .m1 = 448, .m2 = 448 } },
             .b8 => &.{.{ .rows = 1, .m1 = 832, .m2 = 832 }},
             .b5 => &.{},
         },
@@ -258,6 +266,7 @@ const Step = struct {
     bits: Bits,
     cap: bool,
     part: Part,
+    st_dt: mlx.mlx_dtype = .float32,
     arena: std.heap.ArenaAllocator,
     shape: Shape = undefined,
     proj: []f64 = &.{},
@@ -273,6 +282,10 @@ const Step = struct {
 
     fn init(a: std.mem.Allocator, launch: *const metal.Launch, bits: Bits, cap: bool, part: Part) Step {
         return .{ .rig = metal.Rig.init(a), .launch = launch, .bits = bits, .cap = cap, .part = part, .arena = .init(a) };
+    }
+
+    fn initSt(a: std.mem.Allocator, launch: *const metal.Launch, bits: Bits, cap: bool, st_dt: mlx.mlx_dtype, part: Part) Step {
+        return .{ .rig = metal.Rig.init(a), .launch = launch, .bits = bits, .cap = cap, .st_dt = st_dt, .part = part, .arena = .init(a) };
     }
 
     pub fn deinit(self: *Step) void {
@@ -291,10 +304,11 @@ const Step = struct {
         var g = metal.Geometry{ .grid = .{ 1024 * H, 1, 1 }, .tg = .{ 1024, 1, 1 } };
         g.out(&.{ 1, t, QKV }, .bfloat16);
         g.out(&.{ 1, 3, 3 * QKV }, .bfloat16);
-        g.out(&.{ 1, H, D, D }, .float32);
-        if (self.cap) g.out(&.{ t, H, D, D }, .float32) else g.out(&.{ 1, 1, 1, 1 }, .float32);
+        g.out(&.{ 1, H, D, D }, self.st_dt);
+        if (self.cap) g.out(&.{ t, H, D, D }, self.st_dt) else g.out(&.{ 1, 1, 1, 1 }, self.st_dt);
         g.unread = if (self.part == .act) 0b1100 else if (self.cap) 0b11 else 0b1011;
         g.dtype("T", .bfloat16);
+        g.dtype("ST", self.st_dt);
         g.int("TOK", t);
         inline for (.{ .{ "DK", D }, .{ "QKV", QKV }, .{ "PROJ_W", PROJ_W }, .{ "OFF_FA", OFF_FA }, .{ "OFF_GA", OFF_GA }, .{ "OFF_B", OFF_B } }) |kv| g.int(kv[0], kv[1]);
         g.int("BITS", @backingInt(self.bits));
@@ -323,7 +337,7 @@ const Step = struct {
         self.dtb = try host.uniform(a, rng, QKV, -0.2, 0.2, .float32);
         self.norm_w = try host.uniform(a, rng, D, 0.5, 1.5, .bfloat16);
         self.cs = try host.uniform(a, rng, 3 * 3 * QKV, -2, 2, .bfloat16);
-        self.s0 = try host.uniform(a, rng, PLANE, -0.3, 0.3, .float32);
+        self.s0 = try host.uniform(a, rng, PLANE, -0.3, 0.3, self.st_dt);
         self.fb = try host.quantize(a, rng, QKV, D, bits, GS, .bfloat16);
         self.gb = try host.quantize(a, rng, QKV, D, bits, GS, .bfloat16);
         switch (fill) {
@@ -349,7 +363,8 @@ const Step = struct {
                 @memset(self.dtb, -100);
                 @memset(self.alog, 0);
                 @memset(self.norm_w, 1);
-                for (self.s0) |*x| x.* = @floatFromInt(rng.intRangeAtMost(i32, 1, 255) * 256);
+                const max_s: i32 = if (self.st_dt == .float16) 16 else 255;
+                for (self.s0) |*x| x.* = @floatFromInt(rng.intRangeAtMost(i32, 1, max_s) * 256);
             },
         }
         const rig = &self.rig;
@@ -366,7 +381,7 @@ const Step = struct {
             try rig.input(.bfloat16, &.{D}, self.norm_w),
             try rig.input(.float32, &.{5}, &c5),
             try rig.input(.bfloat16, &.{ 1, 3, 3 * QKV }, self.cs),
-            try rig.input(.float32, &.{ 1, H, D, D }, self.s0),
+            try rig.input(self.st_dt, &.{ 1, H, D, D }, self.s0),
             try rig.input(.uint32, &.{ QKV, wcols }, self.fb.words),
             try rig.input(.bfloat16, &.{ QKV, groups }, self.fb.scales),
             try rig.input(.bfloat16, &.{ QKV, groups }, self.fb.biases),
@@ -521,8 +536,8 @@ const Step = struct {
             };
             for (0..3) |r| for (0..3 * QKV) |col| put.one(want, mag, &at, .exact(win.at(self, T + r, col)));
         } else {
-            for (states[0..PLANE]) |x| put.one(want, mag, &at, x);
-            if (self.cap) for (states[PLANE..]) |x| put.one(want, mag, &at, x);
+            for (states[0..PLANE]) |x| put.one(want, mag, &at, if (self.st_dt == .float16) host.round(.float16, x) else x);
+            if (self.cap) for (states[PLANE..]) |x| put.one(want, mag, &at, if (self.st_dt == .float16) host.round(.float16, x) else x);
         }
         std.debug.assert(at == want.len);
     }
@@ -532,6 +547,252 @@ const Step = struct {
     }
 
     pub fn simulate(self: *const Step, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        try self.emit(out, null, acc, order);
+    }
+};
+
+const PreAgLaunch = metal.Launch{
+    .name = "msv_kda_decode_slots_preag",
+    .inputs = &.{ "proj_all", "conv_w", "a_log", "dt_bias", "norm_w", "consts", "a_pre_all", "gate_pre_all", "conv_state_all", "state_in_0", "state_in_1", "state_in_2", "state_in_3", "state_in_4", "state_in_5", "state_in_6", "state_in_7", "state_in_8" },
+    .outputs = &.{ "y_all", "conv_state_out_all", "state_out_0", "state_out_1", "state_out_2", "state_out_3", "state_out_4", "state_out_5", "state_out_6", "state_out_7", "state_out_8" },
+    .source = kernelSource("kernels/kda/kda_decode_slots_preag.metal") ++ kernelSource("kernels/kda/kda_decode.metal"),
+    .header = kernelSource("kernels/kda/qmv_header.metal"),
+    // TOK=1: qs, ks, vs, as_, gates, ys [1][128] bf16, gs [1][128] f32, betas [1] bf16.
+    .tg_bytes = 6 * D * 2 + D * 4 + 2,
+    .m1 = 1024,
+    .m2 = 1024,
+    .adapts = true,
+};
+
+const PreAg = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch = &PreAgLaunch,
+    st_dt: mlx.mlx_dtype,
+    part: Part,
+    slot_off: usize = 1,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    proj: []f64 = &.{},
+    a_pre: []f64 = &.{},
+    gate_pre: []f64 = &.{},
+    conv_w: []f64 = &.{},
+    alog: []f64 = &.{},
+    dtb: []f64 = &.{},
+    norm_w: []f64 = &.{},
+    cs: []f64 = &.{},
+    s0: []f64 = &.{},
+    args: [18]mlx.mlx_array = undefined,
+
+    fn init(a: std.mem.Allocator, st_dt: mlx.mlx_dtype, part: Part) PreAg {
+        return .{ .rig = metal.Rig.init(a), .st_dt = st_dt, .part = part, .arena = .init(a) };
+    }
+
+    pub fn deinit(self: *PreAg) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    pub fn geometry(self: *const PreAg, shape: Shape) ?metal.Geometry {
+        const g_cnt = shape.rows;
+        if (g_cnt < 2 or g_cnt > kr.SLOT_GROUP_PRE) return null;
+        const gc: c_int = @intCast(g_cnt);
+        var g = metal.Geometry{ .grid = .{ 1024 * H, gc, 1 }, .tg = .{ 1024, 1, 1 } };
+        g.out(&.{ 1, gc, QKV }, .bfloat16);
+        g.out(&.{ gc, 3, 3 * QKV }, .bfloat16);
+        var unread: u32 = if (self.part == .act) 0 else 0b11;
+        for (0..kr.SLOT_GROUP_PRE) |j| {
+            if (j < g_cnt) {
+                g.out(&.{ 1, H, D, D }, self.st_dt);
+                if (self.part == .act) unread |= (@as(u32, 1) << @intCast(2 + j));
+            } else {
+                g.out(&.{ 1, 1, 1, 1 }, self.st_dt);
+                unread |= (@as(u32, 1) << @intCast(2 + j));
+            }
+        }
+        g.unread = unread;
+        g.dtype("T", .bfloat16);
+        g.dtype("ST", self.st_dt);
+        inline for (.{ .{ "TOK", 1 }, .{ "DK", D }, .{ "QKV", QKV }, .{ "PROJ_W", PROJ_W }, .{ "OFF_B", OFF_B }, .{ "CAP", 0 } }) |kv| g.int(kv[0], kv[1]);
+        return g;
+    }
+
+    pub fn prepare(self: *PreAg, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const g_cnt = shape.rows;
+        const total = self.slot_off + g_cnt;
+        self.proj = try host.uniform(a, rng, total * PROJ_W, -2, 2, .bfloat16);
+        self.a_pre = try host.uniform(a, rng, total * QKV, -2, 2, .bfloat16);
+        self.gate_pre = try host.uniform(a, rng, total * QKV, -2, 2, .bfloat16);
+        self.conv_w = try host.uniform(a, rng, 3 * QKV * 4, -0.6, 0.6, .bfloat16);
+        self.alog = try a.alloc(f64, H);
+        for (self.alog) |*x| x.* = host.rt(.float32, @log(1 + 15 * rng.float(f64)));
+        self.dtb = try host.uniform(a, rng, QKV, -0.2, 0.2, .float32);
+        self.norm_w = try host.uniform(a, rng, D, 0.5, 1.5, .bfloat16);
+        self.cs = try host.uniform(a, rng, total * 3 * 3 * QKV, -2, 2, .bfloat16);
+        self.s0 = try host.uniform(a, rng, g_cnt * PLANE, -0.3, 0.3, self.st_dt);
+        switch (fill) {
+            .random => {},
+            .nonfinite => {
+                const vals = [_]f64{ std.math.nan(f64), std.math.inf(f64), -std.math.inf(f64), std.math.inf(f64), -std.math.inf(f64) };
+                const sites = [_][2]usize{ .{ 0, 5 }, .{ 1, 7 }, .{ 2, 9 }, .{ 3, 11 }, .{ 3, 12 } };
+                for (sites, vals) |s, x| self.proj[self.slot_off * PROJ_W + 2 * QKV + s[0] * D + s[1]] = x;
+                self.proj[self.slot_off * PROJ_W + OFF_B + 5] = std.math.nan(f64);
+                self.s0[(9 * D + 3) * D + 17] = std.math.nan(f64);
+            },
+            .stress => {
+                for (0..3 * QKV) |c| self.conv_w[c * 4 ..][0..4].* = .{ 0, 0, 0, 1 };
+                for (0..total) |slot| {
+                    const row = self.proj[slot * PROJ_W ..][0..PROJ_W];
+                    @memset(row[0 .. 3 * QKV], 16);
+                    @memset(row[OFF_B..], 16);
+                }
+                @memset(self.a_pre, 0);
+                @memset(self.gate_pre, 0);
+                @memset(self.dtb, -100);
+                @memset(self.alog, 0);
+                @memset(self.norm_w, 1);
+                const max_s: i32 = if (self.st_dt == .float16) 16 else 255;
+                for (self.s0) |*x| x.* = @floatFromInt(rng.intRangeAtMost(i32, 1, max_s) * 256);
+            },
+        }
+        const rig = &self.rig;
+        rig.reset();
+        const tot_i: c_int = @intCast(total);
+        const c5 = Step.consts();
+        const c6 = [6]f64{ c5[0], c5[1], c5[2], c5[3], c5[4], @floatFromInt(self.slot_off) };
+        self.args[0] = try rig.input(.bfloat16, &.{ 1, tot_i, PROJ_W }, self.proj);
+        self.args[1] = try rig.input(.bfloat16, &.{ 3 * QKV, 4 }, self.conv_w);
+        self.args[2] = try rig.input(.float32, &.{H}, self.alog);
+        self.args[3] = try rig.input(.float32, &.{QKV}, self.dtb);
+        self.args[4] = try rig.input(.bfloat16, &.{D}, self.norm_w);
+        self.args[5] = try rig.input(.float32, &.{6}, &c6);
+        self.args[6] = try rig.input(.bfloat16, &.{ 1, tot_i, QKV }, self.a_pre);
+        self.args[7] = try rig.input(.bfloat16, &.{ 1, tot_i, QKV }, self.gate_pre);
+        self.args[8] = try rig.input(.bfloat16, &.{ tot_i, 3, 3 * QKV }, self.cs);
+        for (0..kr.SLOT_GROUP_PRE) |j| {
+            self.args[9 + j] = if (j < g_cnt)
+                try rig.input(self.st_dt, &.{ 1, H, D, D }, self.s0[j * PLANE ..][0..PLANE])
+            else
+                self.args[9];
+        }
+        return true;
+    }
+
+    pub fn run(self: *PreAg) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const PreAg) usize {
+        const g_cnt = self.shape.rows;
+        return if (self.part == .act) g_cnt * (QKV + 3 * 3 * QKV) else g_cnt * PLANE;
+    }
+
+    fn emit(self: *const PreAg, want: []f64, mag: ?[]f64, acc: ?spec.Accum, order: spec.Order) !void {
+        var arena = std.heap.ArenaAllocator.init(self.rig.a);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const g_cnt = self.shape.rows;
+        const c5 = Step.consts();
+        const bf: mlx.mlx_dtype = .bfloat16;
+        const y_out = try a.alloc(Val, g_cnt * QKV);
+        const cs_out = try a.alloc(Val, g_cnt * 3 * 3 * QKV);
+        const st_out = try a.alloc(Val, g_cnt * PLANE);
+        const act = try a.alloc(Val, 3 * QKV);
+        const ys = try a.alloc(Val, QKV);
+        const terms = try a.alloc(f64, D);
+        const qn = try a.alloc(Val, D);
+        const kn = try a.alloc(Val, D);
+        const gv = try a.alloc(Val, D);
+        const st = try a.alloc(Val, D);
+        for (0..g_cnt) |sl| {
+            const gsl = self.slot_off + sl;
+            const cs_sl = self.cs[gsl * 3 * 3 * QKV ..][0 .. 3 * 3 * QKV];
+            const pr_sl = self.proj[gsl * PROJ_W ..][0..PROJ_W];
+            const ap_sl = self.a_pre[gsl * QKV ..][0..QKV];
+            const gp_sl = self.gate_pre[gsl * QKV ..][0..QKV];
+            for (0..3 * QKV) |col| {
+                var sum: f64 = 0;
+                var m: f64 = 0;
+                for (0..4) |j| {
+                    const wv = if (j < 3) cs_sl[j * 3 * QKV + col] else pr_sl[col];
+                    const p = wv * self.conv_w[col * 4 + j];
+                    sum += p;
+                    m += @abs(p);
+                }
+                const conv = host.round(bf, .{ .v = sum, .e = spec.gamma(3, U) * m });
+                act[col] = host.round(bf, host.mul(conv, host.mlxSig(bf, conv)));
+            }
+            for (0..3) |r| for (0..3 * QKV) |col| {
+                const src = if (1 + r < 3) cs_sl[(1 + r) * 3 * QKV + col] else pr_sl[col];
+                cs_out[sl * 3 * 3 * QKV + r * 3 * QKV + col] = .exact(src);
+            };
+            for (0..H) |h| {
+                for ([_]usize{ 0, 1 }) |part| {
+                    const xs = act[part * QKV + h * D ..][0..D];
+                    const inv = gdn.rmsInv(xs, 1, c5[1], null, order, terms);
+                    for (xs, 0..) |x, i| {
+                        var xn = host.mul(x, inv);
+                        xn.e += U * @abs(xn.v);
+                        if (part == 0) {
+                            const v = xn.v * c5[0];
+                            qn[i] = host.round(bf, .{ .v = v, .e = xn.e * c5[0] + U * @abs(v) });
+                        } else kn[i] = host.round(bf, xn);
+                    }
+                }
+                for (0..D) |i| gv[i] = gateOf(.exact(ap_sl[h * D + i]), self.dtb[h * D + i], self.alog[h]);
+                const beta = host.mlxSig(bf, .exact(pr_sl[OFF_B + h]));
+                for (0..D) |r| {
+                    const row = (h * D + r) * D;
+                    for (st, self.s0[sl * PLANE + row ..][0..D]) |*o, x| o.* = .exact(x);
+                    const y = gdn.step(st, kn, qn, act[2 * QKV + h * D + r], gv, beta, 9, acc, order, terms);
+                    ys[h * D + r] = host.round(bf, y);
+                    for (st, 0..) |sv, i| st_out[sl * PLANE + row + i] = if (self.st_dt == .float16) host.round(.float16, sv) else sv;
+                }
+                const xs = ys[h * D ..][0..D];
+                const inv = gdn.rmsInv(xs, c5[4], c5[2], acc, order, terms);
+                for (xs, 0..) |x, c| {
+                    var xn = host.mul(x, inv);
+                    xn.e += U * @abs(xn.v);
+                    const w = self.norm_w[c];
+                    const wx = Val{ .v = w * xn.v, .e = @abs(w) * xn.e + U * @abs(w * xn.v) };
+                    var o = host.mul(wx, host.mlxSig(.float32, .exact(gp_sl[h * D + c])));
+                    o.e += U * @abs(o.v);
+                    y_out[sl * QKV + h * D + c] = host.round(bf, o);
+                }
+            }
+        }
+        var at: usize = 0;
+        if (self.part == .act) {
+            for (y_out) |x| {
+                want[at] = x.v;
+                if (mag) |m| m[at] = host.allowance(x.e);
+                at += 1;
+            }
+            for (cs_out) |x| {
+                want[at] = x.v;
+                if (mag) |m| m[at] = host.allowance(x.e);
+                at += 1;
+            }
+        } else {
+            for (st_out) |x| {
+                want[at] = x.v;
+                if (mag) |m| m[at] = host.allowance(x.e);
+                at += 1;
+            }
+        }
+        std.debug.assert(at == want.len);
+    }
+
+    pub fn reference(self: *const PreAg, want: []f64, mag: []f64) !void {
+        try self.emit(want, mag, null, .sequential);
+    }
+
+    pub fn simulate(self: *const PreAg, acc: spec.Accum, order: spec.Order, out: []f64) !void {
         try self.emit(out, null, acc, order);
     }
 };
@@ -571,6 +832,15 @@ pub fn register(set: *kc.Set) !void {
         try set.add(Core, .init(a, p[1], p[0], .act), kdaSpec("kda_percore bf16, " ++ p[2] ++ " (y)", .act, prefill, 12), null);
         try set.add(Core, .init(a, p[1], p[0], .state), kdaSpec("kda_percore bf16, " ++ p[2] ++ " (state)", .state, prefill, 12), null);
     }
+    try set.add(Core, .initSt(a, &core80, plan80, .float16, .state), .{
+        .name = "kda_percore bf16, 80 cores, f16 state (state)",
+        .accum = .f32,
+        .depth = host.depthOne,
+        .out = .f16,
+        .tiles = .{ .{ .size = 12 }, .{}, .{} },
+        .served = prefill,
+        .sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "fp16 state rounds outputs to fp16; the f32 state arm proves fp32 sums" },
+    }, null);
     inline for (.{
         .{ &step4, Bits.b4, false, tokens(&.{ 1, 4, 8 }), "4-bit gates" },
         .{ &step4, Bits.b4, true, tokens(&.{ 2, 8 }), "4-bit gates, capture" },
@@ -579,6 +849,33 @@ pub fn register(set: *kc.Set) !void {
     }) |c| {
         try set.add(Step, .init(a, c[0], c[1], c[2], .act), kdaSpec("kda_decode bf16, " ++ c[4] ++ " (y, conv)", .act, c[3], 0), null);
         try set.add(Step, .init(a, c[0], c[1], c[2], .state), kdaSpec("kda_decode bf16, " ++ c[4] ++ " (states)", .state, c[3], 0), null);
+    }
+    try set.add(Step, .initSt(a, &step4, .b4, false, .float16, .state), .{
+        .name = "kda_decode bf16, 4-bit gates, f16 state (states)",
+        .accum = .f32,
+        .depth = host.depthOne,
+        .out = .f16,
+        .served = tokens(&.{ 1, 4 }),
+        .sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "fp16 state rounds outputs to fp16; the f32 state arm proves fp32 sums" },
+    }, null);
+    const preag_shapes = tokens(&.{ 2, 3 });
+    inline for (.{ .{ mlx.mlx_dtype.float32, spec.Elem.f32, "f32 state" }, .{ mlx.mlx_dtype.float16, spec.Elem.f16, "f16 state" } }) |st| {
+        try set.add(PreAg, .init(a, st[0], .act), .{
+            .name = "kda_decode_slots_preag bf16, " ++ st[2] ++ " (y, conv)",
+            .accum = .f32,
+            .depth = host.depthOne,
+            .out = .bf16,
+            .served = preag_shapes,
+            .sums = if (st[0] == .float16) .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "fp16 state caps stress values below fp16 overflow; the f32 state arm proves fp32 sums" } else .{ .exact = false },
+        }, null);
+        try set.add(PreAg, .init(a, st[0], .state), .{
+            .name = "kda_decode_slots_preag bf16, " ++ st[2] ++ " (states)",
+            .accum = .f32,
+            .depth = host.depthOne,
+            .out = st[1],
+            .served = preag_shapes,
+            .sums = if (st[0] == .float16) .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "fp16 state rounds outputs to fp16; the f32 state arm proves fp32 sums" } else .{ .exact = false },
+        }, null);
     }
 }
 
@@ -632,6 +929,33 @@ test "kernel contract kda: each declared launch is the shipped wrapper's, byte f
             }
             try expectSame(k.spec.name, 0, t.rig.output(0), r.y, t.rig.stream());
             try expectSame(k.spec.name, 1, t.rig.output(1), r.state, t.rig.stream());
+        } else if (std.mem.startsWith(u8, k.spec.name, "kda_decode_slots_preag")) {
+            if (std.mem.indexOf(u8, k.spec.name, "(states)") != null) continue;
+            const t: *PreAg = @ptrCast(@alignCast(k.ctx));
+            const s9 = Shape{ .rows = kr.SLOT_GROUP_PRE, .n = H, .k = D };
+            try std.testing.expect(try t.prepare(s9, .random, 7));
+            var geo = t.geometry(s9).?;
+            geo.unread = 0;
+            t.rig.launch(t.launch, geo, &t.args) catch |e| if (e == error.ThreadgroupCap) continue else return e;
+            const g = t.args;
+            var conv_out: [kr.SLOT_GROUP_PRE]mlx.mlx_array = undefined;
+            var state_out: [kr.SLOT_GROUP_PRE]mlx.mlx_array = undefined;
+            const y = (try kr.decodeSlotsPreAgAt(t.rig.stream(), g[0], g[6], g[7], g[8], t.slot_off, OFF_B, H, g[1], g[2], g[3], g[9 .. 9 + kr.SLOT_GROUP_PRE], g[4], LB, NORM_EPS, &conv_out, &state_out)) orelse return error.WrapperDeclined;
+            defer {
+                _ = mlx.mlx_array_free(y);
+                for (0..kr.SLOT_GROUP_PRE) |j| {
+                    _ = mlx.mlx_array_free(conv_out[j]);
+                    _ = mlx.mlx_array_free(state_out[j]);
+                }
+            }
+            try expectSame(k.spec.name, 0, t.rig.output(0), y, t.rig.stream());
+            const conv_cat_vec = mlx.mlx_vector_array_new_data(&conv_out, kr.SLOT_GROUP_PRE);
+            defer _ = mlx.mlx_vector_array_free(conv_cat_vec);
+            var conv_cat = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(conv_cat);
+            try mlx.check(mlx.mlx_concatenate_axis(&conv_cat, conv_cat_vec, 0, t.rig.stream()));
+            try expectSame(k.spec.name, 1, t.rig.output(1), conv_cat, t.rig.stream());
+            for (0..kr.SLOT_GROUP_PRE) |j| try expectSame(k.spec.name, 2 + j, t.rig.output(2 + j), state_out[j], t.rig.stream());
         } else {
             const t: *Step = @ptrCast(@alignCast(k.ctx));
             try std.testing.expect(try t.prepare(shape, .random, 7));

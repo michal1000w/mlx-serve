@@ -34,9 +34,8 @@ Ling 3.0 (`plugins/bailing_hybrid`) run on the KDA-hybrid base, `sdk/bases/kda_h
   `Forward.positions`; captures = the stream MEAN; a batched tick is one forward of up to `BATCH_ROWS_MAX` rows: the KDA and
   DSA projections run once over every row, each slot's DSA cache append by its own call; when every slot reads all its
   rows, the pooled indexer keys and the latent attention take one dispatch per 24 slots (`latentDecode`,
-  `withPooledKeysSlots`: a key buffer per slot, under Metal's 31 bound buffers), else each slot attends alone; the KDA step four
-  slots a launch (`kda_recurrence.decodeSlots`); the MoE takes its fused kernel up to 16 rows and the block's
-  gathered kernels past it (`gather_rows` while experts average under 5 routes);
+  `withPooledKeysSlots`: a key buffer per slot, under Metal's 31 bound buffers), and sparse slots batch 22 per launch (`sparseLatentDecodeSlots`, gather-free); the KDA step runs 9 slots a launch with pre-projected gates and zero-slice offsets (`kda_recurrence.decodeSlotsPreAgAt`, opt-in fp16 state via `MLX_SERVE_KDA_STATE_FP16=1`); mHC fuses Sinkhorn collapse+RMSNorm (`collapseNorm`); the MoE takes its fused kernel up to 16 rows and the block's
+  gathered/fused kernels past it (`rows_fused` / `rows_qmv` for `<= 3`-bit);
   a joined prefill (`Forward.row_counts`) lays several slots' prompts end to end: MoE, norms and projections over
   every row, each slot's KDA and DSA over its own span. With streamed experts rows go in groups of 16 (the fused MoE's width, so a 16-row batch is the in-memory forward), each evaluated before the next fetches (its
   misses rewrite the slot rows the group's last layer reads).
@@ -72,7 +71,7 @@ Batched verify rows (`batched_rows`, rows > 1) are refused by name: the engine k
 ## Known issues
 - With a vocab under 16384 rows the engine's served-head readout builds a 3-bit
   draft head the legacy GLM head never built (drafts only, never output): needs a `SpecFacts` fact.
-- Kernel contracts for the 20 `kernels/*.metal` rows are not registered.
+- Kernel contracts for `collapse_norm`, `pooled_slots`, `latent_decode`, `dec_score_slots`, `topk_expand_slots`, and `sparse_latent_decode` live in `contract.zig`; older legacy kernels remain unregistered.
 - No `[dtype-trace]` or layer-cap diagnostics on the table forward.
 - The dense layer's one-row decode takes the unclamped joined SwiGLU (`Model.denseMlp`), as the legacy forward did,
   though the config declares `swiglu_limit`; wider rows clamp. Kept for bit-equality; unverified against the reference.

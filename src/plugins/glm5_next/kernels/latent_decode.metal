@@ -1,11 +1,10 @@
 // One decode query per slot over every latent row it holds, for up to 24 slots a dispatch: out[h, slot] =
-// softmax(scale q[c0 + slot, h] . K_i^T) K_i, K_i = `k<i>` [len_i, R] (keys are the values). A threadgroup takes one
-// slot and 16 heads and walks the keys 16 at a time with an online softmax; the block is staged with zeros past len_i.
-// The probabilities enter the value product in T, as the unfused softmax-then-matmul rounds them.
-// grid (128 * H / 16, slots, 1), threadgroup (128, 1, 1). meta: scale bits, N, c0, len_0 .. len_23.
+// softmax(scale q[c0 + slot, h] . K_i^T) K_i, K_i = `k<i>` [len_i, R] (keys are the values).
+// Reads K directly from device/L1 via simdgroup_load with KB=32 (no Ks TG buffer -> ~3.2 KB TG mem,
+// all 256 threads active during online softmax, half the Q reloads and barriers of KB=16).
+// grid (256 * H / 16, slots, 1), threadgroup (256, 1, 1). meta: scale bits, N, c0, len_0 .. len_23.
 constexpr int HB = 16;
-constexpr int KB = 16;
-constexpr int LDK = R + 8;
+constexpr int KB = 32;
 const uint tid = thread_position_in_threadgroup.x;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
@@ -22,11 +21,9 @@ switch (slot) {
 #undef MSV_K
   default: break;
 }
-// q is [N, H, R] contiguous so all HB heads of one slot sit together in L1.
 const device T* qp = q + (size_t(c0 + slot) * H + h0) * R;
 constexpr size_t q_head = R;
 
-threadgroup T Ks[KB * LDK];
 threadgroup float Ss[HB * KB];
 threadgroup T Ps[HB * KB];
 threadgroup float Cs[HB];
@@ -34,65 +31,53 @@ threadgroup float Ls[HB];
 
 const short fm = ((lane / 4) & 4) + (lane / 2) % 4;
 const short fn = ((lane / 4) & 2) * 2 + (lane % 2) * 2;
-// Phase 3: simdgroup sg owns columns sg * R / 4 .. of both 8-head row blocks.
-constexpr int CT = R / 4 / 8;
+constexpr int CT = R / 8 / 8;
 simdgroup_float8x8 acc[2][CT];
 for (int mi = 0; mi < 2; ++mi)
   for (int ci = 0; ci < CT; ++ci) acc[mi][ci] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-// Softmax rows: 8 threads a head, two keys each.
-const uint sr = tid >> 3;
-const uint sk = (tid & 7u) * 2;
+const uint sr = tid >> 4;
+const uint sk = (tid & 15u) * 2;
 float m_run = -INFINITY;
 float l_run = 0.0f;
 
-for (int k0 = 0; k0 < len; k0 += KB) {
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  // Stage KB rows: 128 threads, R / 8 values each... as vec4: KB * R / 4 vectors.
-  for (uint v = tid; v < uint(KB * R / 4); v += 128) {
-    const uint row = v / (R / 4);
-    const uint col = (v % (R / 4)) * 4;
-    vec<T, 4> val = vec<T, 4>(0);
-    if (k0 + int(row) < len) val = *((const device vec<T, 4>*)(kp + size_t(k0 + row) * R + col));
-    *((threadgroup vec<T, 4>*)(Ks + row * LDK + col)) = val;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  // Scores: simdgroup sg takes head block sg / 2 and keys (sg % 2) * 8.
+const uint mi_s = sg >> 2;
+const uint ki_s = sg & 3u;
+
+// Full 32-key blocks: direct device simdgroup_load with zero TG staging.
+const int full_end = (len / KB) * KB;
+for (int k0 = 0; k0 < full_end; k0 += KB) {
   {
-    const uint mi = sg >> 1;
-    const uint ki = sg & 1u;
     simdgroup_float8x8 s = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    #pragma clang loop unroll(full)
+    const device T* kblk = kp + size_t(k0 + ki_s * 8) * R;
     for (int r = 0; r < R; r += 8) {
       simdgroup_matrix<T, 8, 8> a, b;
-      simdgroup_load(a, qp + mi * 8 * q_head + r, q_head);
-      simdgroup_load(b, Ks + ki * 8 * LDK + r, LDK, ulong2(0, 0), true);
+      simdgroup_load(a, qp + mi_s * 8 * q_head + r, q_head);
+      simdgroup_load(b, kblk + r, R, ulong2(0, 0), true);
       simdgroup_multiply_accumulate(s, a, b, s);
     }
-    simdgroup_store(s, Ss + mi * 8 * KB + ki * 8, KB);
+    simdgroup_store(s, Ss + mi_s * 8 * KB + ki_s * 8, KB);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   {
-    const bool in0 = k0 + int(sk) < len;
-    const bool in1 = k0 + int(sk) + 1 < len;
-    const float s0 = in0 ? Ss[sr * KB + sk] * scale : -INFINITY;
-    const float s1 = in1 ? Ss[sr * KB + sk + 1] * scale : -INFINITY;
+    const uint idx0 = sr * KB + sk;
+    const float s0 = Ss[idx0] * scale;
+    const float s1 = Ss[idx0 + 1] * scale;
     auto fmax_n = [](float a, float b) { return isnan(a) ? a : (isnan(b) ? b : metal::max(a, b)); };
     float mx = fmax_n(s0, s1);
-    for (uint o = 1; o < 8; o <<= 1) mx = fmax_n(mx, simd_shuffle_xor(mx, o));
+    for (uint o = 1; o < 16; o <<= 1) mx = fmax_n(mx, simd_shuffle_xor(mx, o));
     const float m_new = fmax_n(m_run, mx);
-    const float corr = metal::precise::exp(m_run - m_new);
-    const float p0 = in0 ? metal::precise::exp(s0 - m_new) : 0.0f;
-    const float p1 = in1 ? metal::precise::exp(s1 - m_new) : 0.0f;
+    const float corr = (m_run == -INFINITY && m_new == -INFINITY) ? 1.0f : metal::precise::exp(m_run - m_new);
+    const float p0 = metal::precise::exp(s0 - m_new);
+    const float p1 = metal::precise::exp(s1 - m_new);
     float ps = p0 + p1;
-    for (uint o = 1; o < 8; o <<= 1) ps += simd_shuffle_xor(ps, o);
+    for (uint o = 1; o < 16; o <<= 1) ps += simd_shuffle_xor(ps, o);
     l_run = l_run * corr + ps;
     m_run = m_new;
-    Ps[sr * KB + sk] = T(p0);
-    Ps[sr * KB + sk + 1] = T(p1);
-    if ((tid & 7u) == 0) Cs[sr] = corr;
+    Ps[idx0] = T(p0);
+    Ps[idx0 + 1] = T(p1);
+    if ((tid & 15u) == 0) Cs[sr] = corr;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  #pragma clang loop unroll(full)
   for (int mi = 0; mi < 2; ++mi) {
     const float c = Cs[mi * 8 + fm];
     for (int ci = 0; ci < CT; ++ci) {
@@ -100,24 +85,85 @@ for (int k0 = 0; k0 < len; k0 += KB) {
       e[0] *= c;
       e[1] *= c;
     }
-    #pragma clang loop unroll(full)
     for (int kk = 0; kk < KB; kk += 8) {
       simdgroup_matrix<T, 8, 8> p;
       simdgroup_load(p, Ps + mi * 8 * KB + kk, KB);
+      const device T* vblk = kp + size_t(k0 + kk) * R + sg * (R / 8);
       for (int ci = 0; ci < CT; ++ci) {
         simdgroup_matrix<T, 8, 8> v;
-        simdgroup_load(v, Ks + kk * LDK + sg * (R / 4) + ci * 8, LDK);
+        simdgroup_load(v, vblk + ci * 8, R);
         simdgroup_multiply_accumulate(acc[mi][ci], p, v, acc[mi][ci]);
       }
     }
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 }
-if ((tid & 7u) == 0) Ls[sr] = l_run;
+
+// Tail block (len % 32 != 0): scalar dot + weighted accumulation for the remaining 1..31 keys.
+if (full_end < len) {
+  const int rem = len - full_end;
+  for (int h_off = 0; h_off < 2; ++h_off) {
+    const uint hr = sg * 2 + uint(h_off);
+    const device T* qr = qp + hr * R;
+    for (int kk = 0; kk < rem; ++kk) {
+      const device T* kr = kp + size_t(full_end + kk) * R;
+      float d = 0.0f;
+      for (int r = int(lane) * 4; r < R; r += 128) {
+        const float4 qv = float4(*(const device vec<T, 4>*)(qr + r));
+        const float4 kv = float4(*(const device vec<T, 4>*)(kr + r));
+        d = fma(qv.x, kv.x, fma(qv.y, kv.y, fma(qv.z, kv.z, fma(qv.w, kv.w, d))));
+      }
+      d = simd_sum(d);
+      if (lane == 0) Ss[hr * KB + kk] = d;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  {
+    const bool in0 = int(sk) < rem;
+    const bool in1 = int(sk) + 1 < rem;
+    const uint idx0 = sr * KB + sk;
+    const float s0 = in0 ? Ss[idx0] * scale : -INFINITY;
+    const float s1 = in1 ? Ss[idx0 + 1] * scale : -INFINITY;
+    auto fmax_n = [](float a, float b) { return isnan(a) ? a : (isnan(b) ? b : metal::max(a, b)); };
+    float mx = fmax_n(s0, s1);
+    for (uint o = 1; o < 16; o <<= 1) mx = fmax_n(mx, simd_shuffle_xor(mx, o));
+    const float m_new = fmax_n(m_run, mx);
+    const float corr = (m_run == -INFINITY && m_new == -INFINITY) ? 1.0f : metal::precise::exp(m_run - m_new);
+    const float p0 = in0 ? metal::precise::exp(s0 - m_new) : 0.0f;
+    const float p1 = in1 ? metal::precise::exp(s1 - m_new) : 0.0f;
+    float ps = p0 + p1;
+    for (uint o = 1; o < 16; o <<= 1) ps += simd_shuffle_xor(ps, o);
+    l_run = l_run * corr + ps;
+    m_run = m_new;
+    Ps[idx0] = T(p0);
+    Ps[idx0 + 1] = T(p1);
+    if ((tid & 15u) == 0) Cs[sr] = corr;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int mi = 0; mi < 2; ++mi) {
+    const uint hr = mi * 8 + fm;
+    const float c = Cs[hr];
+    for (int ci = 0; ci < CT; ++ci) {
+      thread auto& e = acc[mi][ci].thread_elements();
+      e[0] *= c;
+      e[1] *= c;
+      const uint col0 = sg * (R / 8) + uint(ci * 8) + uint(fn);
+      for (int kk = 0; kk < rem; ++kk) {
+        const float pv = float(Ps[hr * KB + kk]);
+        const device T* kr = kp + size_t(full_end + kk) * R + col0;
+        e[0] = fma(pv, float(kr[0]), e[0]);
+        e[1] = fma(pv, float(kr[1]), e[1]);
+      }
+    }
+  }
+}
+
+if ((tid & 15u) == 0) Ls[sr] = l_run;
 threadgroup_barrier(mem_flags::mem_threadgroup);
 for (int mi = 0; mi < 2; ++mi) {
   const uint h = h0 + mi * 8 + fm;
   const float inv = 1.0f / Ls[mi * 8 + fm];
-  device T* orow = out + (size_t(h) * C + slot) * R + sg * (R / 4) + fn;
+  device T* orow = out + (size_t(h) * C + slot) * R + sg * (R / 8) + fn;
   for (int ci = 0; ci < CT; ++ci) {
     orow[ci * 8] = T(acc[mi][ci].thread_elements()[0] * inv);
     orow[ci * 8 + 1] = T(acc[mi][ci].thread_elements()[1] * inv);

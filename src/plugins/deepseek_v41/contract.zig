@@ -9,6 +9,7 @@ const device = @import("../../mlx/device.zig");
 const kit = @import("../deepseek_v4/contract_kit.zig");
 const kc = @import("../../sdk/testing/kernel_contract/root.zig");
 const v41 = @import("deepseek_v41.zig");
+const bs = @import("batched_slots.zig");
 const qtail = @import("prompt/q_tail.zig");
 const hcf = @import("prompt/hc_fuse.zig");
 const sx1 = @import("prompt/scratch_x1.zig");
@@ -874,6 +875,268 @@ const IdxTile = struct {
 
     pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
         try idxCompute(k, out, mag, sum);
+    }
+};
+
+const IdxScoreSlots = struct {
+    pub const Params = struct { ih: usize = IH };
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.rows > bs.IDX_SLOTS_MAX or s.n == 0 or (p.ih * s.k + p.ih) * 4 > 32768) return null;
+        var g = metal.Geometry{ .grid = .{ ci((s.n + 63) / 64 * 64), ci(s.rows), 1 }, .tg = .{ 64, 1, 1 } };
+        g.out(&.{ ci(s.rows), ci(s.n) }, .float32);
+        g.dtype("KT", act);
+        g.dtype("WT", act);
+        g.int("IH", p.ih);
+        g.int("IHD", s.k);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const G = k.shape.rows;
+        const nb = k.shape.n;
+        const ih = k.p.ih;
+        const ihd = k.shape.k;
+        const q = try k.add(.float32, &.{ G, ih, ihd });
+        const w = try k.add(act, &.{ G, ih });
+        const meta = try k.add(.int32, &.{1 + G * 2});
+        const wsc = try k.add(.float32, &.{1});
+        kit.uniform(rng, q, -2, 2);
+        kit.uniform(rng, w, -1, 1);
+        wsc[0] = 1 / @sqrt(@as(f64, @floatFromInt(ihd * ih)));
+        meta[0] = @floatFromInt(nb);
+        for (0..G) |s| {
+            const seen = @max(@as(usize, 1), nb -| (s % 4));
+            meta[1 + s * 2] = @floatFromInt(seen);
+            meta[2 + s * 2] = @floatFromInt(s);
+        }
+        for (0..bs.IDX_SLOTS_MAX) |s| {
+            const rows_k = if (s < G) nb else 1;
+            const keys = try k.add(act, &.{ rows_k, ihd });
+            kit.uniform(rng, keys, -2, 2);
+            if (f == .nonfinite and s < G) kit.plantRows(keys, nb, ihd);
+            if (f == .stress and s < G) {
+                @memset(w, 1);
+                wsc[0] = 1;
+                @memset(q[s * ih * ihd ..][0 .. ih * ihd], 0);
+                @memset(keys, 0);
+                const xs = try k.scratch().alloc(f64, ihd);
+                defer k.scratch().free(xs);
+                try stressDot(rng, xs, keys, nb, ihd, 256, 256, k.scratch());
+                for (keys) |*v| v.* = -v.*;
+                @memcpy(q[s * ih * ihd ..][0..ihd], xs);
+            }
+        }
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * s.n;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        const G = k.shape.rows;
+        const nb = k.shape.n;
+        const ih = k.p.ih;
+        const ihd = k.shape.k;
+        const meta = k.in(2);
+        const wsc = k.in(3)[0];
+        const t = try k.scratch().alloc(f64, @max(ihd, ih));
+        defer k.scratch().free(t);
+        var dots: [128]f64 = undefined;
+        var dmag: [128]f64 = undefined;
+        for (0..G) |s| {
+            const seen: usize = @intFromFloat(meta[1 + s * 2]);
+            const rg: usize = @intFromFloat(meta[2 + s * 2]);
+            const keys = k.in(4 + s);
+            for (0..nb) |n| {
+                const i = s * nb + n;
+                if (n >= seen) {
+                    out[i] = -inf;
+                    mag[i] = 0;
+                    continue;
+                }
+                for (0..ih) |h| {
+                    for (0..ihd) |j| t[j] = k.in(0)[(rg * ih + h) * ihd + j] * keys[n * ihd + j];
+                    dots[h] = sum.of(t[0..ihd]);
+                    dmag[h] = 0;
+                    for (t[0..ihd]) |v| dmag[h] += @abs(v);
+                }
+                var m: f64 = 0;
+                for (0..ih) |h| {
+                    const wv = spec.roundTo(.f32, k.in(1)[rg * ih + h] * wsc);
+                    t[h] = wv * (if (std.math.isNan(dots[h])) nan else @max(dots[h], 0));
+                    m += @abs(wv) * (dmag[h] + @abs(dots[h]));
+                }
+                out[i] = sum.of(t[0..ih]);
+                mag[i] = m;
+            }
+        }
+    }
+};
+
+const AttnDecSlots = struct {
+    pub const Params = struct { comp: bool, rd: usize = RD, g: AttnGeo = .{} };
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        const g_max = if (p.comp) bs.ATTN_COMP_SLOTS_MAX else bs.ATTN_WIN_SLOTS_MAX;
+        if (s.rows == 0 or s.rows > g_max or s.n == 0 or s.n % 16 != 0 or HD < 128 or HD % 128 != 0) return null;
+        if (p.comp and s.k == 0) return null;
+        var g = metal.Geometry{ .grid = .{ ci(s.n / 16 * 256), ci(s.rows), 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{ ci(s.rows), ci(s.n), HD }, act);
+        g.dtype("QT", act);
+        g.dtype("KT", act);
+        g.dtype("OT", act);
+        g.int("D", HD);
+        g.int("H", s.n);
+        g.int("RD", p.rd);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const G = k.shape.rows;
+        const H = k.shape.n;
+        const K = k.shape.k;
+        const g = k.p.g;
+        const q = try k.add(act, &.{ G, H, HD });
+        kit.uniform(rng, q, -2, 2);
+        if (k.p.comp) {
+            const topk = try k.add(.int32, &.{ G, K });
+            for (topk, 0..) |*v, i| v.* = if (i % 37 == 5) -1 else if (i % 41 == 7) @floatFromInt(g.nc + 200) else @floatFromInt((i * 13) % g.nc);
+        }
+        const sink = try k.add(.float32, &.{H});
+        kit.uniform(rng, sink, -3, 3);
+        const meta = try k.add(.int32, &.{G * 7});
+        for (0..G) |s| {
+            meta[s * 7 + 0] = @floatFromInt(g.p0 + s * 7);
+            meta[s * 7 + 1] = WINDOW;
+            meta[s * 7 + 2] = @floatFromInt(g.cap);
+            meta[s * 7 + 3] = if (k.p.comp) @floatFromInt(K) else 0;
+            meta[s * 7 + 4] = if (k.p.comp) @floatFromInt(g.nc) else 0;
+            meta[s * 7 + 5] = @floatFromInt(s);
+            meta[s * 7 + 6] = if (k.p.comp) @floatFromInt(K) else 0;
+        }
+        const scal = try k.add(.float32, &.{1});
+        scal[0] = g.scale;
+        periodsFill(try k.add(.float32, &.{RD / 2}), -1);
+        const r_slots = if (k.p.comp) bs.ATTN_COMP_SLOTS_MAX else bs.ATTN_WIN_SLOTS_MAX;
+        for (0..r_slots) |s| {
+            const ring = try k.add(act, &.{ if (s < G) g.cap else 1, HD });
+            kit.uniform(rng, ring, -2, 2);
+        }
+        if (k.p.comp) {
+            for (0..bs.ATTN_COMP_SLOTS_MAX) |s| {
+                const comp = try k.add(act, &.{ if (s < G) g.nc else 1, HD });
+                kit.uniform(rng, comp, -2, 2);
+            }
+        }
+        if (f == .nonfinite) kit.plantRows(q, G * H, HD);
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * s.n * HD;
+    }
+
+    fn slotHead(k: anytype, s: usize, h: usize, point: bool, out: []Iv) !void {
+        const g = k.p.g;
+        const H = k.shape.n;
+        const K = if (k.p.comp) k.shape.k else 0;
+        const p0 = g.p0 + s * 7;
+        const lo = (p0 + 1) -| WINDOW;
+        const nw = p0 - lo + 1;
+        const total_k = nw + K;
+        const q = k.in(0)[(s * H + h) * HD ..][0..HD];
+        const sink_idx: usize = if (k.p.comp) 2 else 1;
+        const per_idx: usize = if (k.p.comp) 5 else 4;
+        const ring_base: usize = if (k.p.comp) 6 else 5;
+        const comp_base: usize = 6 + bs.ATTN_COMP_SLOTS_MAX;
+        const ring = k.in(ring_base + s);
+        const comp = if (k.p.comp) k.in(comp_base + s) else ring;
+        const a = k.scratch();
+        const scores = try a.alloc(f64, total_k);
+        defer a.free(scores);
+        const dscores = try a.alloc(f64, total_k);
+        defer a.free(dscores);
+        const keys = try a.alloc(?[]const f64, total_k);
+        defer a.free(keys);
+        var mx = -inf;
+        var serr: f64 = 0;
+        for (0..total_k) |t| {
+            if (t < nw) {
+                keys[t] = ring[((lo + t) % g.cap) * HD ..][0..HD];
+            } else {
+                const c = k.in(1)[s * K + (t - nw)];
+                keys[t] = if (c >= 0 and c < @as(f64, @floatFromInt(g.nc))) comp[@as(usize, @intFromFloat(c)) * HD ..][0..HD] else null;
+            }
+            const key = keys[t] orelse {
+                scores[t] = -inf;
+                dscores[t] = 0;
+                continue;
+            };
+            var dot: f64 = 0;
+            var mg: f64 = 0;
+            for (q, key) |qv, kv| {
+                const p = qv * kv;
+                dot += p;
+                mg += @abs(p);
+            }
+            scores[t] = dot * g.scale;
+            dscores[t] = spec.gamma(HD, u) * mg * g.scale + 2 * u * @abs(scores[t]);
+            mx = maxN(mx, scores[t]);
+            serr = @max(serr, dscores[t]);
+        }
+        const sk = k.in(sink_idx)[h];
+        const M = maxN(mx, sk);
+        var l_sum: f64 = 0;
+        var lerr: f64 = 0;
+        var acc: [HD]f64 = @splat(0);
+        var err: [HD]f64 = @splat(0);
+        const nf: f64 = @floatFromInt(total_k);
+        for (0..total_k) |t| {
+            const key = keys[t] orelse continue;
+            const w = @exp(scores[t] - mx);
+            const r_p = 2 * dscores[t] + 2 * serr + (@abs(scores[t] - mx) + nf + 16) * u;
+            const r_pv = r_p + 0x1p-7; // Ptg rounds softmax weights to bf16 before P @ V
+            l_sum += w;
+            lerr += w * r_p;
+            for (0..HD) |d| {
+                const term = w * key[d];
+                acc[d] += term;
+                err[d] += @abs(term) * r_pv;
+            }
+        }
+        const w_o = if (l_sum > 0 or std.math.isNan(l_sum)) @exp(mx - M) else 0;
+        const total = @exp(sk - M) + l_sum * w_o;
+        var o: [HD]Iv = undefined;
+        for (&o, acc, err) |*x, av, e| {
+            const v = av * w_o / total;
+            x.* = if (point) Iv.pt(v) else Iv.of(v, (e * w_o + @abs(v) * lerr * w_o) / total + 16 * u * @abs(v));
+        }
+        unropeIv(&o, k.p.rd, p0, k.in(per_idx), out, point);
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, _: Sum) !void {
+        const H = k.shape.n;
+        var iv: [HD]Iv = undefined;
+        for (0..k.shape.rows) |s| for (0..H) |h| {
+            try slotHead(k, s, h, true, &iv);
+            for (iv, 0..) |r, d| out[(s * H + h) * HD + d] = r.lo;
+        };
+        @memset(mag, 0);
+    }
+
+    pub fn check(k: anytype, at: spec.Gate) !?[]const u8 {
+        const H = k.shape.n;
+        var iv: [HD]Iv = undefined;
+        for (0..k.shape.rows) |s| for (0..H) |h| {
+            try slotHead(k, s, h, at == .nonfinite, &iv);
+            for (iv, 0..) |r, d| {
+                const idx = (s * H + h) * HD + d;
+                const got = outAt(k, .bf16, 0, idx);
+                const ok = if (at == .nonfinite) spec.classOf(got) == spec.classOf(r.lo) else r.has(got);
+                if (!ok) return std.fmt.bufPrint(&k.msg, "slot {d} head {d} channel {d} is {e} outside [{e}, {e}]", .{ s, h, d, got, r.lo, r.hi }) catch "attn_slots";
+            }
+        };
+        return null;
     }
 };
 
@@ -4133,6 +4396,10 @@ const rope_only_l = launch("dsv41_rope_tail_only", &.{ "x", "periods", "off", "s
 const kv_l = launch("dsv41_kv_row", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, v41.KV_ROW_SOURCE, v41.FP8_HEADER, 4 * (32 + 1024), 1024, false);
 const engram_l = launch("dsv41_engram", &.{ "x", "kv", "qk", "cst" }, &.{"out"}, v41.ENGRAM_SOURCE, "", 4 * (3 * 32 + 1), 928, false);
 const dec_l = launch("dsv41_attn_decode", attn_ins ++ &[_][*:0]const u8{"periods"}, &.{"out"}, v41.ATTN_DEC_SOURCE, v41.UNROPE_HEADER, 4 * (AttnDec.NSG * HD + 2 * AttnDec.NSG), 768, false);
+const idx_slots_l = launch("dsv41_idx_score_slots", &bs.IDX_INS, &.{"scores"}, bs.IDX_SLOTS_SOURCE, "", 4 * (IH * IHD + IH), 448, false);
+const attn_slots_tg = 8 * (HD + 8) * 2 + 8 * 16 * 8 * 4 + 16 * 8 * 2 + 4 * 16 * 4 + 8;
+const attn_slots_l = launch("dsv41_attn_dec_slots", &bs.ATTN_WIN_INS, &.{"out"}, bs.ATTN_SLOTS_SOURCE, bs.ATTN_SLOTS_HEADER, attn_slots_tg, 384, false);
+const attn_slots_comp_l = launch("dsv41_attn_dec_slots_comp", &bs.ATTN_COMP_INS, &.{"out"}, bs.ATTN_SLOTS_COMP_SOURCE, bs.ATTN_SLOTS_HEADER, attn_slots_tg, 384, false);
 const split_attn_l = launch("dsv41_attn_split", attn_ins, &.{ "pacc", "pm", "pl" }, v41.ATTN_SPLIT_SOURCE, "", 4 * (AttnSplit.NSG * HD + 2 * AttnSplit.NSG), 768, false);
 const merge_l = launch("dsv41_attn_merge", &.{ "pacc", "pm", "pl", "sink", "meta", "periods" }, &.{"out"}, v41.ATTN_MERGE_SOURCE, v41.UNROPE_HEADER, 0, 928, false);
 const softmax_l = launch("dsv41_attn_softmax", &.{ "lw", "lc", "topk", "sink", "meta", "scal" }, &.{ "pw", "pc" }, v41.ATTN_SOFTMAX_SOURCE, "", 0, 928, false);
@@ -4260,6 +4527,14 @@ pub fn register(set: *kc.Set) !void {
         .served = &.{ .{ .rows = 1, .n = 512, .k = IHD }, .{ .rows = REGION, .n = 300, .k = IHD } },
         .known = relu_nan,
     });
+    try kit.add(set, IdxScoreSlots, &idx_slots_l, .{}, .{
+        .name = "dsv41 idx_score_slots (batched multi-slot indexer)",
+        .accum = .f32,
+        .depth = depthIdx,
+        .out = .f32,
+        .tiles = .{ .{}, .{ .size = 64 }, .{} },
+        .served = &.{ .{ .rows = 2, .n = 128, .k = IHD }, .{ .rows = 4, .n = 96, .k = IHD } },
+    });
     try kit.add(set, IdxTile, &tile_l, .{}, .{
         .name = "dsv41 idx_tile (wide indexer, 8x8 matrices)",
         .accum = .f32,
@@ -4352,6 +4627,22 @@ pub fn register(set: *kc.Set) !void {
         .out = .bf16,
         .nan = attn_nan,
         .served = &.{ .{ .rows = 1, .n = 8, .k = 0 }, .{ .rows = 4, .n = 8, .k = 150 } },
+    });
+    try kit.add(set, AttnDecSlots, &attn_slots_l, .{ .comp = false, .rd = RD }, .{
+        .name = "dsv41 attn_dec_slots (batched window-only, inverse rope)",
+        .accum = .none,
+        .depth = depthAttn,
+        .out = .bf16,
+        .nan = attn_nan,
+        .served = &.{ .{ .rows = 2, .n = 16, .k = 0 }, .{ .rows = 4, .n = 32, .k = 0 } },
+    });
+    try kit.add(set, AttnDecSlots, &attn_slots_comp_l, .{ .comp = true, .rd = RD }, .{
+        .name = "dsv41 attn_dec_slots_comp (batched window + comp, inverse rope)",
+        .accum = .none,
+        .depth = depthAttn,
+        .out = .bf16,
+        .nan = attn_nan,
+        .served = &.{ .{ .rows = 2, .n = 16, .k = 64 }, .{ .rows = 3, .n = 32, .k = 128 } },
     });
     try kit.add(set, AttnSplit, &split_attn_l, .{ .s = 4 }, .{
         .name = "dsv41 attn_split S=4",
@@ -4973,6 +5264,29 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
         try Expect.same(r.c, r.bytes, &.{try v41.indexScoresScalar(&sc, m, r.c.args[0], r.c.args[1], r.c.args[2], @floatCast(r.c.in(4)[0]), @intFromFloat(r.c.in(3)[0]), @intFromFloat(r.c.in(3)[1]))});
     }
     {
+        const r = try ours(IdxScoreSlots, a, &idx_slots_l, .{}, .{ .rows = 3, .n = 96, .k = IHD });
+        const seens = [_]i32{ @intFromFloat(r.c.in(2)[1]), @intFromFloat(r.c.in(2)[3]), @intFromFloat(r.c.in(2)[5]) };
+        const rgs = [_]i32{ @intFromFloat(r.c.in(2)[2]), @intFromFloat(r.c.in(2)[4]), @intFromFloat(r.c.in(2)[6]) };
+        const got = try bs.scoreIdxChunk(m.s, r.c.args[0], r.c.args[1], @floatCast(r.c.in(3)[0]), r.c.args[4..7], &seens, &rgs, 96);
+        defer _ = mlx.mlx_array_free(got);
+        try Expect.same(r.c, r.bytes, &.{got});
+    }
+    inline for (.{ false, true }) |comp| {
+        const g: AttnGeo = .{};
+        const shape: Shape = if (comp) .{ .rows = 2, .n = 16, .k = 32 } else .{ .rows = 2, .n = 16, .k = 0 };
+        const r = try ours(AttnDecSlots, a, if (comp) &attn_slots_comp_l else &attn_slots_l, .{ .comp = comp, .rd = RD }, shape);
+        const metas = [_]bs.AttnSlotMeta{
+            .{ .p0 = @intCast(g.p0), .cap = @intCast(g.cap), .k_count = if (comp) 32 else 0, .nc = if (comp) @intCast(g.nc) else 0, .row_global = 0 },
+            .{ .p0 = @intCast(g.p0 + 7), .cap = @intCast(g.cap), .k_count = if (comp) 32 else 0, .nc = if (comp) @intCast(g.nc) else 0, .row_global = 1 },
+        };
+        const got = if (comp)
+            try bs.attnDecChunk(m.s, r.c.args[0], r.c.args[2], @floatCast(g.scale), r.c.args[5], RD, WINDOW, r.c.args[6..8], r.c.args[6 + bs.ATTN_COMP_SLOTS_MAX .. 8 + bs.ATTN_COMP_SLOTS_MAX], r.c.args[1], &metas)
+        else
+            try bs.attnDecChunk(m.s, r.c.args[0], r.c.args[1], @floatCast(g.scale), r.c.args[4], RD, WINDOW, r.c.args[5..7], null, null, &metas);
+        defer _ = mlx.mlx_array_free(got);
+        try Expect.same(r.c, r.bytes, &.{got});
+    }
+    {
         const r = try ours(IdxTile, a, &tile_l, .{}, .{ .rows = 18, .n = 200, .k = IHD });
         try Expect.same(r.c, r.bytes, &.{try v41.indexScoresTiled(&sc, m, r.c.args[0], r.c.args[1], r.c.args[2], @floatCast(r.c.in(4)[0]), @intFromFloat(r.c.in(3)[0]), @intFromFloat(r.c.in(3)[1]))});
     }
@@ -5047,4 +5361,22 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
         const r = try ours(MoeCombine, a, &combine_l, .{}, .{ .rows = 3, .n = 256, .k = TOPK });
         try Expect.same(r.c, r.bytes, &.{try v41.flatKernel(&sc, m.moe_combine_kernel, r.c.args[0..3], &.{ 3, 256 }, act, 3 * 256, &.{ .{ .name = "D", .v = 256 }, .{ .name = "K", .v = TOPK } })});
     }
+}
+
+test "kernel contract dsv41: batched slot kernels pass gates 1-4" {
+    if (!@import("builtin").os.tag.isDarwin() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try register(&set);
+    var mine: std.ArrayList(kc.gates.Kernel) = .empty;
+    defer mine.deinit(a);
+    for (set.kernels.items) |k| {
+        if (std.mem.indexOf(u8, k.spec.name, "_slots") != null) try mine.append(a, k);
+    }
+    try std.testing.expectEqual(@as(usize, 3), mine.items.len);
+    var t: kc.gates.Tally = .{};
+    try kc.gates.runAll(a, mine.items, 0xc0de, &t);
+    try std.testing.expectEqual(mine.items.len, t.passed);
+    try std.testing.expectEqual(@as(usize, 0), t.problems());
 }

@@ -33,11 +33,26 @@ const dspark_group = @import("spec/dspark_group.zig");
 const native_group = @import("spec/native_group.zig");
 const SpecTickMode = @import("spec/wiring.zig").SpecTickMode;
 const specTickMode = @import("spec/wiring.zig").specTickMode;
+const slotSpecMode = @import("spec/wiring.zig").slotSpecMode;
 const plannerOutputClock = @import("spec/wiring.zig").plannerOutputClock;
 const publishSpeculativeBlock = @import("spec/wiring.zig").publishSpeculativeBlock;
 const loopGuardTick = @import("loop_stop.zig").loopGuardTick;
 
 var kv_skew_split_logged: bool = false; // one-shot log guard
+
+const PLD_CROWD_MIN: usize = 4;
+
+fn slotPldCrowdable(slot: *const Slot) bool {
+    const gen = if (slot.legacy_gen) |*g| g else return false;
+    if (gen.speech != null or gen.spec_disabled_runtime) return false;
+    if (slotSpecMode(slot, gen) != .pld) return false;
+    if (slot.sampling.constraint != null or slot.logprobs_n > 0 or slot.sampling.penalized() or slot.ctx.adapter_id != 0) return false;
+    const cfg = slot.model.config orelse return false;
+    if (slot.model.transformer) |t| if (dspark_group.exactSolo(t)) return false;
+    if (@import("scheduler.zig").modelBatchable(cfg)) return true;
+    const t = slot.model.transformer orelse return false;
+    return t.supportsBatchedGdnDecode();
+}
 
 /// The serial step's per-tick guards for a row joining a batched group. True = the row sits this tick out:
 /// its guard spent the tick, or failed this row alone; a latched MLX error still ends the tick.
@@ -113,6 +128,8 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     var ds_n: usize = 0;
     var nat_buf: [MAX_BATCH_GROUP]*Slot = undefined;
     var nat_n: usize = 0;
+    var pld_buf: [MAX_BATCH_GROUP]*Slot = undefined;
+    var pld_n: usize = 0;
     for (active) |s| {
         const why = @import("scheduler.zig").batchVerdict(sch, s);
         if (why == .ok and batchable_n < batchable_buf.len) {
@@ -129,10 +146,43 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
         } else if (why == .spec_active and native_group.slotGroupable(s) and nat_n < nat_buf.len) {
             nat_buf[nat_n] = s;
             nat_n += 1;
+        } else if (why == .spec_active and slotPldCrowdable(s) and pld_n < pld_buf.len) {
+            pld_buf[pld_n] = s;
+            pld_n += 1;
         } else {
             // legacy single-slot for spec / grammar / overflow
             noteSerial(sch, s, why);
             try runSingleDecodeTick(sch, s);
+        }
+    }
+    // A PLD crowd of 4+ slots on a batchable model beats serial lookup ticks with one shared-weight batched tick.
+    {
+        std.sort.pdq(*Slot, pld_buf[0..pld_n], {}, struct {
+            fn lt(_: void, a: *Slot, b: *Slot) bool {
+                return @intFromPtr(a.model) < @intFromPtr(b.model);
+            }
+        }.lt);
+        var i: usize = 0;
+        while (i < pld_n) {
+            var j = i + 1;
+            while (j < pld_n and pld_buf[j].model == pld_buf[i].model) j += 1;
+            var batch_same: usize = 0;
+            for (batchable_buf[0..batchable_n]) |b| if (b.model == pld_buf[i].model) {
+                batch_same += 1;
+            };
+            if ((j - i) + batch_same >= PLD_CROWD_MIN and batchable_n + (j - i) <= batchable_buf.len) {
+                for (pld_buf[i..j]) |slot| {
+                    if (try guardSpentTick(sch, slot)) continue;
+                    batchable_buf[batchable_n] = slot;
+                    batchable_n += 1;
+                }
+            } else {
+                for (pld_buf[i..j]) |slot| {
+                    noteSerial(sch, slot, .spec_active);
+                    try runSingleDecodeTick(sch, slot);
+                }
+            }
+            i = j;
         }
     }
     // A crowded MTP group (measured past 3 slots on the 27B) beats its sub-grouped verify

@@ -1217,6 +1217,7 @@ pub const ModelConfig = struct {
     /// f32 where the reference runtime keeps it (Hadamard packs, GLM-5, qwen4_exp),
     /// since a gate near one rounds to 1.0 in bf16 and that head stops forgetting.
     pub fn ssmStateDtype(self: *const ModelConfig) mlx.mlx_dtype {
+        if (self.isGlm5() and env.on(.MLX_SERVE_KDA_STATE_FP16)) return .float16;
         return if (self.hadamard_block > 0 or self.isGlm5() or self.ssm_state_f32) .float32 else .bfloat16;
     }
 
@@ -1236,7 +1237,7 @@ pub const ModelConfig = struct {
         if (std.mem.eql(u8, self.model_type, "nemotron_h")) return "nemotron-h-nope-v1";
         if (self.rope_llama3 != null) return "llama3-rope-v1";
         // A pool's completing indexer row stores the pool's key in its gate half; v2: the KDA q/k norm epsilon.
-        if (self.dsa_kv_lora_rank > 0) return "glm5-pooled-keys-v2";
+        if (self.dsa_kv_lora_rank > 0) return if (env.on(.MLX_SERVE_KDA_STATE_FP16)) "glm5-pooled-keys-v2-f16" else "glm5-pooled-keys-v2";
         // A restored bf16 state would keep running bf16: every GDN kernel takes its state's dtype.
         if (self.ssm_state_f32) return "gdn-f32-state-v1";
         return null;

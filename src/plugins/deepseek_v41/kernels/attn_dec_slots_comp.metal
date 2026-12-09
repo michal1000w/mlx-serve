@@ -31,6 +31,6 @@ threadgroup float corr_tg[16];
 threadgroup float inv_tg[16];
 threadgroup uchar valid_tg[8];
 
-msv_dsv41_attn_slot<QT, KT, OT, D, H, RD, 1, K_STRIDE>(
+msv_dsv41_attn_slot<QT, KT, OT, D, H, RD, 1>(
     q, ring, comp, topk, sink, meta, scal, periods, out,
     Ks, Sp, Ptg, mx_tg, den_tg, corr_tg, inv_tg, valid_tg, s, h0, tid, sg, lane);

@@ -52,9 +52,10 @@ pub fn layout(p: *const abi.Parsed, span: ?*const abi.LayerSpan, out: [*]abi.Lay
 /// The prefill bill stays the engine's `glm5PrefillMemoryNeeded` until `Bill.prefill_bytes` carries its terms.
 fn bill(p: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
     const c = config.of(p);
+    const state_bytes: u64 = if (@import("../../env.zig").on(.MLX_SERVE_KDA_STATE_FP16)) 2 else 4;
     out.* = .{
         .kv_per_token = @as(u64, c.attnLayerCount()) * (c.dsa_kv_lora_rank + 2 * c.dsa_index_head_dim) * 2,
-        .ssm_checkpoint = c.ssmCheckpointBytes(4),
+        .ssm_checkpoint = c.ssmCheckpointBytes(state_bytes),
         .flags = .{ .decode_room = if (c.streamed_bank) .billed else .by_name },
     };
 }

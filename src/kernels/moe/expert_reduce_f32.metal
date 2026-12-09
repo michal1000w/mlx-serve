@@ -2,7 +2,7 @@
 // Eliminates the [L*TOPK, H] take + f32 cast intermediates in DeepSeek-V4.1 routedRows.
 // grid: (L * H, 1, 1), threadgroup: (256, 1, 1).
 const uint idx = thread_position_in_grid.x;
-const uint total = uint(L) * uint(H);
+const uint total = (uint(down_shape[0]) / uint(TOPK)) * uint(H);
 if (idx >= total) return;
 const uint t = idx / uint(H);
 const uint h = idx - t * uint(H);

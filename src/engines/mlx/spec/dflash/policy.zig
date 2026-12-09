@@ -220,6 +220,48 @@ pub const GroupCost = struct {
     }
 };
 
+/// Saturated MoE verify cost for wide DSpark groups (2..32 slots, up to 192 verify rows):
+/// fixed dense/attn/shared weight read + expert-bandwidth saturation `1 - (1 - 6/384)^R` + linear compute/attn per row.
+pub const WideGroupCost = struct {
+    const BASE: f32 = 70.0;
+    const MOE_SAT: f32 = 195.0;
+    const PER_ROW: f32 = 1.15;
+    const PER_STATE: f32 = 0.05;
+    const MISS_RATE: f32 = 378.0 / 384.0;
+
+    scale: f32 = 1.0,
+    seeded: bool = false,
+
+    pub fn prior(states: usize, rows: usize) f32 {
+        const r: f32 = @floatFromInt(rows);
+        const s: f32 = @floatFromInt(states);
+        const sat = 1.0 - std.math.pow(f32, MISS_RATE, r);
+        return BASE + MOE_SAT * sat + PER_ROW * r + PER_STATE * s;
+    }
+
+    pub fn ms(self: *const WideGroupCost, states: usize, rows: usize) f32 {
+        return self.scale * prior(states, rows);
+    }
+
+    /// Average marginal ms per extra verify row between `states` (plain) and `rows` (drafted).
+    pub fn marginalRowMs(self: *const WideGroupCost, states: usize, rows: usize) f32 {
+        const extra = rows -| states;
+        if (extra == 0) return self.ms(states, states + 1) - self.ms(states, states);
+        return (self.ms(states, rows) - self.ms(states, states)) / @as(f32, @floatFromInt(extra));
+    }
+
+    pub fn sample(self: *WideGroupCost, states: usize, rows: usize, took: f32) void {
+        if (!std.math.isFinite(took) or took <= 0) return;
+        const want = took / prior(states, rows);
+        if (!self.seeded) {
+            self.seeded = true;
+            self.scale = std.math.clamp(want, 0.25, 4.0);
+            return;
+        }
+        self.scale += 0.15 * (std.math.clamp(want, self.scale * 0.8, self.scale * 1.25) - self.scale);
+    }
+};
+
 /// Per-draft-position acceptance and the verify widths a request ran, for `[spec-stats]`.
 pub const PositionStats = struct {
     reached: [MAX_DRAFTS]u64 = @splat(0),

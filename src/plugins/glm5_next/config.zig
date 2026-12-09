@@ -155,8 +155,9 @@ fn glmFacts(c: *const Config, p: *abi.Parsed) void {
     p.chat.thinking_default = .on;
     p.chat.effort_vocab = .glm5;
     // A pool's completing indexer row stores the pool's key in its gate half; v2: the KDA q/k norm epsilon.
-    p.cache.layout_namespace = abi.Str.of("glm5-pooled-keys-v2");
-    p.cache.ssm_state = .{ .entries = c.num_hidden_layers, .dtype = .f32 };
+    const kda_f16 = @import("../../env.zig").on(.MLX_SERVE_KDA_STATE_FP16);
+    p.cache.layout_namespace = abi.Str.of(if (kda_f16) "glm5-pooled-keys-v2-f16" else "glm5-pooled-keys-v2");
+    p.cache.ssm_state = .{ .entries = c.num_hidden_layers, .dtype = if (kda_f16) .f16 else .f32 };
     // Its head drafts one slot at a time: MTP rounds never group.
     p.spec = .{ .mtp_default_depth = 3, .mtp_layout = .in_checkpoint, .head_reads_final_norm = true, .policy = .{ .mtp_group_solo = true } };
     p.placeholder_ids.image = c.image_token_id;

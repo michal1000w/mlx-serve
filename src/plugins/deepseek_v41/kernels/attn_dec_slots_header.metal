@@ -12,7 +12,6 @@ template <
     int H,
     int RD,
     int HAS_COMP,
-    int K_STRIDE,
     typename SinkP,
     typename MetaP,
     typename ScalP,
@@ -41,17 +40,19 @@ inline void msv_dsv41_attn_slot(
     uint tid,
     uint sg,
     ushort lane) {
+  static_assert(D >= 128 && (D % 128) == 0, "D must be a multiple of 128");
   constexpr int D_PER_SG = D / 8;
   constexpr int ND = D_PER_SG / 8;
   constexpr int D_PAD = D + 8;
   constexpr int V = D / 32;
 
-  const int p0 = meta[s * 6u + 0u];
-  const int window = meta[s * 6u + 1u];
-  const int cap = meta[s * 6u + 2u];
-  const int K_s = HAS_COMP ? meta[s * 6u + 3u] : 0;
-  const int nc = HAS_COMP ? meta[s * 6u + 4u] : 0;
-  const int row_g = meta[s * 6u + 5u];
+  const int p0 = meta[s * 7u + 0u];
+  const int window = meta[s * 7u + 1u];
+  const int cap = meta[s * 7u + 2u];
+  const int K_s = HAS_COMP ? meta[s * 7u + 3u] : 0;
+  const int nc = HAS_COMP ? meta[s * 7u + 4u] : 0;
+  const int row_g = meta[s * 7u + 5u];
+  const int k_stride = HAS_COMP ? meta[s * 7u + 6u] : 0;
 
   const int lo = metal::max(0, p0 - window + 1);
   const int nw = p0 - lo + 1;
@@ -89,7 +90,7 @@ inline void msv_dsv41_attn_slot(
       row = ring + size_t((lo + t) % cap) * uint(D);
       live = 1u;
     } else if (HAS_COMP && t < total_k) {
-      const int c = topk[size_t(row_g) * uint(K_STRIDE) + uint(t - nw)];
+      const int c = topk[size_t(row_g) * uint(k_stride) + uint(t - nw)];
       if (c >= 0 && c < nc) {
         row = comp + size_t(c) * uint(D);
         live = 1u;

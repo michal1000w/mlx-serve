@@ -29,8 +29,11 @@ const specDecodeUnsupported = @import("verify.zig").specDecodeUnsupported;
 const SamplingParams = @import("../sampling/params.zig").SamplingParams;
 const sampleRows = @import("../sampling/lazy.zig").sampleRows;
 
-/// Slots one group round carries.
-pub const MAX_SLOTS: usize = dflash_policy.MAX_GROUP_ROWS;
+/// Slots one group round carries: up to 32 concurrent agents benefit from DSpark group drafting;
+/// larger crowds (`> 32`) are already GPU-saturated and route to compiled plain batched decode (`splitCrowds`).
+pub const MAX_SLOTS: usize = 32;
+/// Maximum total verify rows (`sum(1 + drafts[k])`) in one DSpark group round.
+pub const MAX_VERIFY_ROWS: usize = 192;
 
 /// Whether `xfm` runs DSpark group rounds: a DeepSeek-V4.1 module with its stages that batches its states (resident,
 /// unpaired). Its DSpark slots keep drafting beside company instead of yielding to the plain batch.
@@ -165,14 +168,16 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     defer for (drafts[0..made]) |*d| d.deinit(gpa);
     var staged: [MAX_SLOTS]usize = undefined;
     var n_stage: usize = 0;
+    // Group-level drafting gate: all non-copy slots draft together (sharing one batched stage pass) or the whole
+    // group runs a clean plain batched step when drafting does not beat plain throughput.
+    const group_draft = xfm.dspark_group_drafting.shouldDraft();
     for (gens, 0..) |gen, k| {
         const t1 = gen.next_token_id;
         caps[k] = capAcceptedForTokenBudget(std.math.maxInt(u32), gen.completion_tokens, gen.max_tokens);
         const idx = try gen.mtpLookupIndex(allocs[k]);
         const found = idx.matchBest(t1, @intCast(dsv41_mod.maxVerifyDrafts(mdl)));
         const copy = dsparkCopyLen(found, gen.max_tokens -| gen.completion_tokens -| 1, mdl.ds_block);
-        // A group with no row to spare verifies no stage draft: it drafts none.
-        const stage = copy == 0 and n < dflash_policy.MAX_GROUP_ROWS and if (gen.dspark_pol) |*pol| pol.drafting.shouldDraft() else true;
+        const stage = copy == 0 and group_draft;
         kinds[k] = if (copy > 0) .copy else if (stage) .stage else .plain;
         if (stage) {
             staged[n_stage] = k;
@@ -207,23 +212,29 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         }
     }
 
-    // The rows the group buys: each slot's drafts priced by its acceptance (the confidence head's through the slot's
-    // calibration, a copy's survival), never past its token budget.
+    // The rows the group buys: each slot's drafts priced by the model-wide calibrated acceptance (shared across all
+    // slots in the group so new requests do not start uncalibrated), never past its token budget.
+    const cold_calib = xfm.dspark_group_obs < 16;
     var probs: [MAX_SLOTS][dflash_policy.MAX_DRAFTS]f32 = undefined;
     var p: [MAX_SLOTS][]const f32 = undefined;
     for (gens, drafts[0..n], kinds[0..n], 0..) |gen, d, kind, k| {
         const avail = @min(d.len, caps[k], dflash_policy.MAX_DRAFTS);
         for (probs[k][0..avail], 0..) |*o, j| o.* = switch (kind) {
-            .stage => if (gen.dspark_pol) |*pol| pol.calib.probability(dspark.sigmoid(d.confidence[j])) else 1,
+            .stage => blk: {
+                const raw = xfm.dspark_group_calib.probability(dspark.sigmoid(d.confidence[j]));
+                // Before the first 16 observations arrive, probe the first 2 positions so calibration receives data.
+                break :blk if (cold_calib and j < 2) @max(raw, 0.80) else raw;
+            },
             .copy => if (gen.dspark_pol) |*pol| pol.copy.probability(suffix[k]) else 1,
             .plain => unreachable,
         };
         p[k] = probs[k][0..avail];
     }
-    const cost = &xfm.dspark_group_cost;
-    const costs = cost.costs(n);
+    const wide_cost = &xfm.dspark_wide_cost;
+    // Cap a one-time cold draft compile so round 0 never starves calibration by choosing 0 drafts for every slot.
+    const capped_draft_ms = @min(draft_ms, wide_cost.ms(n, n) * 0.5);
     var rows_k: [MAX_SLOTS]u32 = undefined;
-    _ = dflash_policy.chooseGroupRows(p[0..n], &costs, rows_k[0..n]);
+    _ = chooseWideGroupRows(p[0..n], wide_cost, capped_draft_ms, rows_k[0..n]);
     var chunks: [MAX_SLOTS][]const u32 = undefined;
     var rows: usize = 0;
     for (drafts[0..n], rows_k[0..n], chunks[0..n]) |*d, b, *ch| {
@@ -286,23 +297,34 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             gens[k].sampling.draw = sp.draw;
         }
     }
-    cost.sample(n, rows, msOf(verify_watch.read()));
+    const verify_ms = msOf(verify_watch.read());
+    wide_cost.sample(n, rows, verify_ms);
 
-    // Each slot keeps its prefix, and teaches its drafting backoff what drafting cost the round (its share of the draft,
-    // its rows) against what its accepted drafts saved (the group's plain step a token).
+    // Roll back unaccepted draft positions and commit all kept main rows to DSpark windows in one batched pass.
+    if (drafted) {
+        var keep_ns: [MAX_SLOTS]usize = undefined;
+        for (0..n) |k| keep_ns[k] = accepted[k] + 1;
+        try dsv41_mod.finishVerifyBatched(mdl, gpa, states[0..n], keep_ns[0..n]);
+    }
+
+    // Commit each slot's accepted block and update the shared group calibration + per-slot stats.
     var done: usize = 0;
     errdefer for (out[0..done], allocs[0..done]) |r, a| a.free(r.tokens);
+    var accepted_tot: u64 = 0;
     for (gens, states[0..n], drafts[0..n], kinds[0..n], 0..) |gen, st, d, kind, k| {
-        if (drafted) try dsv41_mod.finishVerify(mdl, gpa, st, accepted[k] + 1);
         const tokens = try allocs[k].dupe(u32, d.ids[0 .. accepted[k] + 1]);
         out[k] = (try gen.commitDsparkRound(allocs[k], .{ .tokens = tokens, .accepted = accepted[k], .next_token = next[k] }, st.n)).?;
         done += 1;
+        accepted_tot += accepted[k];
         switch (kind) {
             .stage => {
-                if (gen.dspark_pol) |*pol| for (d.confidence[0..d.len], 0..) |c, j| {
+                for (d.confidence[0..d.len], 0..) |c, j| {
                     if (j > accepted[k]) break;
-                    pol.calib.observe(dspark.sigmoid(c), j < accepted[k]);
-                };
+                    const sig = dspark.sigmoid(c);
+                    xfm.dspark_group_calib.observe(sig, j < accepted[k]);
+                    xfm.dspark_group_obs += 1;
+                    if (gen.dspark_pol) |*pol| pol.calib.observe(sig, j < accepted[k]);
+                }
                 gen.dspark_stats.record(@intCast(d.len), accepted[k]);
             },
             .copy => {
@@ -315,11 +337,63 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         }
         gen.dspark_group_rounds += 1;
     }
-    const token_ms = cost.ms(n, n) / @as(f32, @floatFromInt(n));
-    for (gens, kinds[0..n], accepted[0..n], rows_k[0..n]) |gen, kind, a, b| if (kind == .stage) if (gen.dspark_pol) |*pol| {
-        const spent = draft_ms / @as(f32, @floatFromInt(n_stage)) + @as(f32, @floatFromInt(b)) * cost.rowMs();
-        pol.drafting.record(@as(f32, @floatFromInt(a)) * token_ms, spent);
-    };
+    // Group-level drafting feedback: compare total emitted tokens * plain_ms/tok against total round wall time.
+    if (n_stage > 0) {
+        const plain_ms = wide_cost.ms(n, n);
+        const emitted: f32 = @floatFromInt(n + accepted_tot);
+        const gain_ms = emitted * (plain_ms / @as(f32, @floatFromInt(n)));
+        xfm.dspark_group_drafting.record(gain_ms, capped_draft_ms + verify_ms);
+    }
+}
+
+/// Greedy marginal-gain verify-row chooser for wide DSpark groups (`1..MAX_SLOTS` slots, up to `MAX_VERIFY_ROWS` total).
+/// Picks the prefix of each slot's drafts maximizing expected `tokens / (draft_ms + verify_ms)` (with `draft_ms = 0` at
+/// plain `r == n`, so drafting must beat plain decode including its own forward cost).
+pub fn chooseWideGroupRows(p: []const []const f32, cost: *const dflash_policy.WideGroupCost, draft_ms: f32, drafts: []u32) f32 {
+    const n = p.len;
+    std.debug.assert(n >= 1 and n <= MAX_SLOTS);
+    var alive: [MAX_SLOTS]f32 = @splat(1);
+    var next_pos: [MAX_SLOTS]u32 = @splat(0);
+    var picks: [MAX_VERIFY_ROWS]u16 = undefined;
+    var tokens: [MAX_VERIFY_ROWS + 1]f32 = undefined;
+    tokens[n] = @floatFromInt(n);
+    var r: usize = n;
+    const cap_r = @min(MAX_VERIFY_ROWS, n * (1 + dflash_policy.MAX_DRAFTS));
+    while (r < cap_r) {
+        var pick: ?usize = null;
+        var gain: f32 = 0;
+        for (p, 0..) |pk, k| {
+            if (next_pos[k] >= pk.len) continue;
+            const g = alive[k] * (if (pk[next_pos[k]] >= 0) @min(pk[next_pos[k]], 1) else 0);
+            if (g > gain) {
+                pick = k;
+                gain = g;
+            }
+        }
+        const k = pick orelse break;
+        alive[k] = gain;
+        next_pos[k] += 1;
+        picks[r - n] = @intCast(k);
+        r += 1;
+        tokens[r] = tokens[r - 1] + gain;
+    }
+    const d_ms = if (std.math.isFinite(draft_ms) and draft_ms > 0) draft_ms else 0;
+    var best_rate: f32 = tokens[n] / cost.ms(n, n);
+    for (n + 1..r + 1) |rr| {
+        const rate = tokens[rr] / (d_ms + cost.ms(n, rr));
+        if (rate > best_rate) best_rate = rate;
+    }
+    var chosen: usize = n;
+    for (n..r + 1) |rr| {
+        const denom = if (rr == n) cost.ms(n, n) else d_ms + cost.ms(n, rr);
+        if (tokens[rr] / denom >= best_rate * 0.995) {
+            chosen = rr;
+            break;
+        }
+    }
+    @memset(drafts[0..n], 0);
+    for (picks[0 .. chosen - n]) |k| drafts[k] += 1;
+    return tokens[chosen];
 }
 
 /// Rows [lo, lo + n) of `logits` `[R, V]` (caller frees).
@@ -345,4 +419,56 @@ fn argmaxRows(gpa: std.mem.Allocator, logits: mlx.mlx_array, s: mlx.mlx_stream) 
 
 fn msOf(ns: u64) f32 {
     return @as(f32, @floatFromInt(ns)) / std.time.ns_per_ms;
+}
+
+const testing = std.testing;
+
+test "chooseWideGroupRows: chooses multi-row drafts at N=16 and N=32 when confident, plain when weak, respects MAX_VERIFY_ROWS" {
+    var cost: dflash_policy.WideGroupCost = .{};
+    // High confidence across 32 slots: chooses >= 2 drafts/slot despite 25ms draft cost.
+    const sure = [_]f32{ 0.90, 0.85, 0.80, 0.70, 0.60 };
+    var p32: [32][]const f32 = undefined;
+    for (&p32) |*pk| pk.* = &sure;
+    var d32: [32]u32 = undefined;
+    const tok32 = chooseWideGroupRows(&p32, &cost, 25.0, &d32);
+    var sum32: usize = 0;
+    for (d32) |d| sum32 += d;
+    try testing.expect(sum32 >= 32);
+    try testing.expect(32 + sum32 <= MAX_VERIFY_ROWS);
+    try testing.expect(tok32 > 60.0);
+
+    // Weak confidence across 32 slots: falls back to 0 drafts (plain decode).
+    const weak = [_]f32{ 0.10, 0.05, 0.05, 0.05, 0.05 };
+    for (&p32) |*pk| pk.* = &weak;
+    const tok_weak = chooseWideGroupRows(&p32, &cost, 25.0, &d32);
+    for (d32) |d| try testing.expectEqual(@as(u32, 0), d);
+    try testing.expectApproxEqAbs(@as(f32, 32.0), tok_weak, 1e-4);
+
+    // N=16 confident: drafts >= 2/slot.
+    var p16: [16][]const f32 = undefined;
+    for (&p16) |*pk| pk.* = &sure;
+    var d16: [16]u32 = undefined;
+    _ = chooseWideGroupRows(&p16, &cost, 12.0, &d16);
+    for (d16) |d| try testing.expect(d >= 2);
+
+    // Poisoned probability respects prefix NaN cutoff and caps total verify rows at MAX_VERIFY_ROWS.
+    const poisoned = [_]f32{ 0.95, std.math.nan(f32), 0.99, 0.99, 0.99 };
+    for (&p32) |*pk| pk.* = &sure;
+    p32[0] = &poisoned;
+    _ = chooseWideGroupRows(&p32, &cost, 20.0, &d32);
+    var sum_p: usize = 0;
+    for (d32) |d| sum_p += d;
+    try testing.expect(32 + sum_p <= MAX_VERIFY_ROWS);
+    try testing.expect(d32[0] <= 1);
+}
+
+test "WideGroupCost: saturates with rows and adapts online without blowing up on stalls" {
+    var cost: dflash_policy.WideGroupCost = .{};
+    // Marginal row cost drops sharply as MoE experts saturate (128 -> 256 cheaper/row than 2 -> 16).
+    try testing.expect(cost.marginalRowMs(128, 384) < cost.marginalRowMs(2, 16));
+    cost.sample(128, 384, 0.8 * dflash_policy.WideGroupCost.prior(128, 384));
+    try testing.expectApproxEqAbs(@as(f32, 0.8), cost.scale, 1e-3);
+    cost.sample(128, 384, std.math.nan(f32));
+    cost.sample(128, 384, 1e9);
+    try testing.expect(cost.scale <= 1.05);
 }

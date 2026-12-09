@@ -18,6 +18,7 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
   every pass that writes the residual stream ablates, DSpark rounds and batched passes included; `MLX_SERVE_DIAG=dsv41-tap-dir=<dir>`
   arms the calibration tap (f32 `[layers + 1, rows, dim]` npy plus a `.json` sidecar apiece, dir 0700, files 0600).
 - `fixtures/`: proof tapes recorded from the legacy forward (`fixtures/MANIFEST.md`).
+- `batched_slots.zig`: multi-slot indexer scoring (`idx_score_slots.metal`, 22 slots/launch) and single-pass 16-head MQA decode attention (`attn_dec_slots*.metal`, 22 window-only / 11 with compressed top-k).
 - `contract.zig`: kernel contract registrations of `kernels/*.metal`.
 - `decode/`: the fused decode kernels (`kernels/dec_*.metal`, one file a stage) a step or verify of up to `max_rows`
   rows runs through `blockFused`; `decode/fixture.zig` builds release-shape layers on random weights for their
@@ -47,8 +48,8 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
 
 ## Facts the table declares
 - `owns_decode_state`, `slot_state` + `batches_decode` (streamed: single-flight): active state in `dec_state`, other
-  live slots in `parked`; decode and DSpark rounds batch through `extendBatched` (rows a state, projections shared,
-  attention per state) and `dsparkDraftBatched`. Each State owns its pending capture.
+  live slots in `parked`; up to 512 slots batch-decode through `extendBatchedFast` (compiled regions for plain decode,
+  eager multi-row verify + `finishVerifyBatched` for DSpark groups up to 32 slots) and `dsparkDraftBatched`. Each State owns its pending capture.
 - `ablation`: a request's `Forward.ablation` is armed on the slot's state (`stateArm`) and freed with it; embedding,
   attention, FFN/MoE, Engram value and rewind replays ablate, DSpark rounds included. Pair/tensor splits refuse it;
   a snapshot keeps its ablation and key and resumes that variant; an unkeyed ablation never continues rows.

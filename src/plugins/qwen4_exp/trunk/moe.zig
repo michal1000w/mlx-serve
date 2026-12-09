@@ -621,7 +621,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         errdefer if (fused_down) |value| {
             _ = mlx.mlx_array_free(value);
         };
-        if (fused_act == null and mapped_gate == null and input_view == null and !nax_available and !mlx.cudaAvailable() and
+        if (fused_act == null and mapped_gate == null and input_view == null and mlx.streamIsGpu(self.s) and !nax_available and !mlx.cudaAvailable() and
             !self.verifyFeatureEnabled(.routing, skip_shared, B, S) and cfg.hidden_act == .silu and
             gate_qp.mode == .affine and up_qp.mode == .affine and down_qp.mode == .affine and
             gate_qp.bits == up_qp.bits and gate_qp.group_size == up_qp.group_size and

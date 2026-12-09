@@ -337,6 +337,10 @@ pub fn v41WeightsWith(a: std.mem.Allocator, seed: u64, stages: usize) ![]u8 {
 const quant_rank = 64;
 
 fn v41Pack(a: std.mem.Allocator, seed: u64, vocab: u64, stages: usize, quant_heads: bool) ![]u8 {
+    return v41PackShape(a, seed, vocab, stages, quant_heads, 4, 64, 8, 32, stages > 0);
+}
+
+fn v41PackShape(a: std.mem.Allocator, seed: u64, vocab: u64, stages: usize, quant_heads: bool, h: usize, hd: usize, ih: usize, ihd: usize, peaked_head: bool) ![]u8 {
     const r41 = [_]u8{ 0, 0, 2, 2, 2, 1, 1, 1 };
     const kv_sources = [_]usize{ 2, 5 };
     const index_sources = [_]usize{ 2, 5, 7 };
@@ -344,18 +348,18 @@ fn v41Pack(a: std.mem.Allocator, seed: u64, vocab: u64, stages: usize, quant_hea
     var buf: [160]u8 = undefined;
     try p.affine("embed", &.{vocab}, v41_d, 8, 64);
     // With stages the head is peaked (token 5 or 7): drafts that can agree with the trunk, so rounds accept.
-    if (stages > 0) try p.peaked("head", vocab, v41_d, 8, 64, 5, 7, 1.0) else try p.affine("head", &.{vocab}, v41_d, 8, 64);
+    if (peaked_head) try p.peaked("head", vocab, v41_d, 8, 64, 5, 7, 1.0) else try p.affine("head", &.{vocab}, v41_d, 8, 64);
     try p.norm("norm.weight", v41_d);
     for (r41, 0..) |ratio, li| {
         var pfx_buf: [32]u8 = undefined;
         const kv = std.mem.indexOfScalar(usize, &kv_sources, li) != null;
         const ix = std.mem.indexOfScalar(usize, &index_sources, li) != null;
-        try v41Layer(&p, try std.fmt.bufPrint(&pfx_buf, "layers.{d}", .{li}), ratio, kv, ix);
+        try v41Layer(&p, try std.fmt.bufPrint(&pfx_buf, "layers.{d}", .{li}), ratio, kv, ix, h, hd, ih, ihd);
     }
     if (stages > 0) {
         for (0..stages) |st| {
             var pfx_buf: [32]u8 = undefined;
-            try v41Layer(&p, try std.fmt.bufPrint(&pfx_buf, "mtp.{d}", .{st}), 0, false, false);
+            try v41Layer(&p, try std.fmt.bufPrint(&pfx_buf, "mtp.{d}", .{st}), 0, false, false, h, hd, ih, ihd);
         }
         const last = stages - 1;
         try p.affine("mtp.0.main_proj", &.{v41_d}, v41_d * ds_targets.len, 8, 64);
@@ -376,17 +380,13 @@ fn v41Pack(a: std.mem.Allocator, seed: u64, vocab: u64, stages: usize, quant_hea
 
 /// One V4.1 layer at `pfx` (`layers.N`, or `mtp.N` for a DSpark stage): `ratio` its compression, `kv` / `ix` whether
 /// it is a KV / indexer source.
-fn v41Layer(p: *Pack, pfx: []const u8, ratio: u8, kv: bool, ix: bool) !void {
+fn v41Layer(p: *Pack, pfx: []const u8, ratio: u8, kv: bool, ix: bool, h: usize, hd: usize, ih: usize, ihd: usize) !void {
     const d = v41_d;
-    const hd = 64;
     const ql = 64;
-    const h = 4;
     const og = 2;
     const ol = 32;
     const inter = 128;
     const e = 8;
-    const ih = 8;
-    const ihd = 32;
     var buf: [160]u8 = undefined;
     const at = struct {
         fn f(b: []u8, pf: []const u8, name: []const u8) ![]const u8 {
@@ -444,6 +444,18 @@ pub fn v41DsparkFiles(a: std.mem.Allocator, seed: u64) ![]const File {
     return a.dupe(File, &.{
         .{ .name = "config.json", .bytes = cfg },
         .{ .name = "model.safetensors", .bytes = try v41WeightsWith(a, seed, 2) },
+    });
+}
+
+/// `v41DsparkFiles` with `H=16, D=128, IH=16, IHD=64` so `extendBatchedFast` engages its multi-slot Metal kernels.
+pub fn v41FastBatchFiles(a: std.mem.Allocator, seed: u64) ![]const File {
+    var cfg = try std.mem.replaceOwned(u8, a, v41_config, "\"compress_ratios\": [0, 0, 2, 2, 2, 1, 1, 1]", v41_dspark_keys);
+    cfg = try std.mem.replaceOwned(u8, a, cfg, "\"num_attention_heads\": 4", "\"num_attention_heads\": 16");
+    cfg = try std.mem.replaceOwned(u8, a, cfg, "\"head_dim\": 64", "\"head_dim\": 128");
+    cfg = try std.mem.replaceOwned(u8, a, cfg, "\"index_n_heads\": 8, \"index_head_dim\": 32", "\"index_n_heads\": 16, \"index_head_dim\": 64");
+    return a.dupe(File, &.{
+        .{ .name = "config.json", .bytes = cfg },
+        .{ .name = "model.safetensors", .bytes = try v41PackShape(a, seed, v41_vocab, 2, false, 16, 128, 16, 64, false) },
     });
 }
 

@@ -77,7 +77,8 @@ for (int i = s0; i < s1; ++i) {
         ++pos;
     }
 }
-for (int col = SEL_K * KPOOL + int(tid); col < OUT_W; col += 256) {
+const int written_w = metal::min(P, SEL_K) * KPOOL;
+for (int col = written_w + int(tid); col < OUT_W; col += 256) {
     int v = -1;
     if (col >= TOPK_W && col < TOPK_W + TAIL_W) {
         const int t = col - TOPK_W;

@@ -43,9 +43,9 @@
 
     float4 st[4];
     {
-        const device float4* S_in = (const device float4*)(
+        const device vec<StT, 4>* S_in = (const device vec<StT, 4>*)(
             state_in + ((size_t)b * H * Dv + (active ? r0 + rg : r0)) * Dk + d0);
-        for (int i = 0; i < 4; ++i) st[i] = S_in[i];
+        for (int i = 0; i < 4; ++i) st[i] = float4(S_in[i]);
     }
 
     // register prefetch of one block for both head slots
@@ -558,7 +558,7 @@ for (int t = 0; t < tt; ++t)
 #undef KDA_STAGE
 
     if (active) {
-        device float4* S_out = (device float4*)(
+        device vec<StT, 4>* S_out = (device vec<StT, 4>*)(
             state_out + ((size_t)b * H * Dv + r0 + rg) * Dk + d0);
-        for (int i = 0; i < 4; ++i) S_out[i] = st[i];
+        for (int i = 0; i < 4; ++i) S_out[i] = vec<StT, 4>(st[i]);
     }

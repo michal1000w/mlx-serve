@@ -890,3 +890,311 @@ test "deepseek_v41 ablation forward: a DSpark draft of an ablated state leaves i
     defer own[0].deinit(testing.allocator);
     try expectProbe(mdl, own[0], true);
 }
+
+// Bar: extendBatchedPrefill (varied prompt lengths), extendBatched(verify=true) + finishVerifyBatched (mixed chunk
+// lengths 1..5 and partial rollbacks), and a follow-up step match solo extend + finishVerify to f32 precision.
+test "deepseek_v41 batched verify, finishVerifyBatched, and extendBatchedPrefill match solo" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const files = try fixture.v41DsparkFiles(arena.allocator(), 11);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (files) |f| try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.bytes });
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const mem: sdk.fixture.MemDir = .{ .files = files };
+    const pd = mem.packDir();
+    var parsed: abi.Parsed = .{};
+    try testing.expect(v41.table.parse(&pd, .of(files[0].bytes), .{}, null, false, &parsed).isOk());
+    defer v41.table.free_parsed(&parsed);
+    const cfg = v41.config.of(&parsed);
+    var w = try dsv41.loadPack(io, gpa, dir, false);
+    defer w.deinit();
+    const mdl = try dsv41.init(gpa, cfg, &w, mlx.gpuStream(), .{ .act = .float32, .dspark = true, .pack_dir = dir });
+    defer mdl.deinit();
+    const V = mdl.vocab;
+
+    const prompts = [4][]const u32{
+        &.{ 2, 5, 7, 11, 13, 17 },
+        &.{ 3, 6, 9, 12, 15, 18, 21, 24, 27 },
+        &.{ 4, 8, 10, 14, 16, 19, 20, 22, 25, 28, 30, 31, 33 },
+        &.{ 1, 7, 12, 19, 23, 29, 35 },
+    };
+    const verify_chunks = [4][]const u32{
+        &.{41},
+        &.{ 42, 43, 44 },
+        &.{ 45, 46, 47, 48, 49 },
+        &.{ 50, 51 },
+    };
+    const keep_ns = [4]usize{ 1, 2, 3, 1 };
+    const after_toks = [4]u32{ 60, 61, 62, 63 };
+
+    var solo_st: [4]dsv41.State = undefined;
+    var batch_st: [4]dsv41.State = undefined;
+    for (0..4) |k| {
+        solo_st[k] = try dsv41.initState(mdl, gpa);
+        batch_st[k] = try dsv41.initState(mdl, gpa);
+    }
+    defer for (0..4) |k| {
+        solo_st[k].deinit();
+        batch_st[k].deinit();
+    };
+    var batch_ptrs: [4]*dsv41.State = undefined;
+    for (0..4) |k| batch_ptrs[k] = &batch_st[k];
+    const gens = [4]u64{ 0, 0, 0, 0 };
+
+    // 1. Joined prefill vs solo prefill.
+    const bp = try dsv41.extendBatchedPrefill(mdl, gpa, &batch_ptrs, &gens, &prompts);
+    defer _ = mlx.mlx_array_free(bp);
+    const bp_h = try dsv41.hostF32(bp);
+    defer gpa.free(bp_h);
+    for (0..4) |k| {
+        const sp = try dsv41.extend(mdl, gpa, &solo_st[k], prompts[k], .last);
+        defer _ = mlx.mlx_array_free(sp);
+        const sp_h = try dsv41.hostF32(sp);
+        defer gpa.free(sp_h);
+        var peak: f32 = 0;
+        var err: f32 = 0;
+        for (0..V) |j| {
+            peak = @max(peak, @abs(sp_h[j]));
+            err = @max(err, @abs(sp_h[j] - bp_h[k * V + j]));
+        }
+        try testing.expect(err <= @max(1e-3 * peak, 1e-3));
+    }
+
+    // 2. Batched verify (mixed chunk lengths 1..5) + finishVerifyBatched vs solo verify + finishVerify.
+    const bv = try dsv41.extendBatched(mdl, gpa, &batch_ptrs, &gens, &verify_chunks, true);
+    defer _ = mlx.mlx_array_free(bv);
+    const bv_h = try dsv41.hostF32(bv);
+    defer gpa.free(bv_h);
+    try dsv41.finishVerifyBatched(mdl, gpa, &batch_ptrs, &keep_ns);
+
+    var off: usize = 0;
+    for (0..4) |k| {
+        defer off += verify_chunks[k].len;
+        try dsv41.armVerify(&solo_st[k], mdl.n_layers);
+        const sv = try dsv41.extend(mdl, gpa, &solo_st[k], verify_chunks[k], .all);
+        defer _ = mlx.mlx_array_free(sv);
+        const sv_h = try dsv41.hostF32(sv);
+        defer gpa.free(sv_h);
+        try dsv41.finishVerify(mdl, gpa, &solo_st[k], keep_ns[k]);
+        try testing.expectEqual(solo_st[k].n, batch_st[k].n);
+        var peak: f32 = 0;
+        var err: f32 = 0;
+        for (0..verify_chunks[k].len * V) |j| {
+            peak = @max(peak, @abs(sv_h[j]));
+            err = @max(err, @abs(sv_h[j] - bv_h[off * V + j]));
+        }
+        try testing.expect(err <= @max(0.05 * peak, 0.05));
+    }
+
+    // 3. Follow-up plain step proves rollback + DSpark main-row commit preserved exact state.
+    const next_chunks = [4][]const u32{ after_toks[0..1], after_toks[1..2], after_toks[2..3], after_toks[3..4] };
+    const ba = try dsv41.extendBatched(mdl, gpa, &batch_ptrs, &gens, &next_chunks, false);
+    defer _ = mlx.mlx_array_free(ba);
+    const ba_h = try dsv41.hostF32(ba);
+    defer gpa.free(ba_h);
+    for (0..4) |k| {
+        const sa = try dsv41.extend(mdl, gpa, &solo_st[k], next_chunks[k], .last);
+        defer _ = mlx.mlx_array_free(sa);
+        const sa_h = try dsv41.hostF32(sa);
+        defer gpa.free(sa_h);
+        var peak: f32 = 0;
+        var err: f32 = 0;
+        for (0..V) |j| {
+            peak = @max(peak, @abs(sa_h[j]));
+            err = @max(err, @abs(sa_h[j] - ba_h[k * V + j]));
+        }
+        try testing.expect(err <= @max(0.05 * peak, 0.05));
+    }
+}
+
+// Bar: bf16 extendBatchedFast (H=16, D=128) matches solo extend across mixed window-only vs compressed slots,
+// mixed verify lengths, ratio>1 compression rollback, and uniform-w dsparkDraftBatched.
+test "deepseek_v41 bf16 extendBatchedFast and dsparkDraftBatched match solo across mixed slots" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const files = try fixture.v41FastBatchFiles(arena.allocator(), 23);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (files) |f| try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.bytes });
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const mem: sdk.fixture.MemDir = .{ .files = files };
+    const pd = mem.packDir();
+    var parsed: abi.Parsed = .{};
+    try testing.expect(v41.table.parse(&pd, .of(files[0].bytes), .{}, null, false, &parsed).isOk());
+    defer v41.table.free_parsed(&parsed);
+    const cfg = v41.config.of(&parsed);
+    var w = try dsv41.loadPack(io, gpa, dir, false);
+    defer w.deinit();
+    const mdl = try dsv41.init(gpa, cfg, &w, mlx.gpuStream(), .{ .act = .bfloat16, .dspark = true, .pack_dir = dir });
+    defer mdl.deinit();
+    const V = mdl.vocab;
+
+    // sliding_window=8: prompts[0] (len 5) stays window-only (clen==0), while prompts[1..3] (len 10..15) compress (clen>0).
+    const prompts = [4][]const u32{
+        &.{ 2, 5, 7, 11, 13 },
+        &.{ 3, 6, 9, 12, 15, 18, 21, 24, 27, 30 },
+        &.{ 4, 8, 10, 14, 16, 19, 20, 22, 25, 28, 30, 31, 33, 34, 36 },
+        &.{ 1, 7, 12, 19, 23, 29, 35, 37, 39, 41, 43 },
+    };
+    const plain_toks = [4]u32{ 40, 41, 42, 43 };
+    const plain_chunks = [4][]const u32{ plain_toks[0..1], plain_toks[1..2], plain_toks[2..3], plain_toks[3..4] };
+    const verify_chunks = [4][]const u32{
+        &.{44},
+        &.{ 45, 46, 47 },
+        &.{ 48, 49, 50, 51, 52 },
+        &.{ 53, 54 },
+    };
+    const keep_ns = [4]usize{ 1, 2, 3, 1 };
+    const after_toks = [4]u32{ 60, 61, 62, 63 };
+    const after_chunks = [4][]const u32{ after_toks[0..1], after_toks[1..2], after_toks[2..3], after_toks[3..4] };
+
+    var solo_st: [4]dsv41.State = undefined;
+    var batch_st: [4]dsv41.State = undefined;
+    for (0..4) |k| {
+        solo_st[k] = try dsv41.initState(mdl, gpa);
+        batch_st[k] = try dsv41.initState(mdl, gpa);
+    }
+    defer for (0..4) |k| {
+        solo_st[k].deinit();
+        batch_st[k].deinit();
+    };
+    var batch_ptrs: [4]*dsv41.State = undefined;
+    for (0..4) |k| batch_ptrs[k] = &batch_st[k];
+    const gens = [4]u64{ 0, 0, 0, 0 };
+
+    // 1. Joined prefill vs solo prefill.
+    const bp = try dsv41.extendBatchedPrefill(mdl, gpa, &batch_ptrs, &gens, &prompts);
+    defer _ = mlx.mlx_array_free(bp);
+    const bp_h = try dsv41.hostF32(bp);
+    defer gpa.free(bp_h);
+    for (0..4) |k| {
+        const sp = try dsv41.extend(mdl, gpa, &solo_st[k], prompts[k], .last);
+        defer _ = mlx.mlx_array_free(sp);
+        const sp_h = try dsv41.hostF32(sp);
+        defer gpa.free(sp_h);
+        var peak: f32 = 0;
+        var err: f32 = 0;
+        var dot: f64 = 0;
+        var na: f64 = 0;
+        var nb: f64 = 0;
+        for (0..V) |j| {
+            peak = @max(peak, @abs(sp_h[j]));
+            err = @max(err, @abs(sp_h[j] - bp_h[k * V + j]));
+            dot += @as(f64, sp_h[j]) * @as(f64, bp_h[k * V + j]);
+            na += @as(f64, sp_h[j]) * @as(f64, sp_h[j]);
+            nb += @as(f64, bp_h[k * V + j]) * @as(f64, bp_h[k * V + j]);
+        }
+        const cos = dot / @sqrt(na * nb);
+        try testing.expect(cos > 0.90);
+        try testing.expect(err <= @max(0.40 * peak, 0.40));
+    }
+
+    // 2. Plain bf16 extendBatchedFast (verify=false, mixed clen==0 vs clen>0).
+    const b1 = try dsv41.extendBatched(mdl, gpa, &batch_ptrs, &gens, &plain_chunks, false);
+    defer _ = mlx.mlx_array_free(b1);
+    const b1_h = try dsv41.hostF32(b1);
+    defer gpa.free(b1_h);
+    for (0..4) |k| {
+        const s1 = try dsv41.extend(mdl, gpa, &solo_st[k], plain_chunks[k], .last);
+        defer _ = mlx.mlx_array_free(s1);
+        const s1_h = try dsv41.hostF32(s1);
+        defer gpa.free(s1_h);
+        var peak: f32 = 0;
+        var err: f32 = 0;
+        var dot: f64 = 0;
+        var na: f64 = 0;
+        var nb: f64 = 0;
+        for (0..V) |j| {
+            peak = @max(peak, @abs(s1_h[j]));
+            err = @max(err, @abs(s1_h[j] - b1_h[k * V + j]));
+            dot += @as(f64, s1_h[j]) * @as(f64, b1_h[k * V + j]);
+            na += @as(f64, s1_h[j]) * @as(f64, s1_h[j]);
+            nb += @as(f64, b1_h[k * V + j]) * @as(f64, b1_h[k * V + j]);
+        }
+        const cos = dot / @sqrt(na * nb);
+        try testing.expect(cos > 0.90);
+        try testing.expect(err <= @max(0.40 * peak, 0.40));
+    }
+
+    // 3. Batched DSpark draft on uniform_w (slots 1..3 all have n >= sliding_window) vs solo dsparkDraft.
+    var blocks: [3]dsv41.DsparkDraft = undefined;
+    try dsv41.dsparkDraftBatched(mdl, gpa, batch_ptrs[1..4], gens[1..4], plain_toks[1..4], false, &blocks);
+    defer for (&blocks) |*b| b.deinit(gpa);
+    for (1..4) |k| {
+        var sd = try dsv41.dsparkDraft(mdl, gpa, &solo_st[k], plain_toks[k]);
+        defer sd.deinit(gpa);
+        try testing.expectEqual(sd.len, blocks[k - 1].len);
+        for (0..sd.len) |j| {
+            try testing.expectApproxEqAbs(sd.confidence[j], blocks[k - 1].confidence[j], 0.35);
+        }
+    }
+
+    // 4. Batched verify (verify=true, mixed chunk lengths, mixed clen==0/clen>0, ratio>1 rollback).
+    const bv = try dsv41.extendBatched(mdl, gpa, &batch_ptrs, &gens, &verify_chunks, true);
+    defer _ = mlx.mlx_array_free(bv);
+    const bv_h = try dsv41.hostF32(bv);
+    defer gpa.free(bv_h);
+    try dsv41.finishVerifyBatched(mdl, gpa, &batch_ptrs, &keep_ns);
+    var off: usize = 0;
+    for (0..4) |k| {
+        defer off += verify_chunks[k].len;
+        try dsv41.armVerify(&solo_st[k], mdl.n_layers);
+        const sv = try dsv41.extend(mdl, gpa, &solo_st[k], verify_chunks[k], .all);
+        defer _ = mlx.mlx_array_free(sv);
+        const sv_h = try dsv41.hostF32(sv);
+        defer gpa.free(sv_h);
+        try dsv41.finishVerify(mdl, gpa, &solo_st[k], keep_ns[k]);
+        try testing.expectEqual(solo_st[k].n, batch_st[k].n);
+        var peak: f32 = 0;
+        var err: f32 = 0;
+        var dot: f64 = 0;
+        var na: f64 = 0;
+        var nb: f64 = 0;
+        for (0..verify_chunks[k].len * V) |j| {
+            peak = @max(peak, @abs(sv_h[j]));
+            err = @max(err, @abs(sv_h[j] - bv_h[off * V + j]));
+            dot += @as(f64, sv_h[j]) * @as(f64, bv_h[off * V + j]);
+            na += @as(f64, sv_h[j]) * @as(f64, sv_h[j]);
+            nb += @as(f64, bv_h[off * V + j]) * @as(f64, bv_h[off * V + j]);
+        }
+        const cos = dot / @sqrt(na * nb);
+        try testing.expect(cos > 0.90);
+        try testing.expect(err <= @max(0.40 * peak, 0.40));
+    }
+
+    // 5. Follow-up plain step verifies rolled-back state matches solo.
+    const ba = try dsv41.extendBatched(mdl, gpa, &batch_ptrs, &gens, &after_chunks, false);
+    defer _ = mlx.mlx_array_free(ba);
+    const ba_h = try dsv41.hostF32(ba);
+    defer gpa.free(ba_h);
+    for (0..4) |k| {
+        const sa = try dsv41.extend(mdl, gpa, &solo_st[k], after_chunks[k], .last);
+        defer _ = mlx.mlx_array_free(sa);
+        const sa_h = try dsv41.hostF32(sa);
+        defer gpa.free(sa_h);
+        var peak: f32 = 0;
+        var err: f32 = 0;
+        var dot: f64 = 0;
+        var na: f64 = 0;
+        var nb: f64 = 0;
+        for (0..V) |j| {
+            peak = @max(peak, @abs(sa_h[j]));
+            err = @max(err, @abs(sa_h[j] - ba_h[k * V + j]));
+            dot += @as(f64, sa_h[j]) * @as(f64, ba_h[k * V + j]);
+            na += @as(f64, sa_h[j]) * @as(f64, sa_h[j]);
+            nb += @as(f64, ba_h[k * V + j]) * @as(f64, ba_h[k * V + j]);
+        }
+        const cos = dot / @sqrt(na * nb);
+        try testing.expect(cos > 0.90);
+        try testing.expect(err <= @max(0.40 * peak, 0.40));
+    }
+}

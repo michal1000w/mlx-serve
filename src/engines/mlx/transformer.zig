@@ -418,6 +418,10 @@ pub const Transformer = struct {
     mtp_group_calibration: @import("spec/mtp_group_planner.zig").Calibration = .{},
     /// What a DSpark group round's verify costs on this model (`spec/dspark_group.zig`). Inference thread only.
     dspark_group_cost: @import("spec/dflash/policy.zig").GroupCost = .{},
+    dspark_wide_cost: @import("spec/dflash/policy.zig").WideGroupCost = .{},
+    dspark_group_calib: @import("spec/dflash/policy.zig").Calibration = .{ .head = true },
+    dspark_group_drafting: @import("spec/dflash/policy.zig").Drafting = .{},
+    dspark_group_obs: u64 = 0,
     /// What a plain DSpark step costs on this model, carried from request to request. Inference thread only.
     dspark_plain: @import("spec/dflash/policy.zig").PlainCost = @import("spec/dflash/policy.zig").PlainCost.seeded,
     cost_trace_active: bool = false,

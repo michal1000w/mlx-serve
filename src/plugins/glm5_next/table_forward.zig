@@ -45,7 +45,7 @@ fn headMm(m: *const Model, x: Array, q: *const trunk.Linear, transpose: bool) !A
 
 /// The rows a batched tick carries per trunk forward, so that many slots share one read of every weight; the MoE takes
 /// its one-kernel decode up to `glm5.MOE_DECODE_MAX_ROWS` rows and the block's gathered kernels past it.
-pub const BATCH_ROWS_MAX = 256;
+pub const BATCH_ROWS_MAX = 512;
 
 /// One forward's inputs beyond the token ids.
 pub const Step = struct {
@@ -261,11 +261,15 @@ fn kdaSlots(m: *Model, sl: Slots, x: Array, la: *const trunk.Kda, layer: u32) !A
         const sh_all = mlx.getShape(all);
         var a_pre: Array = .{ .ctx = null };
         var gate_pre: Array = .{ .ctx = null };
+        var conv_all: Array = .{ .ctx = null };
         defer if (a_pre.ctx != null) {
             _ = mlx.mlx_array_free(a_pre);
         };
         defer if (gate_pre.ctx != null) {
             _ = mlx.mlx_array_free(gate_pre);
+        };
+        defer if (conv_all.ctx != null) {
+            _ = mlx.mlx_array_free(conv_all);
         };
         if (sl.len() >= DSA_JOINED_MIN_ROWS) {
             var ga_in = mlx.mlx_array_new();
@@ -276,14 +280,20 @@ fn kdaSlots(m: *Model, sl: Slots, x: Array, la: *const trunk.Kda, layer: u32) !A
             try mlx.check(mlx.mlx_slice(&fa_in, all, &[_]c_int{ 0, 0, w[0] + w[1] }, 3, &[_]c_int{ 1, sh_all[1], w[0] + w[1] + w[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, m.s));
             a_pre = try m.mm(&la.a2, fa_in);
             gate_pre = try m.mm(&la.z2, ga_in);
+            var convs_all: [BATCH_ROWS_MAX]Array = undefined;
+            for (0..sl.len()) |si| convs_all[si] = sl.state(si, layer, .conv);
+            const cv_vec = mlx.mlx_vector_array_new_data(&convs_all, sl.len());
+            defer _ = mlx.mlx_vector_array_free(cv_vec);
+            conv_all = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_concatenate_axis(&conv_all, cv_vec, 0, m.s));
         }
         const fb = kda.low(m, &la.a2);
         const gb = kda.low(m, &la.z2);
         var i: usize = 0;
         while (i < sl.len()) {
             const g_pre = @min(kda_recurrence.SLOT_GROUP_PRE, sl.len() - i);
-            if (g_pre > 1 and a_pre.ctx != null and gate_pre.ctx != null) {
-                if (try kdaGroupPreAg(m, sl, all, a_pre, gate_pre, la, layer, i, g_pre)) |y| {
+            if (g_pre > 1 and a_pre.ctx != null and gate_pre.ctx != null and conv_all.ctx != null) {
+                if (try kdaGroupPreAg(m, sl, all, a_pre, gate_pre, conv_all, la, layer, i, g_pre)) |y| {
                     rows[built] = y;
                     built += 1;
                     i += g_pre;
@@ -354,30 +364,13 @@ fn kdaGroup(m: *Model, sl: Slots, all: Array, la: *const trunk.Kda, layer: u32, 
 }
 
 /// Slots `first..first+g` stepped with pre-projected low-rank gates `a_pre`/`gate_pre` (`SLOT_GROUP_PRE = 9`).
-fn kdaGroupPreAg(m: *Model, sl: Slots, all: Array, a_pre: Array, gate_pre: Array, la: *const trunk.Kda, layer: u32, first: usize, g: usize) !?Array {
+fn kdaGroupPreAg(m: *Model, sl: Slots, all: Array, a_pre: Array, gate_pre: Array, conv_all: Array, la: *const trunk.Kda, layer: u32, first: usize, g: usize) !?Array {
     const w = la.in.widths;
-    var convs: [kda_recurrence.SLOT_GROUP_PRE]Array = undefined;
     var states: [kda_recurrence.SLOT_GROUP_PRE]Array = undefined;
-    for (0..g) |j| {
-        convs[j] = sl.state(first + j, layer, .conv);
-        states[j] = sl.state(first + j, layer, .ssm);
-    }
-    const sh = mlx.getShape(all);
-    const ash = mlx.getShape(a_pre);
-    const lo: c_int = @intCast(first);
-    const hi: c_int = lo + @as(c_int, @intCast(g));
-    var proj = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(proj);
-    try mlx.check(mlx.mlx_slice(&proj, all, &[_]c_int{ 0, lo, 0 }, 3, &[_]c_int{ 1, hi, sh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, m.s));
-    var a_sl = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(a_sl);
-    try mlx.check(mlx.mlx_slice(&a_sl, a_pre, &[_]c_int{ 0, lo, 0 }, 3, &[_]c_int{ 1, hi, ash[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, m.s));
-    var g_sl = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(g_sl);
-    try mlx.check(mlx.mlx_slice(&g_sl, gate_pre, &[_]c_int{ 0, lo, 0 }, 3, &[_]c_int{ 1, hi, ash[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, m.s));
+    for (0..g) |j| states[j] = sl.state(first + j, layer, .ssm);
     var conv_out: [kda_recurrence.SLOT_GROUP_PRE]Array = undefined;
     var state_out: [kda_recurrence.SLOT_GROUP_PRE]Array = undefined;
-    const y = (try kda_recurrence.decodeSlotsPreAg(m.s, proj, a_sl, g_sl, w[0] + w[1] + w[2], @intCast(m.c.linear_num_value_heads), convs[0..g], la.conv_w, la.a_log_h, la.dt_f32, states[0..g], la.norm_w, m.c.kda_gate_lower_bound, m.c.rms_norm_eps, conv_out[0..g], state_out[0..g])) orelse return null;
+    const y = (try kda_recurrence.decodeSlotsPreAgAt(m.s, all, a_pre, gate_pre, conv_all, first, w[0] + w[1] + w[2], @intCast(m.c.linear_num_value_heads), la.conv_w, la.a_log_h, la.dt_f32, states[0..g], la.norm_w, m.c.kda_gate_lower_bound, m.c.rms_norm_eps, conv_out[0..g], state_out[0..g])) orelse return null;
     errdefer _ = mlx.mlx_array_free(y);
     defer for (0..g) |j| {
         _ = mlx.mlx_array_free(conv_out[j]);
@@ -854,6 +847,7 @@ fn dsaSlotsBatched(m: *const Model, sl: Slots, p: *const DsaProj, q_abs: Array, 
         const inv_a = mlx.mlx_array_new_data(&inv_perm, &[_]c_int{@intCast(made)}, 1, .int32);
         defer _ = mlx.mlx_array_free(inv_a);
         var reordered = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(reordered);
         try mlx.check(mlx.mlx_take_axis(&reordered, cat, inv_a, 2, s));
         break :blk reordered;
     };

@@ -214,6 +214,7 @@ pub const Model = struct {
     }
 
     pub fn ssmStateDtype(m: *const Model) mlx.mlx_dtype {
+        if (m.c.isGlm5() and @import("../../../env.zig").on(.MLX_SERVE_KDA_STATE_FP16)) return .float16;
         return if (m.c.isGlm5()) .float32 else .bfloat16;
     }
 

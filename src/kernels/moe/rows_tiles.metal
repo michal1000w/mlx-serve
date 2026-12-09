@@ -54,4 +54,8 @@ for (int base = 0; base < E; base += int(tg_size)) {
   running += total;
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
-if (lid == 0u) tile_count[0] = min(running, max_tiles);
+const uint emitted = min(running, max_tiles);
+for (uint t = emitted + lid; t < max_tiles; t += tg_size) {
+  *((device uint4*)tiles + t) = uint4(0u);
+}
+if (lid == 0u) tile_count[0] = emitted;

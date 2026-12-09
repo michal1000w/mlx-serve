@@ -27,7 +27,7 @@ for (int j = 0; j < KPOOL; ++j) {
   const device T* row = q == pos ? crow : pp + size_t(q) * (2 * DH);
   kv[j] = row[d];
   lg[j] = float(row[DH + d]) + ape[j * DH + d];
-  mx = metal::max(mx, lg[j]);
+  mx = (isnan(mx) || isnan(lg[j])) ? NAN : metal::max(mx, lg[j]);
 }
 float sum = 0.0f;
 for (int j = 0; j < KPOOL; ++j) { lg[j] = metal::precise::exp(lg[j] - mx); sum += lg[j]; }

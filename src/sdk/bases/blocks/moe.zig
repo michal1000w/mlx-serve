@@ -896,25 +896,36 @@ fn rowsFusedDown(w: *const Moe.Weights, g: *Graph, x_flat: Array, lhs: Array, ga
     if (gate.qp.bits != up.qp.bits or gate.qp.group_size != up.qp.group_size) return null;
     const bank_e: usize = @intCast(ops.shape(gate.w)[0]);
     if (bank_e == 0 or bank_e != @as(usize, @intCast(ops.shape(up.w)[0])) or bank_e != @as(usize, @intCast(ops.shape(down.w)[0]))) return null;
-    // Below 32 tokens, most experts hold <= 1 route so fewRowsDown avoids tile-builder overhead.
     const x_rows: usize = @intCast(ops.shape(x_flat)[0]);
-    if (x_rows < 32) return null;
     const D: usize = @intCast(ops.shape(x_flat)[1]);
     const inter: usize = @intCast(ops.shape(gate.w)[1]);
     if (!rows_fused.serves(gate.qp.bits, gate.qp.group_size, inter, D, bank_e)) return null;
     if (!rows_fused.serves(down.qp.bits, down.qp.group_size, D, inter, bank_e)) return null;
+    const routes: usize = @intCast(ops.shape(idx)[0]);
+    // 2/3-bit sparse routes gain from coalesced QMV; 4-bit sparse routes stay on 4-bit specialized fewRowsDown.
+    const use_qmv = gate.qp.bits <= 3 and down.qp.bits <= 3 and routes <= 192 and routes * 2 <= bank_e and rows_fused.qmvServes(gate.qp.bits, gate.qp.group_size, inter, D, bank_e) and rows_fused.qmvServes(down.qp.bits, down.qp.group_size, D, inter, bank_e);
+    // Below 8 rows (or below 32 without QMV), most experts hold <= 1 route so fewRowsDown avoids tile-builder overhead.
+    if (x_rows < (if (use_qmv) @as(usize, 8) else @as(usize, 32))) return null;
+    const bm: c_int = if (use_qmv) rows_fused.QMV_BM else rows_fused.TILE_BM;
+    const tn: c_int = if (routes >= 2048) 2 else 4;
     const row = try g.astype(lhs, .uint32);
     const eid = try g.astype(idx, .uint32);
-    var tiles = try rows_fused.buildTiles(g.s, eid, bank_e, rows_fused.TILE_BM);
+    var tiles = try rows_fused.buildTiles(g.s, eid, bank_e, bm);
     defer tiles.deinit();
     const gb: rows_fused.Bank = .{ .w = gate.w, .s = gate.s, .b = gate.b, .bits = gate.qp.bits, .gs = gate.qp.group_size, .expert_scale = gate.expert_scale };
     const ub: rows_fused.Bank = .{ .w = up.w, .s = up.s, .b = up.b, .bits = up.qp.bits, .gs = up.qp.group_size, .expert_scale = up.expert_scale };
     const db: rows_fused.Bank = .{ .w = down.w, .s = down.s, .b = down.b, .bits = down.qp.bits, .gs = down.qp.group_size };
-    const act = try g.adopt((try rows_fused.fusedGateUp(g.s, x_flat, gb, ub, row, tiles, .{ .clamp_limit = w.clamp_limit })) orelse return null);
-    const y = try g.adopt((try rows_fused.fusedDown(g.s, act, db, tiles, 4, 4)) orelse return null);
+    const act = try g.adopt((if (use_qmv)
+        try rows_fused.qmvGateUp(g.s, x_flat, gb, ub, row, tiles, .{ .clamp_limit = w.clamp_limit })
+    else
+        try rows_fused.fusedGateUp(g.s, x_flat, gb, ub, row, tiles, .{ .clamp_limit = w.clamp_limit, .wk = 4, .tn = tn })) orelse return null);
+    const y = try g.adopt((if (use_qmv)
+        try rows_fused.qmvDown(g.s, act, db, tiles)
+    else
+        try rows_fused.fusedDown(g.s, act, db, tiles, 4, tn)) orelse return null);
     if (!rows_fused_logged) {
         rows_fused_logged = true;
-        log.info("[moe] fused qmv-mma sorted gather engaged (routes={d})\n", .{ops.shape(idx)[0]});
+        log.info("[moe] fused {s} sorted gather engaged (routes={d})\n", .{ if (use_qmv) "qmv" else "qmv-mma", ops.shape(idx)[0] });
     }
     return y;
 }

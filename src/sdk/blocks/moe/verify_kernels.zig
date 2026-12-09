@@ -386,7 +386,6 @@ pub fn expertReduceF32(s: mlx.mlx_stream, down: mlx.mlx_array, inverse: mlx.mlx_
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, grid, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "L", rows));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOPK", top_k));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "H", hidden));
         expert_reduce_f32_configs.put(key, .{c});

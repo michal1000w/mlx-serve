@@ -16,19 +16,19 @@ pub const IDX_SLOTS_MAX: usize = 22;
 pub const ATTN_WIN_SLOTS_MAX: usize = 22;
 pub const ATTN_COMP_SLOTS_MAX: usize = 11;
 
-const IDX_INS = [_][*:0]const u8{
+pub const IDX_INS = [_][*:0]const u8{
     "q",   "w",   "meta", "wsc",
     "k0",  "k1",  "k2",   "k3",  "k4",  "k5",  "k6",  "k7",  "k8",  "k9",  "k10",
     "k11", "k12", "k13",  "k14", "k15", "k16", "k17", "k18", "k19", "k20", "k21",
 };
 
-const ATTN_WIN_INS = [_][*:0]const u8{
+pub const ATTN_WIN_INS = [_][*:0]const u8{
     "q",   "sink", "meta", "scal", "periods",
     "r0",  "r1",   "r2",   "r3",   "r4",   "r5",   "r6",   "r7",   "r8",   "r9",   "r10",
     "r11", "r12",  "r13",  "r14",  "r15",  "r16",  "r17",  "r18",  "r19",  "r20",  "r21",
 };
 
-const ATTN_COMP_INS = [_][*:0]const u8{
+pub const ATTN_COMP_INS = [_][*:0]const u8{
     "q",  "topk", "sink", "meta", "scal", "periods",
     "r0", "r1",   "r2",   "r3",   "r4",   "r5",  "r6",  "r7",  "r8",  "r9",  "r10",
     "c0", "c1",   "c2",   "c3",   "c4",   "c5",  "c6",  "c7",  "c8",  "c9",  "c10",
@@ -67,14 +67,16 @@ pub fn scoreIdxChunk(
     const qsh = mlx.getShape(q);
     const ih = qsh[1];
     const ihd = qsh[2];
+    std.debug.assert((@as(usize, @intCast(ih)) * @as(usize, @intCast(ihd)) + @as(usize, @intCast(ih))) * 4 <= 32768);
     const kern = try compile(&idx_slots_kernel, "dsv41_idx_score_slots", &IDX_INS, &.{"scores"}, IDX_SLOTS_SOURCE, "");
 
-    var meta_h: [IDX_SLOTS_MAX * 2]i32 = @splat(0);
+    var meta_h: [1 + IDX_SLOTS_MAX * 2]i32 = @splat(0);
+    meta_h[0] = @intCast(max_nb);
     for (0..g) |i| {
-        meta_h[i * 2] = seens[i];
-        meta_h[i * 2 + 1] = row_globals[i];
+        meta_h[1 + i * 2] = seens[i];
+        meta_h[1 + i * 2 + 1] = row_globals[i];
     }
-    const meta = mlx.mlx_array_new_data(&meta_h, &[_]c_int{@intCast(g * 2)}, 1, .int32);
+    const meta = mlx.mlx_array_new_data(&meta_h, &[_]c_int{@intCast(1 + g * 2)}, 1, .int32);
     defer _ = mlx.mlx_array_free(meta);
     const wsc_v = [_]f32{wscale};
     const wsc = mlx.mlx_array_new_data(&wsc_v, &[_]c_int{1}, 1, .float32);
@@ -90,7 +92,6 @@ pub fn scoreIdxChunk(
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "WT", mlx.mlx_array_dtype(w)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "IH", ih));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "IHD", ihd));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "MAX_NB", @intCast(max_nb)));
 
     var vals: [IDX_INS.len]mlx.mlx_array = undefined;
     vals[0] = q;
@@ -125,7 +126,7 @@ pub fn attnSlotsServes(q: mlx.mlx_array, ring0: mlx.mlx_array) bool {
     if (qs.len != 3) return false;
     const h: usize = @intCast(qs[1]);
     const d: usize = @intCast(qs[2]);
-    return h >= 16 and h % 16 == 0 and d >= 64 and d % 64 == 0;
+    return h >= 16 and h % 16 == 0 and d >= 128 and d % 128 == 0;
 }
 
 /// Runs single-pass 16-head MQA decode attention for a chunk of slots (up to 22 window-only or 11 with comp).
@@ -153,16 +154,18 @@ pub fn attnDecChunk(
     const qdt = mlx.mlx_array_dtype(q);
     const kdt = mlx.mlx_array_dtype(rings[0]);
 
-    var meta_h: [ATTN_WIN_SLOTS_MAX * 6]i32 = @splat(0);
+    const k_stride: i32 = if (has_comp) mlx.getShape(topk.?)[1] else 0;
+    var meta_h: [ATTN_WIN_SLOTS_MAX * 7]i32 = @splat(0);
     for (slots, 0..) |sl, i| {
-        meta_h[i * 6 + 0] = sl.p0;
-        meta_h[i * 6 + 1] = window;
-        meta_h[i * 6 + 2] = sl.cap;
-        meta_h[i * 6 + 3] = sl.k_count;
-        meta_h[i * 6 + 4] = sl.nc;
-        meta_h[i * 6 + 5] = sl.row_global;
+        meta_h[i * 7 + 0] = sl.p0;
+        meta_h[i * 7 + 1] = window;
+        meta_h[i * 7 + 2] = sl.cap;
+        meta_h[i * 7 + 3] = if (has_comp) sl.k_count else 0;
+        meta_h[i * 7 + 4] = if (has_comp) sl.nc else 0;
+        meta_h[i * 7 + 5] = sl.row_global;
+        meta_h[i * 7 + 6] = k_stride;
     }
-    const meta = mlx.mlx_array_new_data(&meta_h, &[_]c_int{@intCast(g * 6)}, 1, .int32);
+    const meta = mlx.mlx_array_new_data(&meta_h, &[_]c_int{@intCast(g * 7)}, 1, .int32);
     defer _ = mlx.mlx_array_free(meta);
     const scal_v = [_]f32{scale};
     const scal = mlx.mlx_array_new_data(&scal_v, &[_]c_int{1}, 1, .float32);
@@ -197,8 +200,6 @@ pub fn attnDecChunk(
         try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
     } else {
         const tk = topk.?;
-        const k_stride = mlx.getShape(tk)[1];
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K_STRIDE", k_stride));
         const kern = try compile(&attn_comp_kernel, "dsv41_attn_dec_slots_comp", &ATTN_COMP_INS, &.{"out"}, ATTN_SLOTS_COMP_SOURCE, ATTN_SLOTS_HEADER);
         const cs = comps.?;
         var vals: [ATTN_COMP_INS.len]mlx.mlx_array = undefined;
@@ -234,7 +235,7 @@ fn hostF32(s: mlx.mlx_stream, a: mlx.mlx_array) ![]f32 {
 // Bar: batched slot decode attention (window-only and window+comp, with inverse RoPE tail and mixed p0/clen)
 // matches exact f64 reference across multiple slots, heads=64, D=512, RD=64.
 test "dsv41 batched_slots: attnDecChunk and scoreIdxChunk match f64 reference across mixed slots" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const G = 4;
     const H = 64;
@@ -359,9 +360,9 @@ test "dsv41 batched_slots: attnDecChunk and scoreIdxChunk match f64 reference ac
         }
     }
 
-    // Verify scoreIdxChunk against exact f64 dot + ReLU + weighted sum.
-    const IH = 4;
-    const IHD = 64;
+    // Verify scoreIdxChunk at release indexer dimensions (IH=32, IHD=128) against exact f64 dot + ReLU + weighted sum.
+    const IH = 32;
+    const IHD = 128;
     const MAX_NB = 48;
     var iq = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(iq);

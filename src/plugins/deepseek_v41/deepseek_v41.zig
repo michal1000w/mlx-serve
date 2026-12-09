@@ -2475,14 +2475,15 @@ pub const Rows = struct {
         if (end > self.cap) {
             const cap = try cache_codec.rowCapacity(self.cap, end);
             var z = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(z);
             try mlx.check(mlx.mlx_zeros(&z, &[_]c_int{ ci(cap), ci(self.width) }, 2, self.dtype, s));
             if (self.used > 0) {
                 const old = try self.view(self.used, s);
                 defer _ = mlx.mlx_array_free(old);
-                const zeros = z;
-                defer _ = mlx.mlx_array_free(zeros);
                 var up = mlx.mlx_array_new();
-                try mlx.check(mlx.mlx_slice_update(&up, zeros, old, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(self.used), ci(self.width) }, 2, &[_]c_int{ 1, 1 }, 2, s));
+                errdefer _ = mlx.mlx_array_free(up);
+                try mlx.check(mlx.mlx_slice_update(&up, z, old, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(self.used), ci(self.width) }, 2, &[_]c_int{ 1, 1 }, 2, s));
+                _ = mlx.mlx_array_free(z);
                 z = up;
             }
             if (self.buf.ctx != null) _ = mlx.mlx_array_free(self.buf);
@@ -2493,6 +2494,7 @@ pub const Rows = struct {
         defer _ = mlx.mlx_array_free(part);
         try mlx.check(mlx.mlx_slice(&part, src_all, &[_]c_int{ ci(row), 0 }, 2, &[_]c_int{ ci(row + 1), ci(self.width) }, 2, &[_]c_int{ 1, 1 }, 2, s));
         var up = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(up);
         try mlx.check(mlx.mlx_slice_update(&up, self.buf, part, &[_]c_int{ ci(self.used), 0 }, 2, &[_]c_int{ ci(end), ci(self.width) }, 2, &[_]c_int{ 1, 1 }, 2, s));
         _ = mlx.mlx_array_free(self.buf);
         self.buf = up;
@@ -2555,6 +2557,7 @@ pub const Ring = struct {
         defer _ = mlx.mlx_array_free(part);
         try mlx.check(mlx.mlx_slice(&part, src_all, &[_]c_int{ ci(row), 0 }, 2, &[_]c_int{ ci(row + 1), ci(self.width) }, 2, &[_]c_int{ 1, 1 }, 2, s));
         var up = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(up);
         try mlx.check(mlx.mlx_slice_update(&up, self.buf, part, &[_]c_int{ ci(slot), 0 }, 2, &[_]c_int{ ci(slot + 1), ci(self.width) }, 2, &[_]c_int{ 1, 1 }, 2, s));
         _ = mlx.mlx_array_free(self.buf);
         self.buf = up;
@@ -4331,7 +4334,9 @@ pub fn moeKernel(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, ins: []const A, sh
 }
 
 pub fn routed(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, wts: A) !A {
-    if (dim(x, 0) >= ROWS_SORTED_MIN) if (try routedRows(sc, m, &ly.experts, x, idx, wts)) |y| return y;
+    const L = dim(x, 0);
+    if (L >= ROWS_SORTED_MIN) if (try routedRows(sc, m, &ly.experts, x, idx, wts)) |y| return y;
+    if (L >= 8) if (try routedRowsQmv(sc, m, &ly.experts, x, idx, wts)) |y| return y;
     return routedGather(sc, m, ly, x, idx, wts);
 }
 
@@ -4379,6 +4384,24 @@ fn rowsFusedBankOk(b: *const Bank, k: usize, joined: bool) bool {
 
 var dsv41_rows_fused_logged = false;
 
+/// Sparse-batch QMV-only entry (`8 <= L < ROWS_SORTED_MIN`): engages `routedRows` only when `qmv` serves.
+fn routedRowsQmv(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x: A, idx: A, wts: A) !?A {
+    if (!mlx.streamIsGpu(sc.s) or verifyQmmNaxAvailable() or mlx.cudaAvailable()) return null;
+    const L = dim(x, 0);
+    const k = dim(idx, 1);
+    const d = dim(x, 1);
+    const R = L * k;
+    const inter: usize = @intCast(dim(e.down.w, 2) * 32 / e.down.qp.bits);
+    const bank_e: usize = @intCast(dim(e.down.w, 0));
+    const fused_ok = rowsFusedBankOk(&e.down, inter, false) and
+        (if (e.gu) |*g| rowsFusedBankOk(g, d, true) else (rowsFusedBankOk(&e.gate, d, false) and rowsFusedBankOk(&e.up, d, false) and e.gate.qp.bits == e.up.qp.bits and e.gate.qp.group_size == e.up.qp.group_size));
+    const qmv_ok = fused_ok and R <= 192 and R * 2 <= bank_e and
+        (if (e.gu) |*g| rows_fused.qmvServes(g.qp.bits, g.qp.group_size, inter, d, bank_e) else rows_fused.qmvServes(e.gate.qp.bits, e.gate.qp.group_size, inter, d, bank_e)) and
+        rows_fused.qmvServes(e.down.qp.bits, e.down.qp.group_size, d, inter, bank_e);
+    if (!qmv_ok) return null;
+    return routedRows(sc, m, e, x, idx, wts);
+}
+
 /// `routed` over routes sorted by expert: on non-NAX GPUs uses counting-sort + fused QMV-MMA Gate+Up+SwiGLU + Down +
 /// f32 reduce; otherwise falls back to `gather_rows` / `gather_qmm`.
 fn routedRows(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x: A, idx: A, wts: A) !?A {
@@ -4420,19 +4443,30 @@ fn routedRows(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x: A, idx: A,
 
     const x2 = try sc.reshape(x, &.{ ci(L), ci(d) });
     if (fused_ok) {
-        var tiles = try rows_fused.buildTiles(sc.s, eid, bank_e, rows_fused.TILE_BM);
-        defer tiles.deinit();
-        const wts_sorted = try sc.take(try sc.reshape(wts, &.{ci(R)}), order, 0);
         const gb: rows_fused.Bank = if (e.gu) |*g| .{ .w = g.w, .s = g.s, .b = g.b, .bits = g.qp.bits, .gs = g.qp.group_size } else .{ .w = e.gate.w, .s = e.gate.s, .b = e.gate.b, .bits = e.gate.qp.bits, .gs = e.gate.qp.group_size };
         const ub: rows_fused.Bank = if (e.gu) |*g| .{ .w = g.w, .s = g.s, .b = g.b, .bits = g.qp.bits, .gs = g.qp.group_size } else .{ .w = e.up.w, .s = e.up.s, .b = e.up.b, .bits = e.up.qp.bits, .gs = e.up.qp.group_size };
         const db: rows_fused.Bank = .{ .w = e.down.w, .s = e.down.s, .b = e.down.b, .bits = e.down.qp.bits, .gs = e.down.qp.group_size };
-        if (try rows_fused.fusedGateUp(sc.s, x2, gb, ub, xrow, tiles, .{ .joined = e.gu != null, .clamp_limit = m.cfg.dsv4_swiglu_limit, .wts = wts_sorted })) |act_raw| {
+        const use_qmv = R <= 192 and R * 2 <= bank_e and rows_fused.qmvServes(gb.bits, gb.gs, inter, d, bank_e) and rows_fused.qmvServes(db.bits, db.gs, d, inter, bank_e);
+        const bm: c_int = if (use_qmv) rows_fused.QMV_BM else rows_fused.TILE_BM;
+        const tn: c_int = if (R >= 1536) 2 else 4;
+        var tiles = try rows_fused.buildTiles(sc.s, eid, bank_e, bm);
+        defer tiles.deinit();
+        const wts_sorted = try sc.take(try sc.reshape(wts, &.{ci(R)}), order, 0);
+        const act_opt = if (use_qmv)
+            try rows_fused.qmvGateUp(sc.s, x2, gb, ub, xrow, tiles, .{ .joined = e.gu != null, .clamp_limit = m.cfg.dsv4_swiglu_limit, .wts = wts_sorted })
+        else
+            try rows_fused.fusedGateUp(sc.s, x2, gb, ub, xrow, tiles, .{ .joined = e.gu != null, .clamp_limit = m.cfg.dsv4_swiglu_limit, .wts = wts_sorted, .wk = 4, .tn = tn });
+        if (act_opt) |act_raw| {
             const act = try sc.keep(act_raw);
-            if (try rows_fused.fusedDown(sc.s, act, db, tiles, 4, 4)) |dn_raw| {
+            const dn_opt = if (use_qmv)
+                try rows_fused.qmvDown(sc.s, act, db, tiles)
+            else
+                try rows_fused.fusedDown(sc.s, act, db, tiles, 4, tn);
+            if (dn_opt) |dn_raw| {
                 const dn = try sc.keep(dn_raw);
                 if (!dsv41_rows_fused_logged) {
                     dsv41_rows_fused_logged = true;
-                    log.info("[dsv41] fused qmv-mma routedRows engaged (rows={d} routes={d})\n", .{ L, R });
+                    log.info("[dsv41] fused {s} routedRows engaged (rows={d} routes={d})\n", .{ if (use_qmv) "qmv" else "qmv-mma", L, R });
                 }
                 if (try verify_kernels.expertReduceF32(sc.s, dn, inv, ci(L), ci(k))) |sum_raw| return try sc.keep(sum_raw);
                 return try sc.sum(try sc.astype(try sc.reshape(try sc.take(dn, inv, 0), &.{ ci(L), ci(k), ci(d) }), .float32), 1, false);
@@ -6644,7 +6678,7 @@ pub fn compiledAt(m: *const Dsv41Model, rows: usize) bool {
 
 /// States one `extendBatched` advances: a batch past `region_rows` rows runs the regions' wide arms, compiled per
 /// width; a tensor split's peer takes `region_rows` at most.
-pub const batch_states = 256;
+pub const batch_states = 512;
 
 fn batchStates(m: *const Dsv41Model) usize {
     return if (m.tp != null) region_rows else batch_states;
@@ -7614,13 +7648,13 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         prefetch = try engram.Prefetch.startBatch(gpa, tables[0..m.engrams.len], specs[0..N], ncols, widest);
     }
     const win_dt = mlx.mlx_array_dtype(states[0].layers[0].win.buf);
-    if (!verify and m.tp == null and m.trace == null and m.dec.attn == null and
-        m.regions.len >= m.n_layers and batchCompiledAt(m, N) and mlx.streamIsGpu(m.s) and
+    if (m.tp == null and m.trace == null and m.dec.attn == null and
+        mlx.streamIsGpu(m.s) and
         (m.act == .bfloat16 or m.act == .float16) and (win_dt == .bfloat16 or win_dt == .float16) and
         c.num_attention_heads >= 16 and c.num_attention_heads % 16 == 0 and
-        c.head_dim >= 64 and c.head_dim % 64 == 0)
+        c.head_dim >= 128 and c.head_dim % 128 == 0)
     {
-        return extendBatchedPlain(m, gpa, states, gens, chunks, eng_ids, ncols, prefetch);
+        return extendBatchedFast(m, gpa, states, gens, chunks, offs, eng_ids, ncols, prefetch, verify);
     }
     const held = try gpa.alloc(A, N * (4 + targets));
     defer {
@@ -7687,21 +7721,26 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
 
 var dsv41_attn_slots_logged = false;
 
-/// Plain 1-token batched decode with a unified `[N, hc, D]`/`[N, hc]` residual stream, batched Engram/compressor/
+/// Unified batched decode & DSpark verify over a `[R, hc, D]`/`[R, hc]` residual stream, batched Engram/compressor/
 /// indexer/DSpark commit, and single-pass 16-head MQA slot attention (`batched_slots.zig`).
-fn extendBatchedPlain(
+/// Variable-row verify and wide batches (`R > region_rows`) run eager HC/QKV/FFN to avoid `mlx_compile` recompiles.
+fn extendBatchedFast(
     m: *Dsv41Model,
     gpa: std.mem.Allocator,
     states: []const *State,
     gens: []const u64,
     chunks: []const []const u32,
+    offs: []const usize,
     eng_ids: []const u32,
     ncols: usize,
     prefetch: ?*engram.Prefetch,
+    verify: bool,
 ) !A {
     const c = &m.cfg;
     const N = states.len;
+    const R = offs[N];
     const targets: usize = if (m.n_mtp > 0) c.dsv4_n_dspark_target_layers else 0;
+    const use_regions = !verify and m.regions.len >= m.n_layers and batchCompiledAt(m, R);
 
     var x_all: A = none;
     defer if (x_all.ctx != null) {
@@ -7728,20 +7767,27 @@ fn extendBatchedPlain(
         _ = mlx.mlx_array_free(x);
     };
 
-    const pos_h = try gpa.alloc(i32, N);
+    const pos_h = try gpa.alloc(i32, R);
     defer gpa.free(pos_h);
-    for (states, pos_h) |st, *p| p.* = @intCast(st.n);
+    const row_slot = try gpa.alloc(usize, R);
+    defer gpa.free(row_slot);
+    for (states, chunks, 0..) |st, ch, k| {
+        for (0..ch.len) |rr| {
+            pos_h[offs[k] + rr] = @intCast(st.n + rr);
+            row_slot[offs[k] + rr] = k;
+        }
+    }
 
     {
         var sc = Scope.init(gpa, m.s);
         defer sc.deinit();
-        const all = try gpa.alloc(u32, N);
+        const all = try gpa.alloc(u32, R);
         defer gpa.free(all);
-        for (chunks, 0..) |ch, k| all[k] = ch[0];
+        for (chunks, 0..) |ch, k| @memcpy(all[offs[k]..offs[k + 1]], ch);
         const emb = try abl.ablate(&sc, m, try embedIds(m, &sc, all, m.act));
-        hold(&x_all, try sc.broadcast(try sc.expand(emb, 1), &.{ ci(N), ci(c.dsv4_hc_mult), ci(c.hidden_size) }));
-        hold(&pre_all, try onehotPre(&sc, m, N));
-        hold(&pos_all, try sc.ints(pos_h, &.{ci(N)}));
+        hold(&x_all, try sc.broadcast(try sc.expand(emb, 1), &.{ ci(R), ci(c.dsv4_hc_mult), ci(c.hidden_size) }));
+        hold(&pre_all, try onehotPre(&sc, m, R));
+        hold(&pos_all, try sc.ints(pos_h, &.{ci(R)}));
     }
 
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.head_dim)));
@@ -7759,7 +7805,7 @@ fn extendBatchedPlain(
         defer sc.deinit();
 
         var x = x_all;
-        // Batched Engram lookup + apply across all N states in one call.
+        // Batched Engram lookup + apply across all R rows in one call.
         for (m.engrams, 0..) |*e, ek| {
             if (e.layer != li) continue;
             const rows = if (prefetch) |pf| blk: {
@@ -7767,12 +7813,14 @@ fn extendBatchedPlain(
                 var s_tot: usize = 0;
                 var b_tot: usize = 0;
                 const raws = try gpa.alloc(engram.Table.Raw, N);
+                var taken: usize = 0;
                 defer {
-                    for (raws) |rw| rw.deinit(gpa);
+                    for (raws[0..taken]) |rw| rw.deinit(gpa);
                     gpa.free(raws);
                 }
                 for (0..N) |k| {
                     raws[k] = try pf.take(k, ek, 0);
+                    taken += 1;
                     w_tot += raws[k].w.len;
                     s_tot += raws[k].s.len;
                     b_tot += raws[k].b.len;
@@ -7794,33 +7842,56 @@ fn extendBatchedPlain(
                     @memcpy(mb[bo..][0..rw.b.len], rw.b);
                     bo += rw.b.len;
                 }
-                break :blk try sc.keep(try e.table.dequant(.{ .w = mw, .s = ms, .b = mb }, N * ncols, sc.s));
+                break :blk try sc.keep(try e.table.dequant(.{ .w = mw, .s = ms, .b = mb }, R * ncols, sc.s));
             } else blk: {
-                const mine = try gpa.alloc(u32, N * ncols);
+                const mine = try gpa.alloc(u32, R * ncols);
                 defer gpa.free(mine);
-                for (0..N) |k| @memcpy(mine[k * ncols ..][0..ncols], eng_ids[(k * m.engrams.len + ek) * ncols ..][0..ncols]);
+                for (0..R) |row| @memcpy(mine[row * ncols ..][0..ncols], eng_ids[(row * m.engrams.len + ek) * ncols ..][0..ncols]);
                 break :blk try sc.keep(try e.table.gather(gpa, mine, sc.s));
             };
-            const er = try sc.reshape(rows, &.{ ci(N), -1 });
+            const er = try sc.reshape(rows, &.{ ci(R), -1 });
             x = try engramApply(&sc, m, e, x, er);
         }
         if (m.n_mtp > 0) if (m.dsparkTarget(li)) |t| {
             hold(&mh_all[t], try sc.astype(try sc.mean(try sc.astype(x, .float32), 1, false), m.act));
         };
 
-        var a: [4]A = undefined;
-        try runRegion(&sc, m, li, .attn_in, &.{ x, pre_all }, &a);
-        var q: [3]A = undefined;
-        try runRegion(&sc, m, li, .q_rows, &.{a[3]}, &q);
-        const pj_all = try ropeProj(&sc, m, ly, ropeFor(m, li).fwd, .{ .q = q[0], .kv = q[1], .qr = q[2] }, pos_all);
-        const comp_all = if (ly.comp) |*cw| try compProj(&sc, m, li, cw, a[3]) else none;
-        const iq_all = if (ly.idx) |*iw| try ropeQat(&sc, m, try sc.reshape(try iw.wq_b.apply(&sc, q[2]), &.{ ci(N), ci(ih), ci(ihd) }), m.rope_yarn.fwd, pos_all, 1.0, .fp4_ue8m0, .float32) else none;
-        const iw_all = if (ly.idx) |*iw| try iw.weights_proj.apply(&sc, a[3]) else none;
+        var a_sp: Split = undefined;
+        var a_h: A = undefined;
+        var q_proj: Proj = undefined;
+        if (use_regions) {
+            var a: [4]A = undefined;
+            try runRegion(&sc, m, li, .attn_in, &.{ x, pre_all }, &a);
+            a_sp = .{ .pre = a[0], .post = a[1], .comb = a[2] };
+            a_h = a[3];
+            var q: [3]A = undefined;
+            try runRegion(&sc, m, li, .q_rows, &.{a_h}, &q);
+            q_proj = .{ .q = q[0], .kv = q[1], .qr = q[2] };
+        } else {
+            const pa = try hcPreNorm(&sc, m, x, pre_all, &ly.hc_attn, ly.attn_norm);
+            a_sp = pa.sp;
+            a_h = pa.h;
+            q_proj = try qkvRows(&sc, m, ly, a_h);
+        }
+        const pj_all = try ropeProj(&sc, m, ly, ropeFor(m, li).fwd, q_proj, pos_all);
+        const comp_all = if (ly.comp) |*cw| try compProj(&sc, m, li, cw, a_h) else none;
+        const iq_all = if (ly.idx) |*iw| try ropeQat(&sc, m, try sc.reshape(try iw.wq_b.apply(&sc, q_proj.qr), &.{ ci(R), ci(ih), ci(ihd) }), m.rope_yarn.fwd, pos_all, 1.0, .fp4_ue8m0, .float32) else none;
+        const iw_all = if (ly.idx) |*iw| try iw.weights_proj.apply(&sc, a_h) else none;
 
-        // Single dtype cast for all N slots' ring writes.
+        // Single dtype cast for all slots' ring writes.
         const kv_cast = try sc.astype(pj_all.kv, mlx.mlx_array_dtype(states[0].layers[li].win.buf));
-        for (states, 0..) |st, k| {
-            try st.layers[li].win.writeRowPreCast(kv_cast, k, st.n, sc.s);
+        if (!verify) {
+            for (states, 0..) |st, k| {
+                try st.layers[li].win.writeRowPreCast(kv_cast, k, st.n, sc.s);
+            }
+        } else {
+            for (states, chunks, 0..) |st, ch, k| {
+                if (ch.len == 1) {
+                    try st.layers[li].win.writeRowPreCast(kv_cast, offs[k], st.n, sc.s);
+                } else {
+                    try st.layers[li].win.write(try sc.slice(kv_cast, 0, offs[k], offs[k + 1]), st.n, sc.s);
+                }
+            }
         }
 
         // Batched compression (ratio == 1 or ratio > 1).
@@ -7833,11 +7904,93 @@ fn extendBatchedPlain(
                         var k_rot = try sc.rms(try wk.apply(&sc, latent), iw.k_norm, c.rms_norm_eps);
                         k_rot = try ropeQat(&sc, m, k_rot, m.rope_yarn.fwd, pos_all, 1.0, .fp4_ue8m0, null);
                         const k_cast = try sc.astype(k_rot, states[0].layers[li].idx_k.?.dtype);
-                        for (states, 0..) |st, k| try st.layers[li].idx_k.?.appendRowPreCast(k_cast, k, sc.s);
+                        if (!verify) {
+                            for (states, 0..) |st, k| try st.layers[li].idx_k.?.appendRowPreCast(k_cast, k, sc.s);
+                        } else {
+                            for (states, chunks, 0..) |st, ch, k| {
+                                if (ch.len == 1) try st.layers[li].idx_k.?.appendRowPreCast(k_cast, offs[k], sc.s) else try st.layers[li].idx_k.?.append(try sc.slice(k_cast, 0, offs[k], offs[k + 1]), sc.s);
+                            }
+                        }
                     };
                     const rot = try ropeQat(&sc, m, latent, m.rope_yarn.fwd, pos_all, 1.0, .fp4_e4m3, null);
                     const r_cast = try sc.astype(rot, states[0].layers[li].comp.?.dtype);
-                    for (states, 0..) |st, k| try st.layers[li].comp.?.appendRowPreCast(r_cast, k, sc.s);
+                    if (!verify) {
+                        for (states, 0..) |st, k| try st.layers[li].comp.?.appendRowPreCast(r_cast, k, sc.s);
+                    } else {
+                        for (states, chunks, 0..) |st, ch, k| {
+                            if (ch.len == 1) try st.layers[li].comp.?.appendRowPreCast(r_cast, offs[k], sc.s) else try st.layers[li].comp.?.append(try sc.slice(r_cast, 0, offs[k], offs[k + 1]), sc.s);
+                        }
+                    }
+                } else if (verify) {
+                    const kv_all = try sc.slice(comp_all, -1, 0, hd);
+                    const gate_all = try sc.slice(comp_all, -1, hd, 2 * hd);
+                    var k_parts: std.ArrayList(A) = .empty;
+                    defer k_parts.deinit(gpa);
+                    var g_parts: std.ArrayList(A) = .empty;
+                    defer g_parts.deinit(gpa);
+                    var g0_list: std.ArrayList(i32) = .empty;
+                    defer g0_list.deinit(gpa);
+                    var ready_slot: std.ArrayList(usize) = .empty;
+                    defer ready_slot.deinit(gpa);
+                    var ready_cnt: std.ArrayList(usize) = .empty;
+                    defer ready_cnt.deinit(gpa);
+                    for (states, 0..) |st, k| {
+                        const ls = &st.layers[li];
+                        var kv = try sc.slice(kv_all, 0, offs[k], offs[k + 1]);
+                        var gate = try sc.slice(gate_all, 0, offs[k], offs[k + 1]);
+                        if (ls.pend_kv.ctx != null) {
+                            kv = try sc.concat(&.{ ls.pend_kv, kv }, 0);
+                            gate = try sc.concat(&.{ ls.pend_gate, gate }, 0);
+                        }
+                        if (st.verify) |*v| {
+                            v.pend_kv[li] = sc.out(kv);
+                            v.pend_gate[li] = sc.out(gate);
+                        }
+                        const total = dim(kv, 0);
+                        const g = total / r;
+                        const full = g * r;
+                        const new_kv_s = if (full < total) try sc.slice(kv, 0, full, total) else none;
+                        const new_gate_s = if (full < total) try sc.slice(gate, 0, full, total) else none;
+                        const new_kv = if (full < total) sc.out(new_kv_s) else none;
+                        const new_gate = if (full < total) sc.out(new_gate_s) else none;
+                        if (ls.pend_kv.ctx != null) _ = mlx.mlx_array_free(ls.pend_kv);
+                        if (ls.pend_gate.ctx != null) _ = mlx.mlx_array_free(ls.pend_gate);
+                        ls.pend_kv = new_kv;
+                        ls.pend_gate = new_gate;
+                        if (g > 0) {
+                            try k_parts.append(gpa, try sc.reshape(try sc.slice(kv, 0, 0, full), &.{ ci(g), ci(r), ci(hd) }));
+                            try g_parts.append(gpa, try sc.reshape(try sc.slice(gate, 0, 0, full), &.{ ci(g), ci(r), ci(hd) }));
+                            const g0_base = st.n / r;
+                            for (0..g) |gi| try g0_list.append(gpa, @intCast(g0_base + gi));
+                            try ready_slot.append(gpa, k);
+                            try ready_cnt.append(gpa, g);
+                        }
+                    }
+                    const M = g0_list.items.len;
+                    if (M > 0) {
+                        const kg = if (k_parts.items.len == 1) k_parts.items[0] else try sc.concat(k_parts.items, 0);
+                        const gg = if (g_parts.items.len == 1) g_parts.items[0] else try sc.concat(g_parts.items, 0);
+                        const pooled = try sc.sum(try sc.mul(kg, try sc.softmax(gg, 1)), 1, false);
+                        const latent = try sc.rms(try sc.astype(pooled, m.act), cw.norm, c.rms_norm_eps);
+                        const g0_arr = try sc.ints(g0_list.items, &.{ci(M)});
+                        if (ly.idx) |*iw| if (iw.wk) |*wk| {
+                            var k_rot = try sc.rms(try wk.apply(&sc, latent), iw.k_norm, c.rms_norm_eps);
+                            k_rot = try ropeQat(&sc, m, k_rot, m.rope_yarn.fwd, g0_arr, @floatFromInt(r), .fp4_ue8m0, null);
+                            const k_cast = try sc.astype(k_rot, states[ready_slot.items[0]].layers[li].idx_k.?.dtype);
+                            var off_g: usize = 0;
+                            for (ready_slot.items, ready_cnt.items) |k, cnt| {
+                                if (cnt == 1) try states[k].layers[li].idx_k.?.appendRowPreCast(k_cast, off_g, sc.s) else try states[k].layers[li].idx_k.?.append(try sc.slice(k_cast, 0, off_g, off_g + cnt), sc.s);
+                                off_g += cnt;
+                            }
+                        };
+                        const rot = try ropeQat(&sc, m, latent, m.rope_yarn.fwd, g0_arr, @floatFromInt(r), .fp4_e4m3, null);
+                        const r_cast = try sc.astype(rot, states[ready_slot.items[0]].layers[li].comp.?.dtype);
+                        var off_g: usize = 0;
+                        for (ready_slot.items, ready_cnt.items) |k, cnt| {
+                            if (cnt == 1) try states[k].layers[li].comp.?.appendRowPreCast(r_cast, off_g, sc.s) else try states[k].layers[li].comp.?.append(try sc.slice(r_cast, 0, off_g, off_g + cnt), sc.s);
+                            off_g += cnt;
+                        }
+                    }
                 } else {
                     const kv_all = try sc.slice(comp_all, -1, 0, hd);
                     const gate_all = try sc.slice(comp_all, -1, hd, 2 * hd);
@@ -7904,21 +8057,23 @@ fn extendBatchedPlain(
                 }
             }
 
-            // Batched indexer scoring + topk across all N states.
+            // Batched indexer scoring + topk across all R query rows (causally exact per position).
             if (ly.idx != null) {
                 const r: usize = m.ratio(li);
                 const owner = m.latest(li, Dsv41Model.isOwner);
-                const seen_h = try gpa.alloc(i32, N);
+                const seen_h = try gpa.alloc(i32, R);
                 defer gpa.free(seen_h);
                 var max_nb: usize = 0;
                 var min_seen: usize = std.math.maxInt(usize);
                 var first_live: usize = 0;
-                for (states, 0..) |st, k| {
-                    const sn = (st.n + 1) / r;
-                    seen_h[k] = @intCast(sn);
-                    if (sn > max_nb) max_nb = sn;
-                    if (sn < min_seen) min_seen = sn;
-                    if (sn > 0 and states[first_live].layers[owner].idx_k.?.buf.ctx == null) first_live = k;
+                for (states, chunks, 0..) |st, ch, k| {
+                    for (0..ch.len) |rr| {
+                        const sn = (st.n + rr + 1) / r;
+                        seen_h[offs[k] + rr] = @intCast(sn);
+                        if (sn > max_nb) max_nb = sn;
+                        if (sn < min_seen) min_seen = sn;
+                        if (sn > 0 and states[first_live].layers[owner].idx_k.?.buf.ctx == null) first_live = k;
+                    }
                 }
                 if (max_nb == 0) {
                     if (cur_topk.ctx != null) {
@@ -7931,17 +8086,17 @@ fn extendBatchedPlain(
                     }
                 } else {
                     const dummy_k = states[first_live].layers[owner].idx_k.?.buf;
-                    const n_chunks = (N + batched_slots.IDX_SLOTS_MAX - 1) / batched_slots.IDX_SLOTS_MAX;
+                    const n_chunks = (R + batched_slots.IDX_SLOTS_MAX - 1) / batched_slots.IDX_SLOTS_MAX;
                     const sc_parts = try gpa.alloc(A, n_chunks);
                     defer gpa.free(sc_parts);
                     var ci_idx: usize = 0;
                     var s0: usize = 0;
-                    while (s0 < N) : (s0 += batched_slots.IDX_SLOTS_MAX) {
-                        const g = @min(batched_slots.IDX_SLOTS_MAX, N - s0);
+                    while (s0 < R) : (s0 += batched_slots.IDX_SLOTS_MAX) {
+                        const g = @min(batched_slots.IDX_SLOTS_MAX, R - s0);
                         var kbufs: [batched_slots.IDX_SLOTS_MAX]A = undefined;
                         var rgs: [batched_slots.IDX_SLOTS_MAX]i32 = undefined;
                         for (0..g) |i| {
-                            const kb = states[s0 + i].layers[owner].idx_k.?.buf;
+                            const kb = states[row_slot[s0 + i]].layers[owner].idx_k.?.buf;
                             kbufs[i] = if (seen_h[s0 + i] > 0 and kb.ctx != null) kb else dummy_k;
                             rgs[i] = @intCast(s0 + i);
                         }
@@ -7950,7 +8105,7 @@ fn extendBatchedPlain(
                     }
                     var scores = if (n_chunks == 1) sc_parts[0] else try sc.concat(sc_parts, 0);
                     const ninf = try sc.f(-std.math.inf(f32));
-                    const lens_i = try sc.ints(seen_h, &.{ ci(N), 1 });
+                    const lens_i = try sc.ints(seen_h, &.{ ci(R), 1 });
                     const n_blocks = (max_nb + cand_bs - 1) / cand_bs;
                     if (cand_src >= 0 and li == @as(usize, @intCast(cand_src)) and n_blocks <= cand_kb) {
                         if (cand_mask.ctx != null) {
@@ -7959,15 +8114,15 @@ fn extendBatchedPlain(
                         }
                     } else if (cand_src >= 0 and li == @as(usize, @intCast(cand_src))) {
                         var padded = scores;
-                        if (n_blocks * cand_bs > max_nb) padded = try sc.concat(&.{ scores, try sc.broadcast(ninf, &.{ ci(N), ci(n_blocks * cand_bs - max_nb) }) }, -1);
-                        var blocks = try sc.max(try sc.reshape(padded, &.{ ci(N), ci(n_blocks), ci(cand_bs) }), -1, false);
+                        if (n_blocks * cand_bs > max_nb) padded = try sc.concat(&.{ scores, try sc.broadcast(ninf, &.{ ci(R), ci(n_blocks * cand_bs - max_nb) }) }, -1);
+                        var blocks = try sc.max(try sc.reshape(padded, &.{ ci(R), ci(n_blocks), ci(cand_bs) }), -1, false);
                         const last = try sc.op1(mlx.mlx_floor, try sc.div(try sc.astype(try sc.sub(lens_i, try sc.i(1)), .float32), try sc.f(@floatFromInt(cand_bs))));
                         const bidx = try sc.reshape(try sc.arange(0, n_blocks), &.{ 1, ci(n_blocks) });
                         blocks = try sc.where(try sc.op2(mlx.mlx_equal, try sc.astype(bidx, .float32), last), try sc.f(std.math.inf(f32)), blocks);
                         const chosen = try topkRows(&sc, m, blocks, cand_kb);
                         const reach = try sc.op2(mlx.mlx_greater, try sc.takeAlong(blocks, chosen, -1), ninf);
                         var o = mlx.mlx_array_new();
-                        hold(&cand_mask, try sc.res(mlx.mlx_put_along_axis(&o, try sc.zeros(&.{ ci(N), ci(n_blocks) }, .bool_), chosen, reach, -1, sc.s), &o));
+                        hold(&cand_mask, try sc.res(mlx.mlx_put_along_axis(&o, try sc.zeros(&.{ ci(R), ci(n_blocks) }, .bool_), chosen, reach, -1, sc.s), &o));
                     } else if (cand_src >= 0 and li > @as(usize, @intCast(cand_src)) and cand_mask.ctx != null) {
                         var o = mlx.mlx_array_new();
                         const rep = try sc.res(mlx.mlx_repeat_axis(&o, cand_mask, ci(cand_bs), -1, sc.s), &o);
@@ -7981,7 +8136,7 @@ fn extendBatchedPlain(
             }
         }
 
-        // Batched single-pass 16-head MQA decode attention across all N states.
+        // Batched single-pass 16-head MQA attention across all R query rows (causally exact per position).
         const inv = ropeFor(m, li).inv;
         const rd: c_int = if (inv.ctx != null) @intCast(c.dsv4_rope_head_dim) else 0;
         const periods = if (inv.ctx != null) inv else try sc.zeros(&.{1}, .float32);
@@ -7990,8 +8145,8 @@ fn extendBatchedPlain(
         var dummy_comp: A = states[0].layers[li].win.buf;
         if (ly.ratio > 0 and cur_topk.ctx != null) {
             kv_src = m.latest(li, Dsv41Model.isKvSource);
-            for (states) |st| {
-                const clen = (st.n + 1) / ly.ratio;
+            for (states, chunks) |st, ch| {
+                const clen = (st.n + ch.len) / ly.ratio;
                 if (clen > 0) {
                     has_comp = true;
                     dummy_comp = st.layers[kv_src].comp.?.buf;
@@ -8001,27 +8156,30 @@ fn extendBatchedPlain(
         }
         const k_stride: i32 = if (has_comp) @intCast(dim(cur_topk, 1)) else 0;
         const chunk_max = if (has_comp) batched_slots.ATTN_COMP_SLOTS_MAX else batched_slots.ATTN_WIN_SLOTS_MAX;
-        const n_ac = (N + chunk_max - 1) / chunk_max;
+        const n_ac = (R + chunk_max - 1) / chunk_max;
         const h_parts = try gpa.alloc(A, n_ac);
         defer gpa.free(h_parts);
         var ac_i: usize = 0;
         var s0: usize = 0;
-        while (s0 < N) : (s0 += chunk_max) {
-            const g = @min(chunk_max, N - s0);
+        while (s0 < R) : (s0 += chunk_max) {
+            const g = @min(chunk_max, R - s0);
             var rings: [batched_slots.ATTN_WIN_SLOTS_MAX]A = undefined;
             var comps: [batched_slots.ATTN_COMP_SLOTS_MAX]A = undefined;
             var metas: [batched_slots.ATTN_WIN_SLOTS_MAX]batched_slots.AttnSlotMeta = undefined;
             for (0..g) |i| {
-                const st = states[s0 + i];
+                const row_g = s0 + i;
+                const k = row_slot[row_g];
+                const rr = row_g - offs[k];
+                const st = states[k];
                 rings[i] = st.layers[li].win.buf;
-                const clen: usize = if (has_comp) (st.n + 1) / ly.ratio else 0;
+                const clen: usize = if (has_comp) (st.n + rr + 1) / ly.ratio else 0;
                 if (has_comp) comps[i] = if (clen > 0) st.layers[kv_src].comp.?.buf else dummy_comp;
                 metas[i] = .{
-                    .p0 = @intCast(st.n),
+                    .p0 = @intCast(st.n + rr),
                     .cap = @intCast(st.layers[li].win.cap),
                     .k_count = if (clen > 0) k_stride else 0,
                     .nc = @intCast(clen),
-                    .row_global = @intCast(s0 + i),
+                    .row_global = @intCast(row_g),
                 };
             }
             h_parts[ac_i] = try sc.keep(try batched_slots.attnDecChunk(
@@ -8041,13 +8199,22 @@ fn extendBatchedPlain(
         }
         if (!dsv41_attn_slots_logged) {
             dsv41_attn_slots_logged = true;
-            log.info("[batched] dsv41 attn slots engaged (states={d})\n", .{N});
+            log.info("[batched] dsv41 attn slots engaged (states={d} rows={d})\n", .{ N, R });
         }
         const heads_all = if (n_ac == 1) h_parts[0] else try sc.concat(h_parts, 0);
-        var ao: [1]A = undefined;
-        try runRegion(&sc, m, li, .attn_out, &.{heads_all}, &ao);
         var next_pre: A = undefined;
-        const next_x = try ffnStretch(&sc, m, li, x, try abl.ablate(&sc, m, ao[0]), &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &next_pre);
+        var next_x: A = undefined;
+        if (use_regions) {
+            var ao: [1]A = undefined;
+            try runRegion(&sc, m, li, .attn_out, &.{heads_all}, &ao);
+            next_x = try ffnStretch(&sc, m, li, x, try abl.ablate(&sc, m, ao[0]), &a_sp, &next_pre);
+        } else {
+            const ao = try abl.ablate(&sc, m, try attnOutRoped(&sc, m, ly, heads_all));
+            const pf = try hcExpandPreNorm(&sc, m, x, ao, &a_sp, a_sp.pre, &ly.hc_ffn, ly.ffn_norm);
+            const y = try abl.ablate(&sc, m, try moe(&sc, m, li, pf.h, none));
+            next_x = try hcExpand(&sc, pf.x1, y, &pf.sp);
+            next_pre = pf.sp.pre;
+        }
         hold(&x_all, next_x);
         hold(&pre_all, next_pre);
 
@@ -8068,21 +8235,24 @@ fn extendBatchedPlain(
 
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
-    if (m.n_mtp > 0) if (m.dspark) |*ds| {
+    if (m.n_mtp > 0) {
         const mh_cat = try sc.concat(mh_all[0..targets], -1);
-        for (states, 0..) |st, k| {
-            if (st.mh.ctx != null) _ = mlx.mlx_array_free(st.mh);
-            st.mh = sc.out(try sc.slice(mh_cat, 0, k, k + 1));
+        if (verify) {
+            for (states, 0..) |st, k| {
+                st.verify.?.mh = sc.out(try sc.slice(mh_cat, 0, offs[k], offs[k + 1]));
+            }
+        } else if (m.dspark) |*ds| {
+            for (states, 0..) |st, k| hold(&st.mh, try sc.slice(mh_cat, 0, k, k + 1));
+            const main_x = try sc.rms(try ds.main_proj.apply(&sc, mh_cat), ds.main_norm, c.rms_norm_eps);
+            for (0..states[0].ds.len) |si| {
+                const st_ly = &m.layers[m.n_layers + si];
+                const kv_all = try kvRow(&sc, m, st_ly, m.rope_plain.fwd, try st_ly.wkv.apply(&sc, main_x), pos_all);
+                const kv_cast = try sc.astype(kv_all, mlx.mlx_array_dtype(states[0].ds[si].buf));
+                for (states, 0..) |st, k| try st.ds[si].writeRowPreCast(kv_cast, k, st.n, sc.s);
+            }
         }
-        const main_x = try sc.rms(try ds.main_proj.apply(&sc, mh_cat), ds.main_norm, c.rms_norm_eps);
-        for (0..states[0].ds.len) |si| {
-            const st_ly = &m.layers[m.n_layers + si];
-            const kv_all = try kvRow(&sc, m, st_ly, m.rope_plain.fwd, try st_ly.wkv.apply(&sc, main_x), pos_all);
-            const kv_cast = try sc.astype(kv_all, mlx.mlx_array_dtype(states[0].ds[si].buf));
-            for (states, 0..) |st, k| try st.ds[si].writeRowPreCast(kv_cast, k, st.n, sc.s);
-        }
-    };
-    for (states) |st| st.n += 1;
+    }
+    for (states, chunks) |st, ch| st.n += ch.len;
     const logits = try headLogits(&sc, m, try hcCollapse(&sc, x_all, pre_all));
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);
@@ -8090,12 +8260,16 @@ fn extendBatchedPlain(
     for (states) |st| {
         for (st.layers) |*ls| try appendLayerState(gpa, &ev, ls);
         for (st.ds) |r| try ev.append(gpa, r.buf);
-        if (st.mh.ctx != null) try ev.append(gpa, st.mh);
+        if (verify) {
+            if (st.verify.?.mh.ctx != null) try ev.append(gpa, st.verify.?.mh);
+        } else if (st.mh.ctx != null) {
+            try ev.append(gpa, st.mh);
+        }
     }
     const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
     defer _ = mlx.mlx_vector_array_free(vec);
     try mlx.check(mlx.mlx_async_eval(vec));
-    for (states, gens) |st, g| try snapshotStateIfDue(st, g);
+    if (!verify) for (states, gens) |st, g| try snapshotStateIfDue(st, g);
     return sc.out(logits);
 }
 
@@ -8298,10 +8472,7 @@ pub fn extendBatchedPrefill(
     defer sc.deinit();
     if (m.n_mtp > 0) if (m.dspark) |*ds| {
         const mh_cat = try sc.concat(mh_all[0..targets], -1);
-        for (states, 0..) |st, k| {
-            if (st.mh.ctx != null) _ = mlx.mlx_array_free(st.mh);
-            st.mh = sc.out(try sc.slice(mh_cat, 0, offs[k + 1] - 1, offs[k + 1]));
-        }
+        for (states, 0..) |st, k| hold(&st.mh, try sc.slice(mh_cat, 0, offs[k + 1] - 1, offs[k + 1]));
         const main_x = try sc.rms(try ds.main_proj.apply(&sc, mh_cat), ds.main_norm, c.rms_norm_eps);
         for (0..states[0].ds.len) |si| {
             const st_ly = &m.layers[m.n_layers + si];
@@ -8856,17 +9027,73 @@ fn stageBlock(sc: *Scope, m: *Dsv41Model, states: []const *State, li: usize, x: 
     const ly = &m.layers[li];
     const si = li - m.n_layers;
     const pa = try hcPreNorm(sc, m, x, pre.*, &ly.hc_attn, ly.attn_norm);
-    // The projections read their weights once for every state's rows; the rope and the attention are each state's.
     const rows = try qkvRows(sc, m, ly, pa.h);
-    const heads = try m.gpa.alloc(A, states.len);
-    defer m.gpa.free(heads);
-    for (states, heads, 0..) |st, *o, k| {
-        const window = @min(m.cfg.sliding_window, st.n);
-        const keys = try st.ds[si].read(sc, st.n - window, st.n);
-        const mine: Proj = if (states.len == 1) rows else .{ .q = try sc.slice(rows.q, 0, k * B, (k + 1) * B), .kv = try sc.slice(rows.kv, 0, k * B, (k + 1) * B), .qr = rows.qr };
-        o.* = try dsparkHeads(sc, m, ly, mine, keys, st.n);
+    const N = states.len;
+    const hd = m.cfg.head_dim;
+    const H = dim(rows.q, 1);
+
+    // When multiple states share the same window width (the common case once past sliding_window),
+    // run one batched RoPE + chunked batched attention matmul instead of N serial per-state subgraphs.
+    const w0 = @min(m.cfg.sliding_window, states[0].n);
+    var uniform_w = N > 1 and m.rope_rows_kernel != null and m.kv_rows_kernel != null;
+    if (uniform_w) for (states[1..]) |st| {
+        if (@min(m.cfg.sliding_window, st.n) != w0) {
+            uniform_w = false;
+            break;
+        }
+    };
+
+    var heads_cat: A = undefined;
+    if (uniform_w) {
+        const pos_h = try m.gpa.alloc(i32, N * B);
+        defer m.gpa.free(pos_h);
+        for (states, 0..) |st, k| for (0..B) |j| {
+            pos_h[k * B + j] = @intCast(st.n + j);
+        };
+        const pos_all = try sc.ints(pos_h, &.{ci(N * B)});
+        const pj = try ropeProj(sc, m, ly, m.rope_plain.fwd, rows, pos_all);
+        const scale = try sc.f(1.0 / @sqrt(@as(f32, @floatFromInt(hd))));
+        const CHUNK: usize = 64;
+        const n_ch = (N + CHUNK - 1) / CHUNK;
+        const ch_outs = try m.gpa.alloc(A, n_ch);
+        defer m.gpa.free(ch_outs);
+        var c_idx: usize = 0;
+        var s0: usize = 0;
+        while (s0 < N) : (s0 += CHUNK) {
+            const g = @min(CHUNK, N - s0);
+            const q_sub = try sc.astype(try sc.reshape(try sc.slice(pj.q, 0, s0 * B, (s0 + g) * B), &.{ ci(g), ci(B), ci(H), ci(hd) }), .float32);
+            const kv_new = try sc.reshape(try sc.slice(pj.kv, 0, s0 * B, (s0 + g) * B), &.{ ci(g), ci(B), ci(hd) });
+            var keys_c: A = kv_new;
+            if (w0 > 0) {
+                const mk = try m.gpa.alloc(A, g);
+                defer m.gpa.free(mk);
+                for (0..g) |i| mk[i] = try states[s0 + i].ds[si].read(sc, states[s0 + i].n - w0, states[s0 + i].n);
+                const mk_all = try sc.stack(mk, 0); // [g, w0, hd]
+                keys_c = try sc.concat(&.{ mk_all, kv_new }, 1); // [g, w0 + B, hd]
+            }
+            const kf = try sc.reshape(try sc.astype(keys_c, .float32), &.{ ci(g), 1, ci(w0 + B), ci(hd) });
+            const logits = try sc.mul(try sc.matmul(q_sub, try sc.transpose(kf, &.{ 0, 1, 3, 2 })), scale); // [g, B, H, w0+B]
+            const mx = try sc.op2(mlx.mlx_maximum, try sc.max(logits, -1, true), ly.sink);
+            const p = try sc.op1(mlx.mlx_exp, try sc.sub(logits, mx));
+            const denom = try sc.add(try sc.sum(p, -1, true), try sc.op1(mlx.mlx_exp, try sc.sub(ly.sink, mx)));
+            const o = try sc.astype(try sc.div(try sc.matmul(p, kf), denom), m.act); // [g, B, H, hd]
+            ch_outs[c_idx] = try sc.reshape(o, &.{ ci(g * B), ci(H), ci(hd) });
+            c_idx += 1;
+        }
+        const o_all = if (n_ch == 1) ch_outs[0] else try sc.concat(ch_outs, 0);
+        heads_cat = try ropeTail(sc, m, o_all, m.rope_plain.inv, pos_all, 1.0);
+    } else {
+        const heads = try m.gpa.alloc(A, N);
+        defer m.gpa.free(heads);
+        for (states, heads, 0..) |st, *o, k| {
+            const window = @min(m.cfg.sliding_window, st.n);
+            const keys = try st.ds[si].read(sc, st.n - window, st.n);
+            const mine: Proj = if (N == 1) rows else .{ .q = try sc.slice(rows.q, 0, k * B, (k + 1) * B), .kv = try sc.slice(rows.kv, 0, k * B, (k + 1) * B), .qr = rows.qr };
+            o.* = try dsparkHeads(sc, m, ly, mine, keys, st.n);
+        }
+        heads_cat = if (N == 1) heads[0] else try sc.concat(heads, 0);
     }
-    const ao = try attnOutRoped(sc, m, ly, if (states.len == 1) heads[0] else try sc.concat(heads, 0));
+    const ao = try attnOutRoped(sc, m, ly, heads_cat);
     const h = try abl.ablate(sc, m, if (m.draft_shard) try tpSum(sc, m, ao) else ao);
     const pf = try hcExpandPreNorm(sc, m, x, h, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
     const y = try abl.ablate(sc, m, try moe(sc, m, li, pf.h, none));
@@ -9026,6 +9253,79 @@ pub fn finishVerify(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, keep_n: 
     const v = &st.verify.?;
     if (v.n0 + keep_n < st.n) try rollbackVerify(m, st, keep_n);
     if (v.mh.ctx != null and keep_n > 0) try commitMain(&sc, m, st, try sc.slice(v.mh, 0, 0, keep_n), v.n0);
+}
+
+/// Batched `finishVerify`: rolls back each state where `v.n0 + keep_ns[k] < st.n` and commits all kept main rows
+/// to the DSpark stage windows in a single batched `main_proj` + `wkv` pass.
+pub fn finishVerifyBatched(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, keep_ns: []const usize) !void {
+    const N = states.len;
+    if (N == 0) return;
+    if (N == 1) return finishVerify(m, gpa, states[0], keep_ns[0]);
+    defer for (states) |st| st.dropVerify();
+
+    const n0s = try gpa.alloc(usize, N);
+    defer gpa.free(n0s);
+    for (states, keep_ns, n0s) |st, kn, *n0| {
+        const v = &st.verify.?;
+        n0.* = v.n0;
+        if (v.n0 + kn < st.n) try rollbackVerify(m, st, kn);
+    }
+
+    const ds = &(m.dspark orelse return);
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+
+    var mh_parts = try gpa.alloc(A, N);
+    defer gpa.free(mh_parts);
+    var part_offs = try gpa.alloc(usize, N + 1);
+    defer gpa.free(part_offs);
+    var n_parts: usize = 0;
+    var total_kept: usize = 0;
+    for (states, keep_ns, 0..) |st, kn, k| {
+        part_offs[k] = total_kept;
+        const v = &st.verify.?;
+        if (v.mh.ctx != null and kn > 0) {
+            mh_parts[n_parts] = try sc.slice(v.mh, 0, 0, kn);
+            hold(&st.mh, try sc.slice(v.mh, 0, kn - 1, kn));
+            n_parts += 1;
+            total_kept += kn;
+        }
+    }
+    part_offs[N] = total_kept;
+    if (total_kept == 0) return;
+
+    const pos_h = try gpa.alloc(i32, total_kept);
+    defer gpa.free(pos_h);
+    for (states, keep_ns, n0s, 0..) |st, kn, n0, k| {
+        if (st.verify.?.mh.ctx == null or kn == 0) continue;
+        for (0..kn) |rr| pos_h[part_offs[k] + rr] = @intCast(n0 + rr);
+    }
+    const pos_all = try sc.ints(pos_h, &.{ci(total_kept)});
+    const mh_cat = if (n_parts == 1) mh_parts[0] else try sc.concat(mh_parts[0..n_parts], 0);
+    const main_x = try sc.rms(try ds.main_proj.apply(&sc, mh_cat), ds.main_norm, m.cfg.rms_norm_eps);
+    for (0..states[0].ds.len) |si| {
+        const st_ly = &m.layers[m.n_layers + si];
+        const kv_all = try kvRow(&sc, m, st_ly, m.rope_plain.fwd, try st_ly.wkv.apply(&sc, main_x), pos_all);
+        const kv_cast = try sc.astype(kv_all, mlx.mlx_array_dtype(states[0].ds[si].buf));
+        for (states, keep_ns, n0s, 0..) |st, kn, n0, k| {
+            if (st.verify.?.mh.ctx == null or kn == 0) continue;
+            const o = part_offs[k];
+            if (kn == 1) {
+                try st.ds[si].writeRowPreCast(kv_cast, o, n0, sc.s);
+            } else {
+                try st.ds[si].write(try sc.slice(kv_cast, 0, o, o + kn), n0, sc.s);
+            }
+        }
+    }
+    var ev: std.ArrayList(A) = .empty;
+    defer ev.deinit(gpa);
+    for (states) |st| {
+        for (st.ds) |r| try ev.append(gpa, r.buf);
+        if (st.mh.ctx != null) try ev.append(gpa, st.mh);
+    }
+    const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    try mlx.check(mlx.mlx_async_eval(vec));
 }
 
 pub fn dsparkObserve(m: *Dsv41Model, ph: DsparkPhases) void {

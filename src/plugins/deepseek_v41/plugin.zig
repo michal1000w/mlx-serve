@@ -573,12 +573,14 @@ fn forwardBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) Verdic
 }
 
 /// Joined prefill across several slots (`Caps.prefill_rows`): forwards all spans through one weight-shared pass,
-/// or falls back to running each slot solo inside this call if runtime guards decline (never returns `.unsupported`).
+/// or falls back to running each slot solo when runtime state requires it; unsupported options refuse cleanly.
 fn forwardPrefillRows(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) Verdict {
     const counts = f.rowCounts();
     const n = counts.len;
     if (n == 0 or n > max_batch or f.slots.len != n or f.positions.len != n)
         return Verdict.refuse(.failed, "deepseek_v41: joined prefill metadata mismatch");
+    if (f.want_hidden or f.ablation != null or f.media.ctx != null or f.logits == .all_rows)
+        return Verdict.refuse(.unsupported, "deepseek_v41: joined prefill requires last-row text tokens without hidden/ablation/media");
     const in = v4plugin.Ids.of(f) catch return Verdict.refuse(.failed, "deepseek_v41: joined prefill token ids unreadable");
     defer in.deinit();
     var total: usize = 0;
@@ -593,8 +595,7 @@ fn forwardPrefillRows(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) Ve
         off += cnt;
     }
 
-    const solo_only = m.mdl.pair != null or m.mdl.tp != null or m.mdl.streamed != null or m.mdl.trace != null or
-        f.ablation != null or f.media.ctx != null or f.logits == .all_rows;
+    const solo_only = m.mdl.pair != null or m.mdl.tp != null or m.mdl.streamed != null or m.mdl.trace != null or m.mdl.exact.on;
     if (solo_only) {
         const lg = prefillEachAlone(m, f, chunks[0..n]) catch return Verdict.refuse(.failed, "deepseek_v41: joined prefill solo fallback failed");
         out.logits = .{ .ctx = lg.ctx };

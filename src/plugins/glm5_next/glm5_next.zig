@@ -17,11 +17,11 @@ const MIX: c_int = (2 + HC) * HC;
 /// mlx-vlm `deepseek_v4/hyper_connection.py` `_make_hc_sinkhorn_collapse_kernel`
 /// (Copyright (c) 2026 Apple Inc., MIT): sigmoid pre/post gates and the Sinkhorn-normalized
 /// comb from one row's mixes, on simdgroup 0.
-const GATES_HEADER = kernelSource("plugins/glm5_next/kernels/gates_header.metal");
+pub const GATES_HEADER = kernelSource("plugins/glm5_next/kernels/gates_header.metal");
 
 /// The gates, then the pre-weighted collapse of the 4 streams, one row per threadgroup.
 const COLLAPSE_SOURCE = kernelSource("plugins/glm5_next/kernels/collapse.metal");
-const COLLAPSE_NORM_SOURCE = kernelSource("plugins/glm5_next/kernels/collapse_norm.metal");
+pub const COLLAPSE_NORM_SOURCE = kernelSource("plugins/glm5_next/kernels/collapse_norm.metal");
 
 var collapse_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var collapse_norm_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -556,9 +556,9 @@ pub fn withPooledKeys(s: mlx.mlx_stream, prev: mlx.mlx_array, chunk: mlx.mlx_arr
     return applyOne(s, kern, cfg, &.{ prev, chunk, ape, dims });
 }
 
-const POOLED_SLOTS_SOURCE = kernelSource("plugins/glm5_next/kernels/pooled_slots.metal");
+pub const POOLED_SLOTS_SOURCE = kernelSource("plugins/glm5_next/kernels/pooled_slots.metal");
 var pooled_slots_kernel: ?mlx.mlx_fast_metal_kernel = null;
-const POOLED_SLOTS_INPUTS = blk: {
+pub const POOLED_SLOTS_INPUTS = blk: {
     var nm: [3 + LATENT_DECODE_SLOTS][*:0]const u8 = undefined;
     nm[0] = "rows";
     nm[1] = "ape";
@@ -817,8 +817,8 @@ pub fn selectTokens(s: mlx.mlx_stream, q_idx: mlx.mlx_array, w: mlx.mlx_array, i
 /// One query's indexer scores in one dispatch: each simdgroup loads PPS pool keys in turn
 /// (`withPooledKeys`' layout) and lane h scores head h against each; the head sum is the
 /// pool's score, -FLT_MAX for a pool the query cannot see.
-const DEC_SCORE_SGS: c_int = 8;
-const DEC_SCORE_PPS: c_int = 4;
+pub const DEC_SCORE_SGS: c_int = 8;
+pub const DEC_SCORE_PPS: c_int = 4;
 const DEC_SCORE_SOURCE = kernelSource("plugins/glm5_next/kernels/dec_score.metal");
 var dec_score_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
@@ -826,7 +826,7 @@ var dec_score_kernel: ?mlx.mlx_fast_metal_kernel = null;
 /// in one threadgroup: a 4-pass 8-bit radix select finds the SEL_K-th largest score, then an
 /// ordered compaction (ties to the lower index) writes the pools chronologically.
 const TOPK_EXPAND_SOURCE = kernelSource("plugins/glm5_next/kernels/topk_expand.metal");
-const TOPK_EXPAND_HEADER = kernelSource("plugins/glm5_next/kernels/topk_expand_header.metal");
+pub const TOPK_EXPAND_HEADER = kernelSource("plugins/glm5_next/kernels/topk_expand_header.metal");
 var topk_expand_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 fn decodeKernel(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, ins: []const [*:0]const u8, src: [:0]const u8, header: [:0]const u8) !mlx.mlx_fast_metal_kernel {
@@ -1135,11 +1135,11 @@ pub fn latentAttendFolded(s: mlx.mlx_stream, q: mlx.mlx_array, keys: mlx.mlx_arr
     return out;
 }
 
-const LATENT_DECODE_SOURCE = kernelSource("plugins/glm5_next/kernels/latent_decode.metal");
+pub const LATENT_DECODE_SOURCE = kernelSource("plugins/glm5_next/kernels/latent_decode.metal");
 var latent_decode_kernel: ?mlx.mlx_fast_metal_kernel = null;
 /// Slots one `latentDecode` dispatch reads: a key buffer each, under Metal's 31 bound buffers.
 pub const LATENT_DECODE_SLOTS = 24;
-const LATENT_DECODE_INPUTS = blk: {
+pub const LATENT_DECODE_INPUTS = blk: {
     var nm: [2 + LATENT_DECODE_SLOTS][*:0]const u8 = undefined;
     nm[0] = "q";
     nm[1] = "meta";
@@ -1211,8 +1211,8 @@ pub fn latentDecode(s: mlx.mlx_stream, q_abs: mlx.mlx_array, keys: []const mlx.m
         const cfg = mlx.mlx_fast_metal_kernel_config_new();
         defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ h, @intCast(c), r }, 3, dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 128 * @divExact(h, 16), @intCast(c), 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 256 * @divExact(h, 16), @intCast(c), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", h));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "R", r));
@@ -1232,19 +1232,19 @@ pub fn latentDecode(s: mlx.mlx_stream, q_abs: mlx.mlx_array, keys: []const mlx.m
     try mlx.check(mlx.mlx_reshape(&out, o, &[_]c_int{ 1, h, n, r }, 4, s));
     return out;
 }
-const MAX_LATENT_CHUNKS = 16;
+const MAX_LATENT_CHUNKS = 32;
 
 /// Slots one batched sparse DSA dispatch handles (26/31 Metal bindings, zero shape/stride metadata buffers).
 pub const SPARSE_DECODE_SLOTS = 22;
-const DEC_SCORE_SLOTS_SOURCE = kernelSource("plugins/glm5_next/kernels/dec_score_slots.metal");
-const TOPK_EXPAND_SLOTS_SOURCE = kernelSource("plugins/glm5_next/kernels/topk_expand_slots.metal");
-const SPARSE_LATENT_DECODE_SOURCE = kernelSource("plugins/glm5_next/kernels/sparse_latent_decode.metal");
+pub const DEC_SCORE_SLOTS_SOURCE = kernelSource("plugins/glm5_next/kernels/dec_score_slots.metal");
+pub const TOPK_EXPAND_SLOTS_SOURCE = kernelSource("plugins/glm5_next/kernels/topk_expand_slots.metal");
+pub const SPARSE_LATENT_DECODE_SOURCE = kernelSource("plugins/glm5_next/kernels/sparse_latent_decode.metal");
 var dec_score_slots_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var topk_expand_slots_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var sparse_latent_decode_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var sparse_decode_slots_engaged = false;
 
-const DEC_SCORE_SLOTS_INPUTS = blk: {
+pub const DEC_SCORE_SLOTS_INPUTS = blk: {
     var nm: [3 + SPARSE_DECODE_SLOTS][*:0]const u8 = undefined;
     nm[0] = "q";
     nm[1] = "w";
@@ -1252,7 +1252,7 @@ const DEC_SCORE_SLOTS_INPUTS = blk: {
     for (0..SPARSE_DECODE_SLOTS) |i| nm[3 + i] = std.fmt.comptimePrint("cache{d}", .{i});
     break :blk nm;
 };
-const SPARSE_LATENT_INPUTS = blk: {
+pub const SPARSE_LATENT_INPUTS = blk: {
     var nm: [3 + SPARSE_DECODE_SLOTS][*:0]const u8 = undefined;
     nm[0] = "q";
     nm[1] = "sel";
@@ -1273,7 +1273,7 @@ pub fn sparseLatentDecodeSlots(s: mlx.mlx_stream, q_abs: mlx.mlx_array, q_idx: m
     const dt = mlx.mlx_array_dtype(q_abs);
     const nn: usize = @intCast(n);
     std.debug.assert(keys.len == nn and idx_caches.len == nn and positions.len == nn);
-    if (ix.heads != 32 or ix.head_dim != 128) return error.Glm5HcShape;
+    if (nn == 0 or ix.heads != 32 or ix.head_dim != 128 or @rem(h, 16) != 0 or @rem(r, 64) != 0) return error.Glm5HcShape;
 
     const sk = dec_score_slots_kernel orelse blk: {
         const iv = mlx.mlx_vector_string_new_data(&DEC_SCORE_SLOTS_INPUTS, DEC_SCORE_SLOTS_INPUTS.len);
@@ -1359,11 +1359,13 @@ pub fn sparseLatentDecodeSlots(s: mlx.mlx_stream, q_abs: mlx.mlx_array, q_idx: m
             at_ins[3 + i] = keys[j];
             if (i < c) {
                 const qpos: i32 = @intCast(positions[j]);
+                const npools = @divTrunc(qpos + 1, ix.kpool);
+                if (npools < select_k) return error.Glm5HcShape;
                 sc_meta[3 + i] = qpos;
                 tk_meta[1 + i] = qpos;
                 const ks = mlx.getShape(keys[j]);
                 at_meta[2 + i] = ks[ks.len - 2];
-                p_max = @max(p_max, @divTrunc(qpos + 1, ix.kpool));
+                p_max = @max(p_max, npools);
             }
         }
         sc_meta[1] = p_max;
@@ -1405,8 +1407,8 @@ pub fn sparseLatentDecodeSlots(s: mlx.mlx_stream, q_abs: mlx.mlx_array, q_idx: m
         const at_cfg = mlx.mlx_fast_metal_kernel_config_new();
         defer _ = mlx.mlx_fast_metal_kernel_config_free(at_cfg);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(at_cfg, &[_]c_int{ h, @intCast(c), r }, 3, dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(at_cfg, 128 * @divExact(h, 16), @intCast(c), 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(at_cfg, 128, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(at_cfg, 256 * @divExact(h, 16), @intCast(c), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(at_cfg, 256, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(at_cfg, "T", dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(at_cfg, "H", h));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(at_cfg, "R", r));
@@ -2930,7 +2932,7 @@ test "hcRowsServes: a width the kernel's pairs cannot split stays on the compose
 }
 
 test "glm5 collapseNorm matches collapse followed by rmsNorm across 64 rows" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const alloc = testing.allocator;
     var prng = std.Random.DefaultPrng.init(101);
@@ -2989,7 +2991,7 @@ test "glm5 collapseNorm matches collapse followed by rmsNorm across 64 rows" {
 }
 
 test "glm5 sparseLatentDecodeSlots matches per-slot selectTokens + sparseLatentAttention" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const alloc = testing.allocator;
     var prng = std.Random.DefaultPrng.init(202);
