@@ -13,4 +13,11 @@ for (uint e = 0; e < TOPK; ++e) {
 T total = partial[0];
 #pragma unroll
 for (uint i = 1; i < 8; ++i) total = partial[i] + total;
+if constexpr (SHARED != 0) {
+  const T gl = glog[row];
+  auto sy = 1 / (1 + metal::precise::exp(metal::abs(gl)));
+  const T sig = (gl < 0) ? sy : 1 - sy;
+  const T gated = T(float(sig) * float(sdown[p]));
+  total = T(float(total) + float(gated));
+}
 y[p] = total;

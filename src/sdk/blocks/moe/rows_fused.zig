@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
+const KernelCfgCache = @import("../../../mlx/kernel_cache.zig").KernelCfgCache;
 const mlx = @import("../../../mlx/ffi.zig");
 const gather_rows = @import("gather_rows.zig");
 const testing = std.testing;
@@ -26,6 +27,18 @@ var dn_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var qmv_gu_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var qmv_dn_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
+const TilesCfgKey = struct { max_t: usize, bm: c_int };
+const GuCfgKey = struct { routes: c_int, max_t: usize, dt: mlx.mlx_dtype, bits: u32, gs: u32, k: usize, n: usize, wk: c_int, tn: c_int, max_tm: c_int, joined: bool, clamp: bool, wts: bool, gsc: bool, usc: bool };
+const DnCfgKey = struct { routes: c_int, max_t: usize, dt: mlx.mlx_dtype, bits: u32, gs: u32, k: usize, n: usize, wk: c_int, tn: c_int, max_tm: c_int };
+const QmvGuCfgKey = struct { routes: c_int, max_t: usize, dt: mlx.mlx_dtype, bits: u32, gs: u32, k: usize, n: usize, joined: bool, clamp: bool, wts: bool, gsc: bool, usc: bool };
+const QmvDnCfgKey = struct { routes: c_int, max_t: usize, dt: mlx.mlx_dtype, bits: u32, gs: u32, k: usize, n: usize };
+
+var tiles_cfgs = KernelCfgCache(TilesCfgKey, 1, 16){};
+var gu_cfgs = KernelCfgCache(GuCfgKey, 1, 16){};
+var dn_cfgs = KernelCfgCache(DnCfgKey, 1, 16){};
+var qmv_gu_cfgs = KernelCfgCache(QmvGuCfgKey, 1, 16){};
+var qmv_dn_cfgs = KernelCfgCache(QmvDnCfgKey, 1, 16){};
+
 pub const Bank = struct {
     w: mlx.mlx_array,
     s: mlx.mlx_array,
@@ -33,6 +46,11 @@ pub const Bank = struct {
     bits: u32,
     gs: u32,
     expert_scale: mlx.mlx_array = .{ .ctx = null },
+    /// Optional 1-expert views bound to Metal in place of the full bank so MLX's command-buffer billing
+    /// does not force a commit per MoE layer (`moe_affine4.bindViews`).
+    v_w: mlx.mlx_array = .{ .ctx = null },
+    v_s: mlx.mlx_array = .{ .ctx = null },
+    v_b: mlx.mlx_array = .{ .ctx = null },
 };
 
 pub const Tiles = struct {
@@ -86,14 +104,19 @@ pub fn buildTiles(s: mlx.mlx_stream, eid: mlx.mlx_array, experts: usize, bm: c_i
     const params_h = [_]i32{ @intCast(routes), @intCast(experts), @intCast(max_t) };
     const params = mlx.mlx_array_new_data(&params_h, &[_]c_int{3}, 1, .int32);
     defer _ = mlx.mlx_array_free(params);
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{@intCast(max_t * 4)}, 1, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{1}, 1, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 256, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM", bm));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "MAXE", @intCast(MAX_EXPERTS)));
+    const tkey = TilesCfgKey{ .max_t = max_t, .bm = bm };
+    const cfg = if (tiles_cfgs.get(tkey)) |hit| hit[0] else blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{@intCast(max_t * 4)}, 1, .uint32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{1}, 1, .uint32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "BM", bm));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "MAXE", @intCast(MAX_EXPERTS)));
+        tiles_cfgs.put(tkey, .{c});
+        break :blk c;
+    };
     const values = [_]mlx.mlx_array{ eid, params };
     const iv = mlx.mlx_vector_array_new_data(&values, values.len);
     defer _ = mlx.mlx_vector_array_free(iv);
@@ -168,30 +191,66 @@ pub fn fusedGateUp(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, xr
     defer _ = mlx.mlx_array_free(us_f);
     if (has_us) try mlx.check(mlx.mlx_astype(&us_f, up.expert_scale, .float32, s)) else _ = mlx.mlx_array_set(&us_f, lim_arr);
 
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const tg_x: c_int = 32 * opts.wk;
     const max_tm: c_int = @divExact(t.bm, 8);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ routes, @intCast(n) }, 2, dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(t.max_tiles * @as(usize, @intCast(tg_x))), @intCast(n / bn), 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg_x, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
-    inline for (.{
-        .{ "BITS", @as(c_int, @intCast(gate.bits)) },
-        .{ "GS", @as(c_int, @intCast(gate.gs)) },
-        .{ "K", @as(c_int, @intCast(k)) },
-        .{ "N", @as(c_int, @intCast(n)) },
-        .{ "WK", opts.wk },
-        .{ "TN", opts.tn },
-        .{ "MAX_TM", max_tm },
-        .{ "JOINED", @as(c_int, @intFromBool(opts.joined)) },
-        .{ "HAS_CLAMP", @as(c_int, @intFromBool(opts.clamp_limit > 0)) },
-        .{ "HAS_WTS", @as(c_int, @intFromBool(has_wts)) },
-        .{ "HAS_GSCALE", @as(c_int, @intFromBool(has_gs)) },
-        .{ "HAS_USCALE", @as(c_int, @intFromBool(has_us)) },
-    }) |kv| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
+    const gkey = GuCfgKey{
+        .routes = routes,
+        .max_t = t.max_tiles,
+        .dt = dt,
+        .bits = gate.bits,
+        .gs = gate.gs,
+        .k = k,
+        .n = n,
+        .wk = opts.wk,
+        .tn = opts.tn,
+        .max_tm = max_tm,
+        .joined = opts.joined,
+        .clamp = opts.clamp_limit > 0,
+        .wts = has_wts,
+        .gsc = has_gs,
+        .usc = has_us,
+    };
+    const cfg = if (gu_cfgs.get(gkey)) |hit| hit[0] else blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ routes, @intCast(n) }, 2, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @intCast(t.max_tiles * @as(usize, @intCast(tg_x))), @intCast(n / bn), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, tg_x, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
+        inline for (.{
+            .{ "BITS", @as(c_int, @intCast(gate.bits)) },
+            .{ "GS", @as(c_int, @intCast(gate.gs)) },
+            .{ "K", @as(c_int, @intCast(k)) },
+            .{ "N", @as(c_int, @intCast(n)) },
+            .{ "WK", opts.wk },
+            .{ "TN", opts.tn },
+            .{ "MAX_TM", max_tm },
+            .{ "JOINED", @as(c_int, @intFromBool(opts.joined)) },
+            .{ "HAS_CLAMP", @as(c_int, @intFromBool(opts.clamp_limit > 0)) },
+            .{ "HAS_WTS", @as(c_int, @intFromBool(has_wts)) },
+            .{ "HAS_GSCALE", @as(c_int, @intFromBool(has_gs)) },
+            .{ "HAS_USCALE", @as(c_int, @intFromBool(has_us)) },
+        }) |kv| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, kv[0], kv[1]));
+        gu_cfgs.put(gkey, .{c});
+        break :blk c;
+    };
 
-    const values = [_]mlx.mlx_array{ x, gate.w, gate.s, gate.b, up.w, up.s, up.b, xrow, t.tiles, t.count, wts_f, gs_f, us_f, lim_arr };
+    const values = [_]mlx.mlx_array{
+        x,
+        if (gate.v_w.ctx != null) gate.v_w else gate.w,
+        if (gate.v_s.ctx != null) gate.v_s else gate.s,
+        if (gate.v_b.ctx != null) gate.v_b else gate.b,
+        if (up.v_w.ctx != null) up.v_w else up.w,
+        if (up.v_s.ctx != null) up.v_s else up.s,
+        if (up.v_b.ctx != null) up.v_b else up.b,
+        xrow,
+        t.tiles,
+        t.count,
+        wts_f,
+        gs_f,
+        us_f,
+        lim_arr,
+    };
     const iv = mlx.mlx_vector_array_new_data(&values, values.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
@@ -229,25 +288,37 @@ pub fn fusedDown(s: mlx.mlx_stream, x: mlx.mlx_array, down: Bank, t: Tiles, wk: 
         DN_SOURCE,
         HEADER_SOURCE,
     );
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const tg_x: c_int = 32 * wk;
     const max_tm: c_int = @divExact(t.bm, 8);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ routes, @intCast(n) }, 2, dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(t.max_tiles * @as(usize, @intCast(tg_x))), @intCast(n / bn), 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg_x, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
-    inline for (.{
-        .{ "BITS", @as(c_int, @intCast(down.bits)) },
-        .{ "GS", @as(c_int, @intCast(down.gs)) },
-        .{ "K", @as(c_int, @intCast(k)) },
-        .{ "N", @as(c_int, @intCast(n)) },
-        .{ "WK", wk },
-        .{ "TN", tn },
-        .{ "MAX_TM", max_tm },
-    }) |kv| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
+    const dkey = DnCfgKey{ .routes = routes, .max_t = t.max_tiles, .dt = dt, .bits = down.bits, .gs = down.gs, .k = k, .n = n, .wk = wk, .tn = tn, .max_tm = max_tm };
+    const cfg = if (dn_cfgs.get(dkey)) |hit| hit[0] else blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ routes, @intCast(n) }, 2, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @intCast(t.max_tiles * @as(usize, @intCast(tg_x))), @intCast(n / bn), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, tg_x, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
+        inline for (.{
+            .{ "BITS", @as(c_int, @intCast(down.bits)) },
+            .{ "GS", @as(c_int, @intCast(down.gs)) },
+            .{ "K", @as(c_int, @intCast(k)) },
+            .{ "N", @as(c_int, @intCast(n)) },
+            .{ "WK", wk },
+            .{ "TN", tn },
+            .{ "MAX_TM", max_tm },
+        }) |kv| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, kv[0], kv[1]));
+        dn_cfgs.put(dkey, .{c});
+        break :blk c;
+    };
 
-    const values = [_]mlx.mlx_array{ x, down.w, down.s, down.b, t.tiles, t.count };
+    const values = [_]mlx.mlx_array{
+        x,
+        if (down.v_w.ctx != null) down.v_w else down.w,
+        if (down.v_s.ctx != null) down.v_s else down.s,
+        if (down.v_b.ctx != null) down.v_b else down.b,
+        t.tiles,
+        t.count,
+    };
     const iv = mlx.mlx_vector_array_new_data(&values, values.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
@@ -307,25 +378,58 @@ pub fn qmvGateUp(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, xrow
     defer _ = mlx.mlx_array_free(us_f);
     if (has_us) try mlx.check(mlx.mlx_astype(&us_f, up.expert_scale, .float32, s)) else _ = mlx.mlx_array_set(&us_f, lim_arr);
 
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ routes, @intCast(n) }, 2, dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(t.max_tiles * 128), @intCast(n / 16), 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
-    inline for (.{
-        .{ "BITS", @as(c_int, @intCast(gate.bits)) },
-        .{ "GS", @as(c_int, @intCast(gate.gs)) },
-        .{ "K", @as(c_int, @intCast(k)) },
-        .{ "N", @as(c_int, @intCast(n)) },
-        .{ "JOINED", @as(c_int, @intFromBool(opts.joined)) },
-        .{ "HAS_CLAMP", @as(c_int, @intFromBool(opts.clamp_limit > 0)) },
-        .{ "HAS_WTS", @as(c_int, @intFromBool(has_wts)) },
-        .{ "HAS_GSCALE", @as(c_int, @intFromBool(has_gs)) },
-        .{ "HAS_USCALE", @as(c_int, @intFromBool(has_us)) },
-    }) |kv| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
+    const qgkey = QmvGuCfgKey{
+        .routes = routes,
+        .max_t = t.max_tiles,
+        .dt = dt,
+        .bits = gate.bits,
+        .gs = gate.gs,
+        .k = k,
+        .n = n,
+        .joined = opts.joined,
+        .clamp = opts.clamp_limit > 0,
+        .wts = has_wts,
+        .gsc = has_gs,
+        .usc = has_us,
+    };
+    const cfg = if (qmv_gu_cfgs.get(qgkey)) |hit| hit[0] else blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ routes, @intCast(n) }, 2, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @intCast(t.max_tiles * 128), @intCast(n / 16), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
+        inline for (.{
+            .{ "BITS", @as(c_int, @intCast(gate.bits)) },
+            .{ "GS", @as(c_int, @intCast(gate.gs)) },
+            .{ "K", @as(c_int, @intCast(k)) },
+            .{ "N", @as(c_int, @intCast(n)) },
+            .{ "JOINED", @as(c_int, @intFromBool(opts.joined)) },
+            .{ "HAS_CLAMP", @as(c_int, @intFromBool(opts.clamp_limit > 0)) },
+            .{ "HAS_WTS", @as(c_int, @intFromBool(has_wts)) },
+            .{ "HAS_GSCALE", @as(c_int, @intFromBool(has_gs)) },
+            .{ "HAS_USCALE", @as(c_int, @intFromBool(has_us)) },
+        }) |kv| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, kv[0], kv[1]));
+        qmv_gu_cfgs.put(qgkey, .{c});
+        break :blk c;
+    };
 
-    const values = [_]mlx.mlx_array{ x, gate.w, gate.s, gate.b, up.w, up.s, up.b, xrow, t.tiles, t.count, wts_f, gs_f, us_f, lim_arr };
+    const values = [_]mlx.mlx_array{
+        x,
+        if (gate.v_w.ctx != null) gate.v_w else gate.w,
+        if (gate.v_s.ctx != null) gate.v_s else gate.s,
+        if (gate.v_b.ctx != null) gate.v_b else gate.b,
+        if (up.v_w.ctx != null) up.v_w else up.w,
+        if (up.v_s.ctx != null) up.v_s else up.s,
+        if (up.v_b.ctx != null) up.v_b else up.b,
+        xrow,
+        t.tiles,
+        t.count,
+        wts_f,
+        gs_f,
+        us_f,
+        lim_arr,
+    };
     const iv = mlx.mlx_vector_array_new_data(&values, values.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
@@ -361,20 +465,32 @@ pub fn qmvDown(s: mlx.mlx_stream, x: mlx.mlx_array, down: Bank, t: Tiles) !?mlx.
         QMV_DN_SOURCE,
         HEADER_SOURCE,
     );
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ routes, @intCast(n) }, 2, dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(t.max_tiles * 128), @intCast(n / 16), 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
-    inline for (.{
-        .{ "BITS", @as(c_int, @intCast(down.bits)) },
-        .{ "GS", @as(c_int, @intCast(down.gs)) },
-        .{ "K", @as(c_int, @intCast(k)) },
-        .{ "N", @as(c_int, @intCast(n)) },
-    }) |kv| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
+    const qdkey = QmvDnCfgKey{ .routes = routes, .max_t = t.max_tiles, .dt = dt, .bits = down.bits, .gs = down.gs, .k = k, .n = n };
+    const cfg = if (qmv_dn_cfgs.get(qdkey)) |hit| hit[0] else blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ routes, @intCast(n) }, 2, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @intCast(t.max_tiles * 128), @intCast(n / 16), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
+        inline for (.{
+            .{ "BITS", @as(c_int, @intCast(down.bits)) },
+            .{ "GS", @as(c_int, @intCast(down.gs)) },
+            .{ "K", @as(c_int, @intCast(k)) },
+            .{ "N", @as(c_int, @intCast(n)) },
+        }) |kv| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, kv[0], kv[1]));
+        qmv_dn_cfgs.put(qdkey, .{c});
+        break :blk c;
+    };
 
-    const values = [_]mlx.mlx_array{ x, down.w, down.s, down.b, t.tiles, t.count };
+    const values = [_]mlx.mlx_array{
+        x,
+        if (down.v_w.ctx != null) down.v_w else down.w,
+        if (down.v_s.ctx != null) down.v_s else down.s,
+        if (down.v_b.ctx != null) down.v_b else down.b,
+        t.tiles,
+        t.count,
+    };
     const iv = mlx.mlx_vector_array_new_data(&values, values.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();

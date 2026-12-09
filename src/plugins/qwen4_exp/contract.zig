@@ -8,6 +8,8 @@ const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const kc = @import("../../sdk/testing/kernel_contract/root.zig");
 const pooled = @import("qsa/pooled.zig");
+const group_kv_qsa = @import("group_kv_qsa.zig");
+const QSA_RING_ROWS = @import("qsa/history.zig").QSA_RING_ROWS;
 const ple_gpu = @import("ple_gpu.zig");
 const qwen4 = @import("qwen4_exp.zig");
 const Trunk = @import("trunk.zig").Trunk;
@@ -400,6 +402,211 @@ fn depth(shape: Shape) usize {
     return shape.k + D;
 }
 
+const batched_pool_rope_launch: metal.Launch = .{
+    .name = "msv_qsa_batched_pool_rope",
+    .inputs = &.{ "ring_buf", "pooled_prev", "init_len", "params", "norm_w", "cosv", "sinv", "eps", "inv_r" },
+    .outputs = &.{"out"},
+    .source = group_kv_qsa.QSA_BATCHED_POOL_ROPE_SOURCE,
+    .tg_bytes = 0,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+/// rows = batch N, n = D (128), k = ratio R.
+const BatchedPoolRope = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch = &batched_pool_rope_launch,
+    dt: mlx.mlx_dtype = .bfloat16,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    ring: []f64 = &.{},
+    prev: []f64 = &.{},
+    init_lens: []i32 = &.{},
+    w: []f64 = &.{},
+    cos: []f64 = &.{},
+    sin: []f64 = &.{},
+    ring_pos: c_int = 1,
+    group_ticks: c_int = 1,
+    args: [9]mlx.mlx_array = undefined,
+
+    fn init(a: std.mem.Allocator, dt: mlx.mlx_dtype) BatchedPoolRope {
+        return .{ .rig = metal.Rig.init(a), .dt = dt, .arena = .init(a) };
+    }
+
+    pub fn deinit(self: *BatchedPoolRope) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    pub fn geometry(self: *const BatchedPoolRope, shape: Shape) ?metal.Geometry {
+        if (shape.n != D or shape.k < 1 or shape.k > 8 or shape.rows < 1) return null;
+        const n: c_int = @intCast(shape.rows);
+        var g = metal.Geometry{ .grid = .{ 32, n, 1 }, .tg = .{ 32, 1, 1 } };
+        g.out(&.{ n, 1, D }, self.dt);
+        g.dtype("T", self.dt);
+        g.int("R", shape.k);
+        g.int("RING_ROWS", QSA_RING_ROWS);
+        g.int("RD", RD);
+        g.int("HALF", HALF);
+        return g;
+    }
+
+    pub fn prepare(self: *BatchedPoolRope, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        const n = shape.rows;
+        const r = shape.k;
+        const rr: usize = @intCast(QSA_RING_ROWS);
+        self.ring_pos = 1; // exercises circular wrap-around (ring_pos=1 with R=4 reads slots 30, 31, 0, 1)
+        self.group_ticks = 1;
+        self.ring = try a.alloc(f64, n * rr * D);
+        self.prev = try a.alloc(f64, n * D);
+        self.init_lens = try a.alloc(i32, n);
+        self.w = try a.alloc(f64, D);
+        self.cos = try a.alloc(f64, n * RD);
+        self.sin = try a.alloc(f64, n * RD);
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const elem: spec.Elem = if (self.dt == .float16) .f16 else .bf16;
+        for (self.ring) |*v| v.* = spec.roundTo(elem, (rng.float(f64) * 2 - 1) * std.math.pow(f64, 10, rng.float(f64) * 1.5 - 1));
+        for (self.prev) |*v| v.* = spec.roundTo(elem, rng.float(f64) * 2 - 1);
+        for (self.w) |*v| v.* = spec.roundTo(elem, 0.25 + 1.5 * rng.float(f64));
+        for (self.cos, self.sin) |*c, *s| {
+            const t = rng.float(f64) * 2 * std.math.pi;
+            c.* = spec.roundTo(elem, @cos(t));
+            s.* = spec.roundTo(elem, @sin(t));
+        }
+        // Mix completing and non-completing slots (slot 0 always completes).
+        for (self.init_lens, 0..) |*il, b| {
+            const rem: i32 = if (b == 0) @intCast(r - 1) else @intCast((b + r - 1) % r);
+            il.* = 16 + rem - self.group_ticks;
+        }
+        switch (fill) {
+            .random => {},
+            .nonfinite => {
+                // Plant NaN/+Inf/-Inf in slot 0 (completing) and slot 1 (non-completing or completing).
+                const last: usize = @intCast(self.ring_pos);
+                self.ring[(0 * rr + last) * D + 3] = std.math.nan(f64);
+                self.ring[(0 * rr + last) * D + 17] = std.math.inf(f64);
+                self.ring[(0 * rr + last) * D + 33] = -std.math.inf(f64);
+                if (n > 1) self.prev[1 * D + 5] = std.math.nan(f64);
+            },
+            .stress => {
+                for (self.init_lens) |*il| il.* = 16 + @as(i32, @intCast(r - 1)) - self.group_ticks;
+                for (self.ring) |*v| v.* = @floatFromInt(rng.intRangeAtMost(i32, 64, 255));
+                @memset(self.w, 1);
+                @memset(self.cos, 1);
+                @memset(self.sin, 0);
+            },
+        }
+        self.rig.reset();
+        const nc: c_int = @intCast(n);
+        const init_f = try a.alloc(f64, n);
+        for (init_f, self.init_lens) |*o, il| o.* = @floatFromInt(il);
+        const params_f = [_]f64{ @floatFromInt(self.ring_pos), @floatFromInt(self.group_ticks) };
+        self.args = .{
+            try self.rig.input(self.dt, &.{ nc, QSA_RING_ROWS, D }, self.ring),
+            try self.rig.input(self.dt, &.{ nc, 1, D }, self.prev),
+            try self.rig.input(.int32, &.{nc}, init_f),
+            try self.rig.input(.int32, &.{2}, &params_f),
+            try self.rig.input(self.dt, &.{D}, self.w),
+            try self.rig.input(self.dt, &.{ nc, RD }, self.cos),
+            try self.rig.input(self.dt, &.{ nc, RD }, self.sin),
+            try self.rig.scalar(EPS),
+            try self.rig.scalar(1.0 / @as(f32, @floatFromInt(r))),
+        };
+        return true;
+    }
+
+    pub fn run(self: *BatchedPoolRope) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn wrapper(self: *BatchedPoolRope) ![]const u8 {
+        const out = (try group_kv_qsa.qsaBatchedPoolRope(
+            self.rig.stream(),
+            self.args[0],
+            self.args[1],
+            self.args[2],
+            self.args[4],
+            self.args[5],
+            self.args[6],
+            self.ring_pos,
+            self.group_ticks,
+            @intCast(self.shape.k),
+            RD,
+            EPS,
+        )) orelse return error.WrapperDeclined;
+        defer _ = mlx.mlx_array_free(out);
+        return self.rig.bytesOf(&.{out});
+    }
+
+    pub fn count(self: *const BatchedPoolRope) usize {
+        return self.shape.rows * D;
+    }
+
+    fn evalRow(self: *const BatchedPoolRope, b: usize, acc: ?spec.Accum, order: spec.Order, out: []f64, mag: ?[]f64) void {
+        const r = self.shape.k;
+        const rr: usize = @intCast(QSA_RING_ROWS);
+        const h = self.init_lens[b] + self.group_ticks;
+        if (@mod(h + 1, @as(i32, @intCast(r))) != 0) {
+            @memcpy(out, self.prev[b * D ..][0..D]);
+            if (mag) |m| for (m, out) |*dst, v| {
+                dst.* = @abs(v);
+            };
+            return;
+        }
+        const inv_r = 1.0 / @as(f64, @floatFromInt(r));
+        var pooled_v: [D]f64 = undefined;
+        var sq: [D]f64 = undefined;
+        var terms: [8]f64 = undefined;
+        const elem: spec.Elem = if (self.dt == .float16) .f16 else .bf16;
+        for (0..D) |d| {
+            for (0..r) |ri| {
+                const slot: usize = @intCast(@mod(self.ring_pos + QSA_RING_ROWS - (@as(c_int, @intCast(r)) - 1 - @as(c_int, @intCast(ri))), QSA_RING_ROWS));
+                terms[ri] = self.ring[(b * rr + slot) * D + d];
+            }
+            const s = if (acc) |ac| spec.sumIn(ac, order, terms[0..r]) else blk: {
+                var sum: f64 = 0;
+                for (terms[0..r]) |x| sum += x;
+                break :blk sum;
+            };
+            pooled_v[d] = spec.roundTo(elem, s * inv_r);
+            sq[d] = pooled_v[d] * pooled_v[d];
+        }
+        const sumsq = if (acc) |ac| spec.sumIn(ac, order, &sq) else blk: {
+            var sum: f64 = 0;
+            for (sq) |x| sum += x;
+            break :blk sum;
+        };
+        const inv = 1.0 / @sqrt(sumsq / @as(f64, D) + @as(f64, EPS));
+        var normed: [D]f64 = undefined;
+        for (0..D) |d| normed[d] = spec.roundTo(.bf16, self.w[d] * spec.roundTo(.bf16, pooled_v[d] * inv));
+        for (0..D) |d| {
+            if (d < RD) {
+                const rot = if (d < HALF) -normed[d + HALF] else normed[d - HALF];
+                const pa = spec.roundTo(.bf16, normed[d] * self.cos[b * RD + d]);
+                const pb = spec.roundTo(.bf16, rot * self.sin[b * RD + d]);
+                out[d] = pa + pb;
+                if (mag) |m| m[d] = @abs(pa) + @abs(pb);
+            } else {
+                out[d] = normed[d];
+                if (mag) |m| m[d] = @abs(normed[d]);
+            }
+        }
+    }
+
+    pub fn reference(self: *const BatchedPoolRope, want: []f64, mag: []f64) !void {
+        for (0..self.shape.rows) |b| self.evalRow(b, null, .sequential, want[b * D ..][0..D], mag[b * D ..][0..D]);
+    }
+
+    pub fn simulate(self: *const BatchedPoolRope, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        for (0..self.shape.rows) |b| self.evalRow(b, acc, order, out[b * D ..][0..D], null);
+    }
+};
+
 pub fn register(set: *kc.Set) !void {
     try set.add(PoolRope, .init(set.a), .{
         .name = "qsa_pool_rope bf16 (mean, rms norm, partial rope)",
@@ -413,6 +620,26 @@ pub fn register(set: *kc.Set) !void {
         .replaces = "astype f32 -> mean -> astype bf16 -> fast::rms_norm -> rope (multiply, multiply, add)",
         // Decode (one block), a verify step crossing blocks, a 2048-token prefill chunk; ratio 4 on Flash Next.
         .served = &.{ .{ .rows = 1, .n = D, .k = 4 }, .{ .rows = 4, .n = D, .k = 4 }, .{ .rows = 512, .n = D, .k = 4 } },
+        .sums = .{ .f16 = 32, .bf16 = 0, .why = "positive squares: a bf16 sum stays near the output's rounding" },
+    }, null);
+    try set.add(BatchedPoolRope, .init(set.a, .bfloat16), .{
+        .name = "qsa_batched_pool_rope bf16 (circular ring mean, rms norm, partial rope)",
+        .accum = .f32,
+        .depth = depth,
+        .ops = 6,
+        .mids = 4,
+        .out = .bf16,
+        .served = &.{ .{ .rows = 4, .n = D, .k = 4 }, .{ .rows = 16, .n = D, .k = 4 } },
+        .sums = .{ .f16 = 32, .bf16 = 0, .why = "positive squares: a bf16 sum stays near the output's rounding" },
+    }, null);
+    try set.add(BatchedPoolRope, .init(set.a, .float16), .{
+        .name = "qsa_batched_pool_rope f16 (circular ring mean, rms norm, partial rope)",
+        .accum = .f32,
+        .depth = depth,
+        .ops = 6,
+        .mids = 4,
+        .out = .f16,
+        .served = &.{.{ .rows = 4, .n = D, .k = 4 }},
         .sums = .{ .f16 = 32, .bf16 = 0, .why = "positive squares: a bf16 sum stays near the output's rounding" },
     }, null);
     try set.add(PleGather, .init(set.a), .{
@@ -450,7 +677,7 @@ test "kernel contract qwen4_exp: each declared launch is the shipped wrapper's, 
     var set = kc.Set.init(a);
     defer set.deinit();
     try register(&set);
-    inline for (.{ PoolRope, PleGather, PleGather }, 0..) |T, i| {
+    inline for (.{ PoolRope, BatchedPoolRope, BatchedPoolRope, PleGather, PleGather }, 0..) |T, i| {
         const k = set.kernels.items[i];
         const p: *T = @ptrCast(@alignCast(k.ctx));
         for (k.spec.served) |shape| {

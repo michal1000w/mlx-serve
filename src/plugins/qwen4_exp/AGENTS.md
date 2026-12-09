@@ -58,7 +58,11 @@ attention past `indexer_budget`, an in-checkpoint MTP layer, a Qwen3-VL tower. P
 - PLE read path is calibrated on the inference thread before and after warming, median of 5 (`calibrateArm`); a cold
   32 GB mmap is a serial SSD fault (`PrefetchPool`, `startWarm`); `--ple-gpu` gates the no-copy wrap BEFORE wrapping.
 - Residual stream is bf16; the f32 fixture is the MATH oracle (`MLX_SERVE_DIAG=qwen4-stream-f32`); `qwen4 fixture bf16` pins
-  streams at 0.999. GDN state + gate in f32 (`MLX_SERVE_GDN_STATE_F32=0` = bf16), its own SSD namespace.
+  streams at 0.999. GDN state + gate in f32 (`MLX_SERVE_GDN_STATE_F32=0` = bf16, `MLX_SERVE_GDN_STATE_FP16=1` = fp16 state
+  with f32 gate under its own `"gdn-f16-state-v1"` SSD namespace).
+- Persistent batched KV+QSA (`group_kv_qsa.zig`, `N >= 4` within QSA dense budget): live match runs BEFORE `eligible()` (per-slot
+  buffers stay frozen at `init_len` until flush), per-tick QSA updates stage until `mlx_async_eval` succeeds, and `flushMember`
+  evaluates flushed KV+QSA so prefix-cache snapshots never pin N-slot buffers.
 - Tiny MoE oracles tie everywhere: fixtures dump the reference's own margins; `Qwen4Ties` acquits by those.
 - MTP head state is a `Qwen4MtpState` swapped onto the module (`qwen4MtpActivate` before EVERY head touch); the head
   projects only the consumed row; its rounds stay solo (`mtpRoundsStaySolo`).

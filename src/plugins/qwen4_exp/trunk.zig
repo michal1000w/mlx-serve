@@ -14,6 +14,7 @@ const KVCache = @import("../../engines/mlx/kv/cache.zig").KVCache;
 const ForwardCtx = @import("../../engines/mlx/forward_ctx.zig").ForwardCtx;
 const MoeLayerWeights = @import("../../engines/mlx/layer_weights.zig").MoeLayerWeights;
 const PersistentSsmGroup = @import("../../engines/mlx/ssm/group.zig").PersistentSsmGroup;
+const GroupKvQsaState = @import("group_kv_qsa.zig").GroupKvQsaState;
 const VerifyLaps = @import("../../engines/mlx/batched/row_axis_verify.zig").VerifyLaps;
 const HcWeights = @import("weights.zig").HcWeights;
 const QsaPooledRope = @import("qsa/pooled.zig").QsaPooledRope;
@@ -94,6 +95,7 @@ pub const Trunk = struct {
     /// Decode-only int8/nvfp4 copies of dense attention projections, by the weight's pointer (null = ineligible).
     attn_dq: std.AutoHashMapUnmanaged(usize, ?AttnDqCopy) = .empty,
     qk_angle_cache: [2]QkAngleSlot = .{ .{}, .{} },
+    batch_qk_angles: struct { gen: u64 = 0, rd: c_int = 0, batch: c_int = 0, arr: mlx.mlx_array = .{ .ctx = null } } = .{},
     /// The round-cost tracer's per-forward arm bits.
     cost_trace_active: bool = false,
     cost_attention: u8 = 0,
@@ -105,6 +107,7 @@ pub const Trunk = struct {
     decode_async_ladder: u32 = 0,
     decode_async_ladder_qwen4: u32 = @import("forward.zig").QWEN4_DECODE_ASYNC_LADDER_DEFAULT,
     ssm_group: PersistentSsmGroup = .{},
+    group_kv_qsa: GroupKvQsaState = .{},
     /// Test seams (no env): `false` runs the per-tick merge/split and the per-slot KV append.
     persistent_group_state_override: ?bool = null,
     batched_kv_append_override: ?bool = null,
@@ -235,6 +238,7 @@ pub const Trunk = struct {
     pub const mtpProjectionRows = @import("trunk/linear.zig").mtpProjectionRows;
     pub const verifyFeatureEnabled = @import("trunk/linear.zig").verifyFeatureEnabled;
     pub const rowGroupServes = @import("trunk/linear.zig").rowGroupServes;
+    pub const rowGroupServesBatch = @import("trunk/linear.zig").rowGroupServesBatch;
     pub const attnProj = @import("trunk/linear.zig").attnProj;
     pub const attnDqFor = @import("trunk/linear.zig").attnDqFor;
     pub const rmsNorm = @import("trunk/linear.zig").rmsNorm;
@@ -380,6 +384,10 @@ pub const Trunk = struct {
         self.compileQwen4Hc();
     }
 
+    pub fn flushGroupKvQsaFor(self: *Trunk, ctx: *ForwardCtx) void {
+        self.group_kv_qsa.flushForCtxOrDrain(self, ctx);
+    }
+
     pub fn deinit(self: *Trunk) void {
         if (self.verify_joined_logits.ctx != null) _ = mlx.mlx_array_free(self.verify_joined_logits);
         lane_qmm.release(@intFromPtr(self));
@@ -408,6 +416,8 @@ pub const Trunk = struct {
         for (&self.qk_angle_cache) |*slot| {
             if (slot.arr.ctx != null) _ = mlx.mlx_array_free(slot.arr);
         }
+        if (self.batch_qk_angles.arr.ctx != null) _ = mlx.mlx_array_free(self.batch_qk_angles.arr);
+        self.group_kv_qsa.deinit();
         self.ssm_group.deinit();
         self.allocator.free(self.moe_layers);
         if (self.qwen4_mtp) |*m| {

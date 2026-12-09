@@ -204,6 +204,11 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
         log.err("[scheduler] finish suppressed: the last forward failed ({s}) but produced a \"{s}\" — failing this request rather than answering 200 with what Metal never wrote\n", .{ name, reason });
     }
     if (slot.completion_tokens <= 2 and !slot.warm) logShortGen(slot, reason);
+    // Flush any live batched group KV/QSA state back into this slot's cache/entries before commit.
+    if (slot.model.transformer) |xfm| if (xfm.qwen4Trunk()) |t| {
+        if (slot.legacy_gen) |*g| t.flushGroupKvQsaFor(&g.ctx);
+        t.flushGroupKvQsaFor(&slot.ctx);
+    };
     commitSlotIfApplicable(sch, slot);
     releasePluginSlot(slot);
     publishHotCacheResidency(sch);

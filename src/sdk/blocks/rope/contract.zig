@@ -41,6 +41,18 @@ fn launch256(comptime m: u32) metal.Launch {
     };
 }
 
+fn launch256Batched(comptime m: u32) metal.Launch {
+    return .{
+        .name = "mlxserve_qk_norm_rope_256_batched",
+        .inputs = &.{ "q", "k", "qw", "kw", "angles", "eps" },
+        .outputs = &.{ "oq", "ok" },
+        .source = qk.QK_NORM_ROPE_256_BATCHED_SOURCE,
+        .tg_bytes = 132 + 512,
+        .m1 = m,
+        .m2 = m,
+    };
+}
+
 const EPS: f32 = 1e-6;
 const BASE: f32 = 10000;
 /// The decode position the random fills rotate at (gate 4's fill sits at 0, where the rotation is the identity).
@@ -50,6 +62,7 @@ const OFFSET: c_int = 4093;
 /// are the positions S; the head counts are fixed.
 const Config = struct {
     wide: bool,
+    batched: bool = false,
     dt: mlx.mlx_dtype = .bfloat16,
     hq: usize = 0,
     hk: usize,
@@ -112,6 +125,18 @@ const QkRope = struct {
             g.int("HQ", hq);
             g.int("RD", c.rd);
             g.int("SCALED", @intFromBool(c.scaled));
+            return g;
+        }
+        if (c.batched) {
+            if (s < 1) return null;
+            var g = metal.Geometry{ .grid = .{ (hq + hk) * 64, s, 1 }, .tg = .{ 64, 1, 1 } };
+            g.out(&.{ s, hq, 1, 256 }, c.dt);
+            g.out(&.{ s, hk, 1, 256 }, c.dt);
+            g.dtype("T", c.dt);
+            g.int("HQ", hq);
+            g.int("HK", hk);
+            g.int("RD", c.rd);
+            g.flag("NORM", c.norm);
             return g;
         }
         if (s < 1 or s > 32) return null;
@@ -191,6 +216,14 @@ const QkRope = struct {
             return;
         }
         const s: c_int = @intCast(d[3]);
+        if (c.batched) {
+            const q = try rig.input(dt, &.{ s, 1, @intCast(d[0]), n }, self.q);
+            const k = try rig.input(dt, &.{ s, 1, @intCast(d[1]), n }, self.k);
+            const qw = if (c.norm) try rig.input(dt, &.{n}, self.qw) else q;
+            const kw = if (c.norm) try rig.input(dt, &.{n}, self.kw) else k;
+            self.args[0..6].* = .{ q, k, qw, kw, ang, eps };
+            return;
+        }
         const q = try rig.input(dt, &.{ 1, s, @intCast(d[0]), n }, self.q);
         const k = try rig.input(dt, &.{ 1, s, @intCast(d[1]), n }, self.k);
         const v = if (d[2] > 0) try rig.input(dt, &.{ 1, s, @intCast(d[2]), n }, self.v) else k;
@@ -201,7 +234,7 @@ const QkRope = struct {
     }
 
     fn nargs(self: *const QkRope) usize {
-        return if (self.cfg.wide) 8 else 7;
+        return if (self.cfg.batched) 6 else if (self.cfg.wide) 8 else 7;
     }
 
     pub fn run(self: *QkRope) !void {
@@ -225,6 +258,29 @@ const QkRope = struct {
         const nrm = try self.rig.a.alloc(f64, n);
         defer self.rig.a.free(nrm);
         var at: usize = 0;
+        if (c.batched) {
+            for (0..2) |which| for (0..d[3]) |p| for (0..d[which]) |h| {
+                const src = if (which == 0) self.q[(p * d[0] + h) * n ..][0..n] else self.k[(p * d[1] + h) * n ..][0..n];
+                const w = if (which == 0) self.qw else self.kw;
+                for (sq, src) |*o, x| o.* = x * x;
+                const ss = if (acc) |ac| spec.sumIn(ac, order, sq) else host.sum(sq);
+                const inv = 1 / @sqrt(ss / @as(f64, @floatFromInt(n)) + EPS);
+                for (nrm, src, w) |*o, x, wi| o.* = if (c.norm) wi * x * inv else x;
+                const out = want[at..][0..n];
+                const row = self.angles[p * c.rd ..];
+                for (out, 0..) |*o, j| {
+                    o.* = if (j >= c.rd) nrm[j] else if (j < half)
+                        nrm[j] * row[j] - nrm[j + half] * row[half + j]
+                    else
+                        nrm[j - half] * row[j] + nrm[j] * row[j - half];
+                }
+                if (mag) |m| for (m[at..][0..n], out) |*o, y| {
+                    o.* = @abs(y);
+                };
+                at += n;
+            };
+            return;
+        }
         for (0..3) |which| for (0..d[which]) |h| for (0..d[3]) |p| {
             const src = switch (which) {
                 0 => self.q[(p * d[0] + h) * n ..][0..n],
@@ -274,6 +330,22 @@ const QkRope = struct {
         const n: c_int = @intCast(self.hd());
         var outs: [3]mlx.mlx_array = undefined;
         const parts: usize = if (d[2] > 0) 3 else 2;
+        if (c.batched) {
+            const b_i: usize = d[3];
+            const off_buf = try self.rig.a.alloc(i32, b_i);
+            defer self.rig.a.free(off_buf);
+            for (off_buf, 0..) |*o, idx| o.* = self.offset + @as(i32, @intCast(idx));
+            const off_arr = mlx.mlx_array_new_data(off_buf.ptr, &[_]c_int{@intCast(b_i)}, 1, .int32);
+            defer _ = mlx.mlx_array_free(off_arr);
+            for (0..2) |which| {
+                const normed = if (c.norm) try g.rmsNorm(x[which], x[2 + which], EPS) else x[which];
+                const t = try g.transpose(normed, &.{ 0, 2, 1, 3 });
+                var roped = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_fast_rope_dynamic(&roped, t, @intCast(c.rd), false, .{ .value = BASE, .has_value = true }, 1.0, off_arr, .{ .ctx = null }, self.rig.stream()));
+                outs[which] = try g.keep(roped);
+            }
+            return self.rig.bytesOf(outs[0..2]);
+        }
         for (0..parts) |which| {
             const nh: c_int = @intCast(d[which]);
             const src = if (c.wide) x[which] else try g.reshape(x[which], &.{ 1, 1, nh, n });
@@ -295,6 +367,13 @@ const QkRope = struct {
         const none = mlx.mlx_array{ .ctx = null };
         if (!c.wide) {
             const got = (try qk.fusedQkNormRope(s, x[0], x[1], x[2], x[3], x[4], if (c.scaled) x[5] else null, x[6], @intCast(d[0]), @intCast(d[1]), @intCast(c.rd))) orelse return error.Declined;
+            defer for (got) |o| {
+                _ = mlx.mlx_array_free(o);
+            };
+            return self.rig.bytesOf(&got);
+        }
+        if (c.batched) {
+            const got = (try qk.fusedQkNormRope256Batched(s, x[0], x[1], if (c.norm) x[2] else none, if (c.norm) x[3] else none, x[4], x[5], @intCast(d[3]), @intCast(d[0]), @intCast(d[1]), @intCast(c.rd))) orelse return error.Declined;
             defer for (got) |o| {
                 _ = mlx.mlx_array_free(o);
             };
@@ -357,6 +436,8 @@ const qwen35_f16 = Config{ .wide = true, .dt = .float16, .hq = 24, .hk = 4, .rd 
 const gemma_v_rd256 = Config{ .wide = true, .hq = 8, .hk = 2, .hv = 2, .rd = 256 };
 const gemma_v_rd64 = Config{ .wide = true, .hq = 8, .hk = 2, .hv = 2, .rd = 64 };
 const spark_rope_only = Config{ .wide = true, .hq = 16, .hk = 4, .rd = 256, .norm = false };
+const qwen4_batched_bf16 = Config{ .wide = true, .batched = true, .hq = 16, .hk = 2, .rd = 64 };
+const qwen4_batched_f16 = Config{ .wide = true, .batched = true, .dt = .float16, .hq = 16, .hk = 2, .rd = 64 };
 
 const registrations = .{
     .{ "qk_norm_rope bf16 (rd 32)", qwen_rd32, heads(&.{ 8, 16 }), launch128(832) },
@@ -368,6 +449,8 @@ const registrations = .{
     .{ "qk_norm_rope_256 bf16 (8q/2kv + v, rd 256)", gemma_v_rd256, positions(&.{1}), launch256(1024) },
     .{ "qk_norm_rope_256 bf16 (8q/2kv + v, rd 64)", gemma_v_rd64, positions(&.{1}), launch256(1024) },
     .{ "qk_norm_rope_256 bf16 (rope only, rd 256)", spark_rope_only, positions(&.{1}), launch256(1024) },
+    .{ "qk_norm_rope_256_batched bf16 (16q/2kv, rd 64)", qwen4_batched_bf16, positions(&.{ 1, 16, 128 }), launch256Batched(1024) },
+    .{ "qk_norm_rope_256_batched f16 (16q/2kv, rd 64)", qwen4_batched_f16, positions(&.{ 1, 16, 64 }), launch256Batched(1024) },
 };
 
 // ── DINOv3: rotate-half RoPE on the patch tokens + heads-major layout ──
@@ -536,12 +619,14 @@ test "kernel contract rope: each declared launch is the shipped wrapper's, byte 
             continue;
         }
         const t: *QkRope = @ptrCast(@alignCast(k.ctx));
-        try std.testing.expect(try t.prepare(k.spec.served[0], .random, 7));
-        try t.run();
-        const ours = try a.dupe(u8, t.rig.outputBytes());
-        defer a.free(ours);
-        const theirs = try t.wrapper();
-        if (!std.mem.eql(u8, ours, theirs)) std.debug.print("{s}: the declared launch differs from the wrapper's\n", .{k.spec.name});
-        try std.testing.expectEqualSlices(u8, theirs, ours);
+        for (k.spec.served) |shape| {
+            try std.testing.expect(try t.prepare(shape, .random, 7));
+            try t.run();
+            const ours = try a.dupe(u8, t.rig.outputBytes());
+            defer a.free(ours);
+            const theirs = try t.wrapper();
+            if (!std.mem.eql(u8, ours, theirs)) std.debug.print("{s}: the declared launch differs from the wrapper's\n", .{k.spec.name});
+            try std.testing.expectEqualSlices(u8, theirs, ours);
+        }
     }
 }

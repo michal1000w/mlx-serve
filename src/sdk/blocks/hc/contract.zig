@@ -357,7 +357,7 @@ const PrefillMix = struct {
 
     pub fn geometry(_: *const PrefillMix, shape: Shape) ?metal.Geometry {
         if (shape.n <= 16 or shape.k % 128 != 0 or shape.k > 4096) return null;
-        var g = metal.Geometry{ .grid = .{ @intCast(shape.n * shape.k), 1, 1 }, .tg = .{ 256, 1, 1 } };
+        var g = metal.Geometry{ .grid = .{ @intCast(shape.n * (shape.k / 4)), 1, 1 }, .tg = .{ 256, 1, 1 } };
         g.out(&.{ 1, @intCast(shape.n), @intCast(shape.k) }, .bfloat16);
         g.dtype("T", .bfloat16);
         g.int("HC", shape.rows);
@@ -640,7 +640,7 @@ const Nd = struct {
     }
 
     pub fn geometry(self: *const Nd, shape: Shape) ?metal.Geometry {
-        return self.geometryWith(shape, @import("../../../mlx/device.zig").naxAvailable());
+        return self.geometryWith(shape, hd2.ndLoopRows(@intCast(shape.rows)));
     }
 
     fn geometryWith(self: *const Nd, shape: Shape, loop_rows: bool) ?metal.Geometry {

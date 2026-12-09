@@ -14,10 +14,10 @@ const log = @import("../../util/log.zig");
 /// computed in float32 and returned at `g_dtype`, the recurrent state's. Mirrors
 /// mlx-lm's `compute_g` (which is `@mx.compile`d). Pure — serves as both the
 /// compiled-closure body and the uncompiled fallback. Returns owned array.
-/// The composed chain's gate dtype: an f32 state under bf16 activations takes an f32 gate;
-/// every other pack keeps the bf16 gate this chain has always returned.
+/// The composed chain's gate dtype: an f32 or f16 state under bf16 activations takes an f32 gate
+/// (so decay near 1.0 never rounds to 1.0); every other pack keeps the bf16 gate this chain has always returned.
 pub fn gdnChainGateDtype(act: mlx.mlx_dtype, state: mlx.mlx_dtype) mlx.mlx_dtype {
-    return if (act == .bfloat16) state else .bfloat16;
+    return if (act == .bfloat16) (if (state == .float16) .float32 else state) else .bfloat16;
 }
 
 pub fn gdnGateChain(A_log: mlx.mlx_array, a: mlx.mlx_array, dt_bias: mlx.mlx_array, g_dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {

@@ -88,17 +88,36 @@ pub fn gatedDeltaNetProjected(
     // Projections: combined (qkvz+ba) or separate (qkv+z+a+b)
     var qkv: mlx.mlx_array = .{ .ctx = null };
     var z_proj: mlx.mlx_array = .{ .ctx = null };
-    // [qkv | z | a | b] from one joined matmul: the verify kernels read its columns in place.
+    // [qkv | z | a | b] from one joined matmul (or [qkv | z] and [a | b]): the fused batched decode
+    // kernel reads their columns in place with zero slice ops.
     var in_all: mlx.mlx_array = .{ .ctx = null };
     defer if (in_all.ctx != null) {
         _ = mlx.mlx_array_free(in_all);
     };
+    var in_qz: mlx.mlx_array = .{ .ctx = null };
+    defer if (in_qz.ctx != null) {
+        _ = mlx.mlx_array_free(in_qz);
+    };
+    var in_ab: mlx.mlx_array = .{ .ctx = null };
+    defer if (in_ab.ctx != null) {
+        _ = mlx.mlx_array_free(in_ab);
+    };
     var a_proj: mlx.mlx_array = .{ .ctx = null };
     var b_proj: mlx.mlx_array = .{ .ctx = null };
-    defer _ = mlx.mlx_array_free(qkv);
-    defer _ = mlx.mlx_array_free(z_proj);
-    defer _ = mlx.mlx_array_free(a_proj);
-    defer _ = mlx.mlx_array_free(b_proj);
+    defer if (qkv.ctx != null) {
+        _ = mlx.mlx_array_free(qkv);
+    };
+    defer if (z_proj.ctx != null) {
+        _ = mlx.mlx_array_free(z_proj);
+    };
+    defer if (a_proj.ctx != null) {
+        _ = mlx.mlx_array_free(a_proj);
+    };
+    defer if (b_proj.ctx != null) {
+        _ = mlx.mlx_array_free(b_proj);
+    };
+    const can_batched_step = batch >= 2 and seq_len == 1 and projected == null and
+        !self.spec_capture_ssm and ssm.initialized and ssm.ssm_state.ctx != null and kernel == 4 and gdnDecodeRecurEnabled();
     if (projected) |values| {
         qkv = values.qkv;
         z_proj = values.z;
@@ -182,37 +201,41 @@ pub fn gatedDeltaNetProjected(
         z_proj = try standinOnes(&[_]c_int{ batch, seq_len, value_dim }, self.s);
         a_proj = try standinOnes(&[_]c_int{ batch, seq_len, num_v_heads }, self.s);
         b_proj = try standinOnes(&[_]c_int{ batch, seq_len, num_v_heads }, self.s);
-    } else if (la.in.w.ctx != null and self.rowGroupServes(batch * seq_len)) {
+    } else if (la.in.w.ctx != null and self.rowGroupServesBatch(batch, seq_len)) {
         const all = try self.qmatmul(x, la.in.w, la.in.s, la.in.b);
         in_all = all;
-        qkv = mlx.mlx_array_new();
-        z_proj = mlx.mlx_array_new();
-        a_proj = mlx.mlx_array_new();
-        b_proj = mlx.mlx_array_new();
-        try la.in.part(&qkv, all, 0, self.s);
-        try la.in.part(&z_proj, all, 1, self.s);
-        try la.in.part(&a_proj, all, 2, self.s);
-        try la.in.part(&b_proj, all, 3, self.s);
-    } else {
-        if (la.in_qz.w.ctx != null and self.rowGroupServes(batch * seq_len)) {
-            const qz = try self.qmatmul(x, la.in_qz.w, la.in_qz.s, la.in_qz.b);
-            defer _ = mlx.mlx_array_free(qz);
+        if (!can_batched_step) {
             qkv = mlx.mlx_array_new();
             z_proj = mlx.mlx_array_new();
-            try la.in_qz.part(&qkv, qz, 0, self.s);
-            try la.in_qz.part(&z_proj, qz, 1, self.s);
+            a_proj = mlx.mlx_array_new();
+            b_proj = mlx.mlx_array_new();
+            try la.in.part(&qkv, all, 0, self.s);
+            try la.in.part(&z_proj, all, 1, self.s);
+            try la.in.part(&a_proj, all, 2, self.s);
+            try la.in.part(&b_proj, all, 3, self.s);
+        }
+    } else {
+        if (la.in_qz.w.ctx != null and self.rowGroupServesBatch(batch, seq_len)) {
+            in_qz = try self.qmatmul(x, la.in_qz.w, la.in_qz.s, la.in_qz.b);
+            if (!can_batched_step) {
+                qkv = mlx.mlx_array_new();
+                z_proj = mlx.mlx_array_new();
+                try la.in_qz.part(&qkv, in_qz, 0, self.s);
+                try la.in_qz.part(&z_proj, in_qz, 1, self.s);
+            }
         } else {
             const proj = try self.gdnProjGpu(x, la);
             qkv = proj.qkv;
             z_proj = proj.z;
         }
-        if (la.in_ab.w.ctx != null and self.rowGroupServes(batch * seq_len)) {
-            const ab = try self.qmatmul(x, la.in_ab.w, la.in_ab.s, la.in_ab.b);
-            defer _ = mlx.mlx_array_free(ab);
-            a_proj = mlx.mlx_array_new();
-            b_proj = mlx.mlx_array_new();
-            try la.in_ab.part(&a_proj, ab, 0, self.s);
-            try la.in_ab.part(&b_proj, ab, 1, self.s);
+        if (la.in_ab.w.ctx != null and self.rowGroupServesBatch(batch, seq_len)) {
+            in_ab = try self.qmatmul(x, la.in_ab.w, la.in_ab.s, la.in_ab.b);
+            if (!can_batched_step) {
+                a_proj = mlx.mlx_array_new();
+                b_proj = mlx.mlx_array_new();
+                try la.in_ab.part(&a_proj, in_ab, 0, self.s);
+                try la.in_ab.part(&b_proj, in_ab, 1, self.s);
+            }
         } else {
             a_proj = try self.qmatmul(x, la.a_w, la.a_s, la.a_b);
             b_proj = try self.qmatmul(x, la.b_w, la.b_s, la.b_b);
@@ -221,13 +244,83 @@ pub fn gatedDeltaNetProjected(
     // Scale scalars + the parameter-free rms_norm ones-weight (mlx-c
     // requires a non-empty weight) are cached on the Trunk — they
     // used to be rebuilt every layer every decode step.
+    const act_dt = mlx.mlx_array_dtype(if (in_all.ctx != null) in_all else if (in_qz.ctx != null) in_qz else qkv);
     if (self.gdn_q_scale == null) {
         const inv_scale = 1.0 / @as(f32, @floatFromInt(cfg.linear_key_head_dim));
-        self.gdn_q_scale = try scalarOf(inv_scale, mlx.mlx_array_dtype(qkv), self.s);
-        self.gdn_k_scale = try scalarOf(@sqrt(inv_scale), mlx.mlx_array_dtype(qkv), self.s);
+        self.gdn_q_scale = try scalarOf(inv_scale, act_dt, self.s);
+        self.gdn_k_scale = try scalarOf(@sqrt(inv_scale), act_dt, self.s);
     }
     const inv_scale_sq = self.gdn_q_scale.?;
     const inv_sqrt_sc = self.gdn_k_scale.?;
+
+    // Batched S=1 decode: prework + vectorized streaming recurrence + norm-gate in ONE dispatch,
+    // reading joined in_proj outputs directly in place when available.
+    if (can_batched_step) fast_batched: {
+        if (self.gdn_eps == null) self.gdn_eps = mlx.mlx_array_new_float(cfg.rms_norm_eps);
+        const all_stride = conv_dim + value_dim + 2 * num_v_heads;
+        const qz_stride = conv_dim + value_dim;
+        const ab_stride = 2 * num_v_heads;
+        const r = (try gdn_decode.batchedDecodeStep(.{ .hk = num_k_heads, .hv = num_v_heads, .dk = dk, .dv = dv }, .{
+            .qkv = if (in_all.ctx != null) in_all else if (in_qz.ctx != null) in_qz else qkv,
+            .qkv_off = 0,
+            .qkv_stride = if (in_all.ctx != null) all_stride else if (in_qz.ctx != null) qz_stride else conv_dim,
+            .z = if (in_all.ctx != null) in_all else if (in_qz.ctx != null) in_qz else z_proj,
+            .z_off = if (in_all.ctx != null or in_qz.ctx != null) conv_dim else 0,
+            .z_stride = if (in_all.ctx != null) all_stride else if (in_qz.ctx != null) qz_stride else value_dim,
+            .a = if (in_all.ctx != null) in_all else if (in_ab.ctx != null) in_ab else a_proj,
+            .a_off = if (in_all.ctx != null) conv_dim + value_dim else 0,
+            .a_stride = if (in_all.ctx != null) all_stride else if (in_ab.ctx != null) ab_stride else num_v_heads,
+            .b = if (in_all.ctx != null) in_all else if (in_ab.ctx != null) in_ab else b_proj,
+            .b_off = if (in_all.ctx != null) conv_dim + value_dim + num_v_heads else if (in_ab.ctx != null) num_v_heads else 0,
+            .b_stride = if (in_all.ctx != null) all_stride else if (in_ab.ctx != null) ab_stride else num_v_heads,
+            .conv_state = ssm.conv_state,
+            .ssm_state = ssm.ssm_state,
+            .conv_w = la.conv1d_w,
+            .A_log = la.A_log,
+            .dt_bias = la.dt_bias,
+            .q_scale = inv_scale_sq,
+            .k_scale = inv_sqrt_sc,
+            .norm_w = la.norm_w,
+            .eps = self.gdn_eps.?,
+            .batch = batch,
+            .swish = false,
+        }, self.s)) orelse {
+            if (in_all.ctx != null) {
+                qkv = mlx.mlx_array_new();
+                z_proj = mlx.mlx_array_new();
+                a_proj = mlx.mlx_array_new();
+                b_proj = mlx.mlx_array_new();
+                try la.in.part(&qkv, in_all, 0, self.s);
+                try la.in.part(&z_proj, in_all, 1, self.s);
+                try la.in.part(&a_proj, in_all, 2, self.s);
+                try la.in.part(&b_proj, in_all, 3, self.s);
+            } else {
+                if (in_qz.ctx != null) {
+                    qkv = mlx.mlx_array_new();
+                    z_proj = mlx.mlx_array_new();
+                    try la.in_qz.part(&qkv, in_qz, 0, self.s);
+                    try la.in_qz.part(&z_proj, in_qz, 1, self.s);
+                }
+                if (in_ab.ctx != null) {
+                    a_proj = mlx.mlx_array_new();
+                    b_proj = mlx.mlx_array_new();
+                    try la.in_ab.part(&a_proj, in_ab, 0, self.s);
+                    try la.in_ab.part(&b_proj, in_ab, 1, self.s);
+                }
+            }
+            break :fast_batched;
+        };
+        defer _ = mlx.mlx_array_free(r.gated);
+        _ = mlx.mlx_array_free(ssm.conv_state);
+        ssm.conv_state = r.conv_state;
+        _ = mlx.mlx_array_free(ssm.ssm_state);
+        ssm.ssm_state = r.ssm_state;
+        if (!gdn_decode.batched_step_engaged) {
+            gdn_decode.batched_step_engaged = true;
+            log.info("[gdn] batched fused step engaged: B={d} Hk={d} Hv={d} state={s}\n", .{ batch, num_k_heads, num_v_heads, @tagName(mlx.mlx_array_dtype(ssm.ssm_state)) });
+        }
+        return if (skip_output) standinRef(r.gated) else self.qmatmul(r.gated, la.out_w, la.out_s, la.out_b);
+    }
 
     // Other packs, plain decode: prework + recurrence in one dispatch, then
     // the norm-gate epilogue.

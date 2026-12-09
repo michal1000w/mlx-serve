@@ -5,6 +5,7 @@ const std = @import("std");
 const env = @import("../../../env.zig");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
+const KernelCfgCache = @import("../../../mlx/kernel_cache.zig").KernelCfgCache;
 const log = @import("../../util/log.zig");
 const QuantMode = @import("../../quant/params.zig").QuantMode;
 const gather_qmv = @import("gather_qmv.zig");
@@ -93,12 +94,7 @@ pub fn downredLpr() c_int {
 }
 
 const DownRedCfgKey = struct { nrows: c_int, topk: c_int, n: c_int, k: c_int, bits: u32, gs: u32, dtype: mlx.mlx_dtype, lpr: c_int, one_row: bool };
-const DownRedCfgSlot = struct {
-    cfg: ?mlx.mlx_fast_metal_kernel_config = null,
-    key: DownRedCfgKey = std.mem.zeroes(DownRedCfgKey),
-};
-/// One slot per layout (single-row decode, rows tick).
-var downred_cfg: [2]DownRedCfgSlot = .{ .{}, .{} };
+var downred_cfgs = KernelCfgCache(DownRedCfgKey, 1, 16){};
 pub var downred_engaged: bool = false;
 
 fn downReduceFusedEnabled() bool {
@@ -220,10 +216,9 @@ fn downReduceLaunch(
     if (@rem(N, rows) != 0) return null;
 
     const key = DownRedCfgKey{ .nrows = nrows, .topk = topk, .n = N, .k = K, .bits = bits, .gs = group_size, .dtype = xd, .lpr = lpr, .one_row = one_row };
-    const slot = &downred_cfg[@intFromBool(one_row)];
-    if (slot.cfg == null or !std.meta.eql(slot.key, key)) {
-        if (slot.cfg) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    const cfg_h = if (downred_cfgs.get(key)) |hit| hit[0] else blk: {
         const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
         if (one_row) {
             const y_shape = [_]c_int{N};
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &y_shape, 1, xd));
@@ -241,8 +236,9 @@ fn downReduceLaunch(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "LPR", lpr));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KP", affineQmvPackUnits(K, bits)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "ONE_ROW", one_row));
-        slot.* = .{ .cfg = cfg, .key = key };
-    }
+        downred_cfgs.put(key, .{cfg});
+        break :blk cfg;
+    };
 
     const K_arr = cachedScalarInt(K);
     const N_arr = cachedScalarInt(N);
@@ -255,7 +251,7 @@ fn downReduceLaunch(
     const kernel = try getGatherQmvDownReduceKernel(d);
     var outputs_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outputs_vec);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, slot.cfg.?, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, cfg_h, s));
     if (mlx.mlx_vector_array_size(outputs_vec) != 1) return error.MetalKernelBadOutputCount;
     var y = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(y);

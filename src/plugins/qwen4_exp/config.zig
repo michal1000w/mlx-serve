@@ -82,8 +82,9 @@ pub const Config = struct {
     linear_value_head_dim: u32 = 128,
     linear_conv_kernel_dim: u32 = 4,
     full_attention_interval: u32 = 0,
-    /// The GDN state and decay gate in f32 (`MLX_SERVE_GDN_STATE_F32`, default on).
+    /// The GDN state and decay gate in f32 (`MLX_SERVE_GDN_STATE_F32`, default on), or f16 (`MLX_SERVE_GDN_STATE_FP16`).
     ssm_state_f32: bool = false,
+    ssm_state_fp16: bool = false,
 
     rope_yarn: bool = false,
     /// The recipe a client offers for THIS pack when it shipped an unscaled rope: the `config_overrides` document
@@ -446,7 +447,8 @@ pub fn parseJson(c: *Config, outer: std.json.ObjectMap) ParseError!void {
         if (v != .string) return error.InvalidQwen4NormConvention;
         c.qwen4_norm_convention = std.meta.stringToEnum(NormConvention, v.string) orelse return error.InvalidQwen4NormConvention;
     }
-    c.ssm_state_f32 = gdnStateF32();
+    c.ssm_state_fp16 = env.on(.MLX_SERVE_GDN_STATE_FP16);
+    c.ssm_state_f32 = !c.ssm_state_fp16 and gdnStateF32();
     if (field(cfg, "query_pre_attn_scalar") == null) c.query_pre_attn_scalar = c.head_dim;
     c.hc_count = 4;
     c.hc_lowrank = 320;
@@ -849,7 +851,7 @@ pub fn facts(c: *Config) abi.Parsed {
         },
         .bos = if (c.bos_token_id) |b| b else -1,
         .act_dtype = .bf16,
-        .state_dtype = if (c.ssm_state_f32) .f32 else .bf16,
+        .state_dtype = if (c.ssm_state_fp16) .f16 else if (c.ssm_state_f32) .f32 else .bf16,
         .model_type = abi.Str.of(model_types[0]),
     };
     @memcpy(s.eos[0..c.num_eos_tokens], c.eos_token_ids[0..c.num_eos_tokens]);
@@ -860,10 +862,10 @@ pub fn facts(c: *Config) abi.Parsed {
         .thinking_default = if (c.thinks_by_default) .on else .unset,
     };
     p.cache = .{
-        .layout_namespace = if (c.ssm_state_f32) abi.Str.of("gdn-f32-state-v1") else .{},
+        .layout_namespace = if (c.ssm_state_fp16) abi.Str.of("gdn-f16-state-v1") else if (c.ssm_state_f32) abi.Str.of("gdn-f32-state-v1") else .{},
         .ssm_state = .{
             .entries = c.num_hidden_layers,
-            .dtype = if (c.ssm_state_f32) .f32 else .bf16,
+            .dtype = if (c.ssm_state_fp16) .f16 else if (c.ssm_state_f32) .f32 else .bf16,
             // The aux buffers (PLE window, QSA keys) are written in place.
             .snapshot_policy = .in_place,
             .checkpoint_bytes = ssmCheckpointBytes(c),

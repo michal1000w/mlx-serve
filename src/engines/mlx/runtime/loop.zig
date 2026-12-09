@@ -205,6 +205,10 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
         // Runs on the inference thread — the sole mlx caller — which is
         // what makes the refcount-sharing snapshot legal here.
         if (s.cancelled.load(.acquire) and !s.finished and s.error_code == null) {
+            if (s.model.transformer) |xfm| if (xfm.qwen4Trunk()) |t| {
+                if (s.legacy_gen) |*g| t.flushGroupKvQsaFor(&g.ctx);
+                t.flushGroupKvQsaFor(&s.ctx);
+            };
             commitSlotIfApplicable(sch, s);
             if (s.prefix_cache) |hc| {
                 if (s.model.transformer) |xf| hc.flushPendingDisk(xf.s);

@@ -131,6 +131,15 @@ fn aligned16(a: mlx.mlx_array) bool {
     return @intFromPtr(p) % 16 == 0;
 }
 
+/// Reuse `down_w` across rows in-threadgroup on M5+ (NAX), or on Apple9+ desktop GPUs
+/// at verify widths (`rows <= 8`); wider batches keep `grid.z = rows` for core occupancy.
+pub fn ndLoopRows(rows: c_int) bool {
+    const dev = @import("../../../mlx/device.zig");
+    if (dev.naxAvailable()) return true;
+    const g = dev.deviceGeneration();
+    return g.gen >= 15 and !g.phone and rows <= 8;
+}
+
 /// The two-launch read of `rows` rows, or null outside its envelope (the caller keeps the
 /// unfused chain). `dw` [R, K/vpw] and `uw` [K, R/vpw] are the packed projections with
 /// scales and biases in x's dtype, `iw` the dense [K, hc] inject weight or null-ctx.
@@ -200,9 +209,7 @@ pub fn read(
         if (a != null and std.meta.eql(a.?.key, key)) break a.?;
     } else blk: {
         const groups = @divExact(R, ROWS_TG) + inj;
-        // Reuse `down_w` across rows in-threadgroup on M5+ (NAX); on M1–M4 keep `grid.z = rows`
-        // for the extra threadgroup parallelism older GPUs need to hide DRAM latency.
-        const loop_rows = @import("../../../mlx/device.zig").naxAvailable();
+        const loop_rows = ndLoopRows(rows);
         const nd_grid_z: c_int = if (loop_rows) 1 else rows;
         const nd_rows_tmpl: c_int = if (loop_rows) rows else 1;
         const nd = try config(&.{ .{ rows * K, dt }, .{ rows * hc * pr, .float32 }, .{ if (wr == 1) rows * K else 1, dt } }, .{ 256, groups * hc, nd_grid_z }, 256, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "WR", wr }, .{ "RPS", RPS }, .{ "ROWS_TG", ROWS_TG }, .{ "ROWS", nd_rows_tmpl } }, dt);

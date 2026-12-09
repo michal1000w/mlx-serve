@@ -35,6 +35,7 @@ pub const DESC_MAX_WORK: usize = 256;
 
 pub const QUANT_SPLIT_SOURCE = kernelSource("kernels/attention/batched_desc_quant_split.metal");
 pub const MERGE_SOURCE = kernelSource("kernels/attention/batched_desc_merge.metal");
+pub const GROUP_ATTN_SOURCE = kernelSource("kernels/attention/batched_group_attn.metal");
 
 pub fn batchedAttnPerSlot(views: []const DenseKVView) bool {
     for (views) |dv| if (mlx.getShape(dv.k)[2] >= BATCHED_PER_SLOT_ATTN_MIN_KV) return true;
@@ -487,4 +488,99 @@ pub fn perSlotAttn(
     errdefer _ = mlx.mlx_array_free(joined);
     try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 0, s));
     return joined;
+}
+
+const GroupAttnKey = struct {
+    n: c_int,
+    hq: c_int,
+    hkv: c_int,
+    d: c_int,
+    dt: mlx.mlx_dtype,
+};
+
+var group_attn_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var group_attn_cfgs = KernelCfgCache(GroupAttnKey, 1, 16){};
+var group_attn_engaged: bool = false;
+
+/// Single-dispatch batched decode attention over a persistent group's dense KV buffer:
+/// each slot `b` attends over pre-bind `[0..init_len[b])` and post-bind `[group_start..group_end)`.
+/// One 256-thread TG per `(b, hkv, g_tile)` cooperatively stages 16 K/V rows in threadgroup memory.
+pub fn groupBatchedAttn(
+    s: mlx.mlx_stream,
+    q: mlx.mlx_array,
+    k_buf: mlx.mlx_array,
+    v_buf: mlx.mlx_array,
+    init_len: mlx.mlx_array,
+    cap: c_int,
+    group_start: c_int,
+    group_end: c_int,
+    scale: f32,
+) !?mlx.mlx_array {
+    if (!mlx.streamIsGpu(s) or mlx.cudaAvailable()) return null;
+    const qsh = mlx.getShape(q);
+    const ksh = mlx.getShape(k_buf);
+    const vsh = mlx.getShape(v_buf);
+    if (qsh.len != 4 or ksh.len != 4 or vsh.len != 4) return null;
+    const n = qsh[0];
+    const hq = qsh[1];
+    const hkv = ksh[1];
+    const d = qsh[3];
+    if (n < 1 or qsh[2] != 1 or hkv < 1 or @rem(hq, hkv) != 0) return null;
+    if (d != 128 and d != 256) return null;
+    if (cap < 1) return null;
+    if (ksh[0] != n or vsh[0] != n or vsh[1] != hkv or ksh[2] != cap or vsh[2] != cap or ksh[3] != d or vsh[3] != d) return null;
+    const dt = mlx.mlx_array_dtype(q);
+    if (dt != .bfloat16 and dt != .float16) return null;
+    if (mlx.mlx_array_dtype(k_buf) != dt or mlx.mlx_array_dtype(v_buf) != dt) return null;
+    if (mlx.mlx_array_ndim(init_len) != 1 or mlx.mlx_array_dtype(init_len) != .int32 or mlx.mlx_array_size(init_len) != @as(usize, @intCast(n))) return null;
+    if (group_start < 0 or group_end < group_start or group_end > cap) return null;
+
+    if (group_attn_kernel == null) {
+        const ins = [_][*:0]const u8{ "q", "k_buf", "v_buf", "init_len", "params", "scale" };
+        const outs = [_][*:0]const u8{"out"};
+        const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_string_free(iv);
+        const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+        defer _ = mlx.mlx_vector_string_free(ov);
+        const k = mlx.mlx_fast_metal_kernel_new("msv_batched_group_attn", iv, ov, GROUP_ATTN_SOURCE, "", true, false);
+        if (k.ctx == null) return error.MetalKernelCompileFailed;
+        group_attn_kernel = k;
+    }
+
+    const key = GroupAttnKey{ .n = n, .hq = hq, .hkv = hkv, .d = d, .dt = dt };
+    const cfg = if (group_attn_cfgs.get(key)) |hit| hit[0] else blk: {
+        const g = @divExact(hq, hkv);
+        const g_tiles = @divTrunc(g + 7, 8);
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ n, hq, 1, d }, 4, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 256 * hkv * g_tiles, n, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HQ", hq));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HKV", hkv));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "D", d));
+        group_attn_cfgs.put(key, .{c});
+        break :blk c;
+    };
+
+    const params_data = [_]i32{ cap, group_start, group_end };
+    const params_arr = mlx.mlx_array_new_data(&params_data, &[_]c_int{3}, 1, .int32);
+    defer _ = mlx.mlx_array_free(params_arr);
+    const scale_arr = mlx.mlx_array_new_float(scale);
+    defer _ = mlx.mlx_array_free(scale_arr);
+    const ins = [_]mlx.mlx_array{ q, k_buf, v_buf, init_len, params_arr, scale_arr };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, group_attn_kernel.?, iv, cfg, s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+    if (!group_attn_engaged) {
+        group_attn_engaged = true;
+        log.info("[batched] group dense attention engaged (slots={d}, hq={d}, hkv={d}, d={d})\n", .{ n, hq, hkv, d });
+    }
+    return out;
 }

@@ -3448,6 +3448,247 @@ const batched_merge_registrations = .{
     .{ "msv_batched_desc_merge f16 (2 chunks, DK 128)", bd_merge_f16_128_c, qk(&.{ .{ 8, 8, 8 }, .{ 6, 8, 16 } }) },
 };
 
+// ── persistent group dense decode attention (`batched_group_attn.metal`) ──
+
+const GroupAttnCfg = struct {
+    dt: mlx.mlx_dtype = .bfloat16,
+    hq: usize = 16,
+    hkv: usize = 2,
+    d: usize = 256,
+};
+
+fn groupAttnLaunch(comptime d: usize) metal.Launch {
+    return .{
+        .name = "msv_batched_group_attn",
+        .inputs = &.{ "q", "k_buf", "v_buf", "init_len", "params", "scale" },
+        .outputs = &.{"out"},
+        .source = batched.GROUP_ATTN_SOURCE,
+        .tg_bytes = 16 * d * 2,
+        .m1 = 1024,
+        .m2 = 1024,
+    };
+}
+
+const group_attn_launch_256 = groupAttnLaunch(256);
+const group_attn_launch_128 = groupAttnLaunch(128);
+
+/// rows = batch N, n = post-bind ticks, k = group_start (max init_len).
+const BatchedGroupAttn = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    cfg: GroupAttnCfg,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    q: []f64 = &.{},
+    k_buf: []f64 = &.{},
+    v_buf: []f64 = &.{},
+    init_lens: []usize = &.{},
+    cap: usize = 0,
+    g_start: usize = 0,
+    g_end: usize = 0,
+    scale: f64 = 0,
+    args: [6]mlx.mlx_array = undefined,
+
+    fn init(a: std.mem.Allocator, launch: *const metal.Launch, cfg: GroupAttnCfg) BatchedGroupAttn {
+        return .{ .rig = metal.Rig.init(a), .launch = launch, .cfg = cfg, .arena = .init(a) };
+    }
+
+    pub fn deinit(self: *BatchedGroupAttn) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    pub fn geometry(self: *const BatchedGroupAttn, shape: Shape) ?metal.Geometry {
+        if (shape.rows < 1 or shape.n < 1) return null;
+        const c = self.cfg;
+        const n: c_int = @intCast(shape.rows);
+        const hq: c_int = @intCast(c.hq);
+        const hkv: c_int = @intCast(c.hkv);
+        const d: c_int = @intCast(c.d);
+        const g = @divExact(hq, hkv);
+        const g_tiles = @divTrunc(g + 7, 8);
+        var geo = metal.Geometry{ .grid = .{ 256 * hkv * g_tiles, n, 1 }, .tg = .{ 256, 1, 1 } };
+        geo.out(&.{ n, hq, 1, d }, c.dt);
+        geo.dtype("T", c.dt);
+        geo.int("HQ", hq);
+        geo.int("HKV", hkv);
+        geo.int("D", d);
+        return geo;
+    }
+
+    pub fn prepare(self: *BatchedGroupAttn, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        const c = self.cfg;
+        const B = shape.rows;
+        self.g_start = shape.k;
+        self.g_end = shape.k + shape.n;
+        self.cap = self.g_end + 16;
+        self.scale = host.rt(.float32, 1.0 / @sqrt(@as(f64, @floatFromInt(c.d))));
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+
+        self.init_lens = try a.alloc(usize, B);
+        for (self.init_lens, 0..) |*il, b| {
+            if (self.g_start == 0) {
+                il.* = 0;
+            } else if (b == 0) {
+                il.* = self.g_start;
+            } else if (B >= 4 and b == B - 1) {
+                // Mix an empty pre-bind slot with populated slots in the same batch.
+                il.* = 0;
+            } else {
+                // Heterogeneous pre-bind lengths exercising dead-gap skipping.
+                il.* = @max(@as(usize, 1), self.g_start -| ((b * 7) % (self.g_start + 1)));
+            }
+        }
+        const total_kv = B * c.hkv * self.cap * c.d;
+        if (fill == .stress) {
+            self.q = try a.alloc(f64, B * c.hq * c.d);
+            self.k_buf = try host.ints(a, rng, total_kv, 0, 127);
+            stressRows(rng, self.q, self.k_buf, c.d, STRESS_Q);
+        } else {
+            self.q = try host.uniform(a, rng, B * c.hq * c.d, -2, 2, c.dt);
+            self.k_buf = try host.uniform(a, rng, total_kv, -2, 2, c.dt);
+        }
+        self.v_buf = try host.uniform(a, rng, total_kv, -2, 2, c.dt);
+        if (fill == .nonfinite) {
+            host.plant(self.q, B * c.hq, c.d);
+            for (0..B) |b| {
+                const pos = self.g_start;
+                self.v_buf[((b * c.hkv) * self.cap + pos) * c.d + 3] = std.math.nan(f64);
+            }
+        }
+
+        const rig = &self.rig;
+        rig.reset();
+        const Bi: c_int = @intCast(B);
+        const init_f = try a.alloc(f64, B);
+        for (init_f, self.init_lens) |*o, il| o.* = @floatFromInt(il);
+        const params_f = [_]f64{ @floatFromInt(self.cap), @floatFromInt(self.g_start), @floatFromInt(self.g_end) };
+        self.args = .{
+            try rig.input(c.dt, &.{ Bi, @intCast(c.hq), 1, @intCast(c.d) }, self.q),
+            try rig.input(c.dt, &.{ Bi, @intCast(c.hkv), @intCast(self.cap), @intCast(c.d) }, self.k_buf),
+            try rig.input(c.dt, &.{ Bi, @intCast(c.hkv), @intCast(self.cap), @intCast(c.d) }, self.v_buf),
+            try rig.input(.int32, &.{Bi}, init_f),
+            try rig.input(.int32, &.{3}, &params_f),
+            try rig.scalar(@floatCast(self.scale)),
+        };
+        return true;
+    }
+
+    pub fn run(self: *BatchedGroupAttn) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn wrapper(self: *BatchedGroupAttn) ![]const u8 {
+        const out = (try batched.groupBatchedAttn(
+            self.rig.stream(),
+            self.args[0],
+            self.args[1],
+            self.args[2],
+            self.args[3],
+            @intCast(self.cap),
+            @intCast(self.g_start),
+            @intCast(self.g_end),
+            @floatCast(self.scale),
+        )) orelse return error.Declined;
+        defer _ = mlx.mlx_array_free(out);
+        return self.rig.bytesOf(&.{out});
+    }
+
+    pub fn count(self: *const BatchedGroupAttn) usize {
+        return self.shape.rows * self.cfg.hq * self.cfg.d;
+    }
+
+    fn emit(self: *const BatchedGroupAttn, want: []f64, mag: ?[]f64, sim: Sim) !void {
+        var arena = std.heap.ArenaAllocator.init(self.rig.a);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const c = self.cfg;
+        const B = self.shape.rows;
+        const g = c.hq / c.hkv;
+        const terms = try a.alloc(f64, c.d);
+        const eo = try a.alloc(f64, c.d);
+        const max_keys = self.g_start + (self.g_end - self.g_start);
+        const keys = try a.alloc(Key, max_keys);
+        const ends_buf = try a.alloc(usize, (max_keys + 15) / 16 + 2);
+
+        for (0..B) |b| {
+            const il = self.init_lens[b];
+            const n_post = self.g_end - self.g_start;
+            const nk = il + n_post;
+            var n_ends: usize = 0;
+            var p: usize = 0;
+            while (p < il) {
+                p = @min(il, p + 16);
+                ends_buf[n_ends] = p;
+                n_ends += 1;
+            }
+            var q_pos: usize = 0;
+            while (q_pos < n_post) {
+                q_pos = @min(n_post, q_pos + 16);
+                ends_buf[n_ends] = il + q_pos;
+                n_ends += 1;
+            }
+            for (0..c.hq) |h| {
+                const hkv = h / g;
+                const q_row = self.q[(b * c.hq + h) * c.d ..][0..c.d];
+                const kv_head = (b * c.hkv + hkv) * self.cap * c.d;
+                for (0..il) |pos| {
+                    const k_row = self.k_buf[kv_head + pos * c.d ..][0..c.d];
+                    const v_row = self.v_buf[kv_head + pos * c.d ..][0..c.d];
+                    const s = dot(q_row, k_row, self.scale, 13, 1, sim, terms);
+                    keys[pos] = .{ .s = s.v, .e = s.e, .v = v_row };
+                }
+                for (0..n_post) |off| {
+                    const pos = self.g_start + off;
+                    const k_row = self.k_buf[kv_head + pos * c.d ..][0..c.d];
+                    const v_row = self.v_buf[kv_head + pos * c.d ..][0..c.d];
+                    const s = dot(q_row, k_row, self.scale, 13, 1, sim, terms);
+                    keys[il + off] = .{ .s = s.v, .e = s.e, .v = v_row };
+                }
+                const dst = want[(b * c.hq + h) * c.d ..][0..c.d];
+                const r = online(.{}, .{ .m = -inf }, keys[0..nk], ends_buf[0..n_ends], dst, eo);
+                normalize(r, dst, eo);
+                if (mag) |m| {
+                    const mdst = m[(b * c.hq + h) * c.d ..][0..c.d];
+                    for (mdst, eo) |*o, e| o.* = host.allowance(e);
+                }
+            }
+        }
+    }
+
+    pub fn reference(self: *const BatchedGroupAttn, want: []f64, mag: []f64) !void {
+        try self.emit(want, mag, null);
+    }
+
+    pub fn simulate(self: *const BatchedGroupAttn, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        try self.emit(out, null, .{ .acc = acc, .order = order });
+    }
+};
+
+fn groupAttnSpec(comptime name: []const u8, cfg: GroupAttnCfg, served: []const Shape) spec.Spec {
+    return .{
+        .name = name,
+        .accum = .f32,
+        .depth = host.depthOne,
+        .out = host.elemOf(cfg.dt),
+        .tiles = .{ .{}, .{ .size = 16, .min = 1 }, .{ .size = 16, .min = 0 } },
+        .served = served,
+        .sums = .{ .exact = false },
+    };
+}
+
+const group_attn_registrations = .{
+    .{ "msv_batched_group_attn bf16 (GQA 8, D 256)", GroupAttnCfg{ .hq = 16, .hkv = 2, .d = 256 }, qk(&.{ .{ 4, 1, 20 }, .{ 8, 5, 48 } }), &group_attn_launch_256 },
+    .{ "msv_batched_group_attn bf16 (GQA 12, D 256)", GroupAttnCfg{ .hq = 24, .hkv = 2, .d = 256 }, qk(&.{ .{ 4, 3, 24 } }), &group_attn_launch_256 },
+    .{ "msv_batched_group_attn f16 (GQA 8, D 256)", GroupAttnCfg{ .dt = .float16, .hq = 16, .hkv = 2, .d = 256 }, qk(&.{ .{ 4, 2, 20 } }), &group_attn_launch_256 },
+    .{ "msv_batched_group_attn bf16 (GQA 4, D 128)", GroupAttnCfg{ .hq = 8, .hkv = 2, .d = 128 }, qk(&.{ .{ 4, 3, 20 } }), &group_attn_launch_128 },
+};
+
 pub fn register(set: *kc.Set) !void {
     const a = set.a;
     inline for (gate_registrations) |r| try set.add(Gate, .init(a, r[3], r[1]), gateSpec(r[0], r[1], r[2]), null);
@@ -3463,6 +3704,7 @@ pub fn register(set: *kc.Set) !void {
     }
     inline for (batched_split_registrations) |r| try set.add(BatchedDescSplit, .init(a, r[3], r[1]), batchedSplitSpec(r[0], r[1], r[2]), null);
     inline for (batched_merge_registrations) |r| try set.add(BatchedDescMerge, .init(a, &batched_merge_launch, r[1]), batchedMergeSpec(r[0], r[1], r[2]), null);
+    inline for (group_attn_registrations) |r| try set.add(BatchedGroupAttn, .init(a, r[3], r[1]), groupAttnSpec(r[0], r[1], r[2]), null);
 }
 
 // ── tests ──
@@ -3476,7 +3718,7 @@ test "kernel contract attention: each declared launch is the shipped wrapper's, 
     defer set.deinit();
     try register(&set);
     var at: usize = 0;
-    inline for (.{ .{ Gate, gate_registrations.len }, .{ A256, a256_registrations.len }, .{ RowPart, row_registrations.len }, .{ RowMerge, 1 }, .{ Qkv, qkv_registrations.len }, .{ NaxAttn, nax_registrations.len }, .{ Lane, lane_registrations.len }, .{ BatchedDescSplit, batched_split_registrations.len }, .{ BatchedDescMerge, batched_merge_registrations.len } }) |fam| {
+    inline for (.{ .{ Gate, gate_registrations.len }, .{ A256, a256_registrations.len }, .{ RowPart, row_registrations.len }, .{ RowMerge, 1 }, .{ Qkv, qkv_registrations.len }, .{ NaxAttn, nax_registrations.len }, .{ Lane, lane_registrations.len }, .{ BatchedDescSplit, batched_split_registrations.len }, .{ BatchedDescMerge, batched_merge_registrations.len }, .{ BatchedGroupAttn, group_attn_registrations.len } }) |fam| {
         for (set.kernels.items[at..][0..fam[1]]) |k| {
             const t: *fam[0] = @ptrCast(@alignCast(k.ctx));
             // The NAX wrappers decline on a GPU without NAX.

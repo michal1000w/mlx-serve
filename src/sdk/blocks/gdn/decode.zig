@@ -14,11 +14,13 @@ const rht = @import("../../quant/hadamard/rht.zig");
 pub const HEADER = kernelSource("kernels/gdn/log1p.metal");
 
 /// The dtype every kernel here (GT) rounds the decay gate a + dt_bias -> g to. Under bf16
-/// activations it is the state's: a bf16 gate near one is exactly 1.0 and that head never
-/// forgets. f16-activation (Hadamard) packs keep the f16 gate their fidelity guard measured.
+/// activations f32 and f16 states both take an f32 gate (an f16/bf16 gate near one rounds to 1.0
+/// and that head stops forgetting); f16-activation (Hadamard) packs keep the f16 gate their fidelity guard measured.
 pub fn gateDtype(act: mlx.mlx_dtype, state: mlx.mlx_dtype) mlx.mlx_dtype {
-    return if (act == .bfloat16) state else act;
+    return if (act == .bfloat16) (if (state == .float16) .float32 else state) else act;
 }
+
+pub const FUSED_STEP_SOURCE = kernelSource("kernels/gdn/gdn_decode_fused_step.metal");
 
 pub const K1_SOURCE = kernelSource("kernels/gdn/decode_k1.metal");
 
@@ -177,7 +179,7 @@ pub fn recur(g: Geometry, in: Inputs, s: mlx.mlx_stream) !?Recur {
     for ([_]mlx.mlx_array{ in.a, in.b, in.conv_state, in.conv_w, in.A_log, in.dt_bias, in.q_scale, in.k_scale }) |arr|
         if (mlx.mlx_array_dtype(arr) != dt) return null;
     const st = mlx.mlx_array_dtype(in.ssm_state);
-    if (st != dt and st != .float32) return null;
+    if (st != dt and st != .float32 and st != .float16) return null;
     if (!inputsFit(g, 1, in, false)) return null;
     if (k1_cache == null) k1_cache = try makeKernel("msv_gdn_decode_recur", &.{ "qkv", "a_in", "b_in", "conv_state", "state_in", "conv_w", "A_log", "dt_bias", "q_scale", "k_scale" }, &.{ "y", "conv_out", "state_out" }, K1_SOURCE, HEADER);
     const key = CfgKey{ .g = g, .dt = dt, .st = st };
@@ -269,7 +271,7 @@ fn seqDtypes(g: Geometry, t_len: c_int, in: Inputs) ?CfgKey {
     for ([_]mlx.mlx_array{ in.a, in.b, in.conv_state, in.conv_w, in.A_log, in.dt_bias, in.q_scale, in.k_scale }) |arr|
         if (mlx.mlx_array_dtype(arr) != dt) return null;
     const st = mlx.mlx_array_dtype(in.ssm_state);
-    if (st != dt and st != .float32) return null;
+    if (st != dt and st != .float32 and st != .float16) return null;
     if (!inputsFit(g, t_len, in, false)) return null;
     return .{ .g = g, .dt = dt, .st = st };
 }
@@ -557,7 +559,7 @@ pub fn recurSeqFold(g: Geometry, t_len: c_int, in: Inputs, swish: bool, s: mlx.m
         if (mlx.mlx_array_dtype(arr) != dt) return null;
     if (mlx.mlx_array_dtype(in.eps) != .float32) return null;
     const st = mlx.mlx_array_dtype(in.ssm_state);
-    if (st != dt and st != .float32) return null;
+    if (st != dt and st != .float32 and st != .float16) return null;
     if (!inputsFit(g, t_len, in, true)) return null;
     if (k1f_cache == null) k1f_cache = try makeKernel("msv_gdn_decode_recur_seq_fold", &.{ "qkv", "a_in", "b_in", "conv_state", "state_in", "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "z", "norm_w", "eps" }, &.{ "gated", "conv_out", "state_out", "state_seq", "conv_in" }, K1S_FOLD_SOURCE, HEADER);
     const key = FoldKey{ .k = .{ .g = g, .dt = dt, .st = st }, .swish = swish, .nt = foldNt() };
@@ -599,4 +601,183 @@ pub fn recurSeqFold(g: Geometry, t_len: c_int, in: Inputs, swish: bool, s: mlx.m
         if (!mlx.errorPending()) fold_ok[idx] = true;
     }
     return .{ .gated = out[0], .conv_state = out[1], .ssm_state = out[2], .state_seq = out[3], .conv_input = out[4] };
+}
+
+pub const BatchedStepResult = struct {
+    gated: mlx.mlx_array,
+    conv_state: mlx.mlx_array,
+    ssm_state: mlx.mlx_array,
+};
+
+pub const BatchedStepArgs = struct {
+    qkv: mlx.mlx_array,
+    qkv_off: c_int,
+    qkv_stride: c_int,
+    z: mlx.mlx_array,
+    z_off: c_int,
+    z_stride: c_int,
+    a: mlx.mlx_array,
+    a_off: c_int,
+    a_stride: c_int,
+    b: mlx.mlx_array,
+    b_off: c_int,
+    b_stride: c_int,
+    conv_state: mlx.mlx_array,
+    ssm_state: mlx.mlx_array,
+    conv_w: mlx.mlx_array,
+    A_log: mlx.mlx_array,
+    dt_bias: mlx.mlx_array,
+    q_scale: mlx.mlx_array,
+    k_scale: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    eps: mlx.mlx_array,
+    batch: c_int,
+    swish: bool,
+};
+
+const BatchedStepKey = struct {
+    g: Geometry,
+    dt: mlx.mlx_dtype,
+    st: mlx.mlx_dtype,
+    batch: c_int,
+    qs: c_int,
+    qo: c_int,
+    zs: c_int,
+    zo: c_int,
+    as: c_int,
+    ao: c_int,
+    bs: c_int,
+    bo: c_int,
+    swish: bool,
+};
+
+var batched_step_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var batched_step_cfgs: [16]?mlx.mlx_fast_metal_kernel_config = @splat(null);
+var batched_step_cfg_keys: [16]BatchedStepKey = std.mem.zeroes([16]BatchedStepKey);
+var batched_step_next: usize = 0;
+pub var batched_step_engaged: bool = false;
+
+/// Single-dispatch batched S=1 GDN step: conv1d + SiLU + Q/K RMS norm + decay/beta gate +
+/// vectorized streaming delta-rule recurrence + gated RMS norm epilogue. One 256-thread TG per
+/// (batch, hv) with `B` in grid.y so a single compiled pipeline serves every batch size.
+pub fn batchedDecodeStep(g: Geometry, in: BatchedStepArgs, s: mlx.mlx_stream) !?BatchedStepResult {
+    if (!mlx.streamIsGpu(s) or mlx.cudaAvailable()) return null;
+    if (in.batch < 1 or g.dk != 128 or g.dv != 128 or g.hk < 1 or g.hv < 1 or @rem(g.hv, g.hk) != 0) return null;
+    for ([_]mlx.mlx_array{ in.qkv, in.z, in.a, in.b, in.conv_state, in.ssm_state, in.conv_w, in.A_log, in.dt_bias, in.q_scale, in.k_scale, in.norm_w, in.eps }) |arr|
+        if (arr.ctx == null) return null;
+    const dt = mlx.mlx_array_dtype(in.qkv);
+    if (dt != .bfloat16 and dt != .float16) return null;
+    for ([_]mlx.mlx_array{ in.z, in.a, in.b, in.conv_state, in.conv_w, in.dt_bias, in.q_scale, in.k_scale, in.norm_w }) |arr|
+        if (mlx.mlx_array_dtype(arr) != dt) return null;
+    const a_dt = mlx.mlx_array_dtype(in.A_log);
+    if (a_dt != dt and a_dt != .float32) return null;
+    if (mlx.mlx_array_dtype(in.eps) != .float32) return null;
+    const st = mlx.mlx_array_dtype(in.ssm_state);
+    if (st != dt and st != .float32 and st != .float16) return null;
+
+    const c_dim: c_int = 2 * g.hk * g.dk + g.hv * g.dv;
+    const vd: c_int = g.hv * g.dv;
+    if (in.qkv_off < 0 or in.qkv_off + c_dim > in.qkv_stride) return null;
+    if (in.z_off < 0 or in.z_off + vd > in.z_stride) return null;
+    // The norm-gate epilogue loads z via vec<T, 4>; require 4-element alignment for every row.
+    if (@rem(in.z_stride, 4) != 0 or @rem(in.z_off, 4) != 0) return null;
+    if (in.a_off < 0 or in.a_off + g.hv > in.a_stride) return null;
+    if (in.b_off < 0 or in.b_off + g.hv > in.b_stride) return null;
+
+    const b_u: usize = @intCast(in.batch);
+    if (mlx.mlx_array_size(in.qkv) != b_u * @as(usize, @intCast(in.qkv_stride))) return null;
+    if (mlx.mlx_array_size(in.z) != b_u * @as(usize, @intCast(in.z_stride))) return null;
+    if (mlx.mlx_array_size(in.a) != b_u * @as(usize, @intCast(in.a_stride))) return null;
+    if (mlx.mlx_array_size(in.b) != b_u * @as(usize, @intCast(in.b_stride))) return null;
+    if (mlx.mlx_array_size(in.conv_state) != b_u * 3 * @as(usize, @intCast(c_dim))) return null;
+    if (mlx.mlx_array_size(in.ssm_state) != b_u * @as(usize, @intCast(g.hv * g.dv * g.dk))) return null;
+    if (mlx.mlx_array_size(in.conv_w) != @as(usize, @intCast(c_dim * 4))) return null;
+    if (mlx.mlx_array_size(in.A_log) != @as(usize, @intCast(g.hv)) or mlx.mlx_array_size(in.dt_bias) != @as(usize, @intCast(g.hv))) return null;
+    if (mlx.mlx_array_ndim(in.q_scale) != 0 or mlx.mlx_array_ndim(in.k_scale) != 0 or mlx.mlx_array_ndim(in.eps) != 0) return null;
+    if (mlx.mlx_array_size(in.norm_w) != @as(usize, @intCast(g.dv))) return null;
+
+    if (batched_step_kernel == null) {
+        batched_step_kernel = try makeKernel(
+            "msv_gdn_decode_fused_step",
+            &.{ "qkv", "z", "a_in", "b_in", "conv_state", "state_in", "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "norm_w", "eps" },
+            &.{ "gated", "conv_out", "state_out" },
+            FUSED_STEP_SOURCE,
+            HEADER,
+        );
+    }
+
+    const key = BatchedStepKey{
+        .g = g,
+        .dt = dt,
+        .st = st,
+        .batch = in.batch,
+        .qs = in.qkv_stride,
+        .qo = in.qkv_off,
+        .zs = in.z_stride,
+        .zo = in.z_off,
+        .as = in.a_stride,
+        .ao = in.a_off,
+        .bs = in.b_stride,
+        .bo = in.b_off,
+        .swish = in.swish,
+    };
+    const cfg: mlx.mlx_fast_metal_kernel_config = blk: {
+        for (batched_step_cfgs, batched_step_cfg_keys) |maybe_c, k| {
+            if (maybe_c) |c| if (std.meta.eql(k, key)) break :blk c;
+        }
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ in.batch, 1, vd }, 3, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ in.batch, 3, c_dim }, 3, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ in.batch, g.hv, g.dv, g.dk }, 4, st));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, g.hv * 256, in.batch, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "StT", st));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "GT", gateDtype(dt, st)));
+        inline for (.{
+            .{ "HK", g.hk },
+            .{ "HV", g.hv },
+            .{ "DK", g.dk },
+            .{ "DV", g.dv },
+            .{ "C", c_dim },
+            .{ "QS", in.qkv_stride },
+            .{ "QO", in.qkv_off },
+            .{ "ZS", in.z_stride },
+            .{ "ZO", in.z_off },
+            .{ "AS", in.a_stride },
+            .{ "AO", in.a_off },
+            .{ "BS", in.b_stride },
+            .{ "BO", in.b_off },
+            .{ "SWISH", @as(c_int, @intFromBool(in.swish)) },
+        }) |kv| {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, kv[0], kv[1]));
+        }
+        if (batched_step_cfgs[batched_step_next]) |old| _ = mlx.mlx_fast_metal_kernel_config_free(old);
+        batched_step_cfgs[batched_step_next] = c;
+        batched_step_cfg_keys[batched_step_next] = key;
+        batched_step_next = (batched_step_next + 1) % batched_step_cfgs.len;
+        break :blk c;
+    };
+
+    const inputs = [_]mlx.mlx_array{
+        in.qkv,      in.z,          in.a,       in.b,       in.conv_state, in.ssm_state,
+        in.conv_w,   in.A_log,      in.dt_bias, in.q_scale, in.k_scale,    in.norm_w,
+        in.eps,
+    };
+    const v = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(v);
+    var o = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(o);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&o, batched_step_kernel.?, v, cfg, s));
+    var gated = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(gated);
+    var conv_out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(conv_out);
+    var state_out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(state_out);
+    try mlx.check(mlx.mlx_vector_array_get(&gated, o, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&conv_out, o, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&state_out, o, 2));
+    return .{ .gated = gated, .conv_state = conv_out, .ssm_state = state_out };
 }

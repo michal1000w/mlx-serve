@@ -36,6 +36,7 @@ const verifySharedProjection = verify_projection.verifySharedProjection;
 const verifyQmmNaxAvailable = @import("../../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable;
 const swigluClampLimit = @import("../../../sdk/blocks/mlp/activations.zig").swigluClampLimit;
 const swigluFusedEnabled = @import("../../../sdk/blocks/mlp/fused_activations.zig").swigluFusedEnabled;
+const swigluJoined = @import("../../../sdk/blocks/mlp/fused_activations.zig").swigluJoined;
 const swigluSigTable = @import("../../../sdk/blocks/mlp/fused_activations.zig").swigluSigTable;
 const moeFp4DecodeEligible = @import("../../../sdk/blocks/moe/decode.zig").moeFp4DecodeEligible;
 const gatherExpertMm = @import("../../../sdk/blocks/moe/experts.zig").gatherExpertMm;
@@ -76,10 +77,19 @@ pub fn moeRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpW
 pub fn moeSharedDown(self: *Trunk, comptime proj: SharedProjKind, x: mlx.mlx_array, mw: *const MoeMlpWeights, widths: []const c_int) !?mlx.mlx_array {
     var gate: mlx.mlx_array = undefined;
     var up: mlx.mlx_array = undefined;
+    const xsh = mlx.getShape(x);
+    const batch_x: c_int = if (xsh.len >= 2) xsh[0] else 1;
+    const seq_x: c_int = if (xsh.len == 3) xsh[1] else 1;
     const rows: c_int = if (lastDim(x)) |d| @divExact(@as(c_int, @intCast(mlx.mlx_array_size(x))), @as(c_int, @intCast(d))) else 0;
-    if (proj == .qmatmul and mw.shared_gu.w.ctx != null and rows > 0 and self.rowGroupServes(rows)) {
+    if (proj == .qmatmul and mw.shared_gu.w.ctx != null and rows > 0 and self.rowGroupServesBatch(batch_x, seq_x)) {
         const both = try self.qmatmul(x, mw.shared_gu.w, mw.shared_gu.s, mw.shared_gu.b);
         defer _ = mlx.mlx_array_free(both);
+        if (mw.shared_gu.widths[0] == mw.shared_gu.widths[1]) {
+            if (try swigluJoined(self.s, both)) |act| {
+                defer _ = mlx.mlx_array_free(act);
+                return self.moeSharedProject(proj, act, mw.shared_down_w, mw.shared_down_s, mw.shared_down_b, widths);
+            }
+        }
         gate = mlx.mlx_array_new();
         up = mlx.mlx_array_new();
         try mw.shared_gu.part(&gate, both, 0, self.s);
@@ -642,10 +652,40 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
                 try mlx.check(mlx.mlx_astype(&eid_u, sorted_inds, .uint32, self.s));
                 var tiles = try rows_fused.buildTiles(self.s, eid_u, bank_e, rows_fused.TILE_BM);
                 defer tiles.deinit();
-                const gb: rows_fused.Bank = .{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b, .bits = gate_qp.bits, .gs = gate_qp.group_size, .expert_scale = mw.gate_expert_scale };
-                const ub: rows_fused.Bank = .{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b, .bits = up_qp.bits, .gs = up_qp.group_size, .expert_scale = mw.up_expert_scale };
-                const db: rows_fused.Bank = .{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b, .bits = down_qp.bits, .gs = down_qp.group_size };
-                if (try rows_fused.fusedGateUp(self.s, x_flat, gb, ub, row_map, tiles, .{ .clamp_limit = clamp_lim })) |act_f| {
+                const bv = mw.bank_views;
+                const gb: rows_fused.Bank = .{
+                    .w = mw.switch_gate_w,
+                    .s = mw.switch_gate_s,
+                    .b = mw.switch_gate_b,
+                    .bits = gate_qp.bits,
+                    .gs = gate_qp.group_size,
+                    .expert_scale = mw.gate_expert_scale,
+                    .v_w = if (bv) |v| v.gate.w else .{},
+                    .v_s = if (bv) |v| v.gate.s else .{},
+                    .v_b = if (bv) |v| v.gate.b else .{},
+                };
+                const ub: rows_fused.Bank = .{
+                    .w = mw.switch_up_w,
+                    .s = mw.switch_up_s,
+                    .b = mw.switch_up_b,
+                    .bits = up_qp.bits,
+                    .gs = up_qp.group_size,
+                    .expert_scale = mw.up_expert_scale,
+                    .v_w = if (bv) |v| v.up.w else .{},
+                    .v_s = if (bv) |v| v.up.s else .{},
+                    .v_b = if (bv) |v| v.up.b else .{},
+                };
+                const db: rows_fused.Bank = .{
+                    .w = mw.switch_down_w,
+                    .s = mw.switch_down_s,
+                    .b = mw.switch_down_b,
+                    .bits = down_qp.bits,
+                    .gs = down_qp.group_size,
+                    .v_w = if (bv) |v| v.down.w else .{},
+                    .v_s = if (bv) |v| v.down.s else .{},
+                    .v_b = if (bv) |v| v.down.b else .{},
+                };
+                if (try rows_fused.fusedGateUp(self.s, x_flat, gb, ub, row_map, tiles, .{ .clamp_limit = clamp_lim, .wk = 4, .tn = 4 })) |act_f| {
                     defer _ = mlx.mlx_array_free(act_f);
                     if (try rows_fused.fusedDown(self.s, act_f, db, tiles, 4, 4)) |dn_f| {
                         fused_down = dn_f;
@@ -732,14 +772,28 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         defer _ = mlx.mlx_array_free(down_squeezed);
 
         const verify_reduce = self.verifyFeatureEnabled(.down_reduce, skip_shared, B, S);
+        var reduce_sd = mlx.mlx_array{ .ctx = null };
+        defer if (reduce_sd.ctx != null) {
+            _ = mlx.mlx_array_free(reduce_sd);
+        };
+        var reduce_gl = mlx.mlx_array{ .ctx = null };
+        defer if (reduce_gl.ctx != null) {
+            _ = mlx.mlx_array_free(reduce_gl);
+        };
+        const reduce_sh: ?@import("../../../sdk/blocks/moe/verify_kernels.zig").ReduceShared = if (!verify_reduce and !skip_shared and !shared_fused and mw.shared_expert_gate_w != null and !qwen4Standin().moe_shared and !mlx.cudaAvailable() and (B > 1 or S > 32) and B * S >= 2 and mlx.mlx_array_dtype(expert_x) == .bfloat16) blk_rsh: {
+            reduce_sd = (try self.moeSharedDown(.qmatmul, expert_x, mw, &.{})) orelse break :blk_rsh null;
+            reduce_gl = try self.qmatmul(expert_x, mw.shared_expert_gate_w.?, mw.shared_expert_gate_s orelse .{}, mw.shared_expert_gate_b orelse .{});
+            break :blk_rsh .{ .down = reduce_sd, .logit = reduce_gl };
+        } else null;
         const fused_sum = if (verify_reduce)
             try verifyExpertReduce(self.s, down_squeezed, inv_order, norm_scores)
         else
-            try moePrefillExpertReduce(self.s, down_squeezed, inv_order, norm_scores);
+            try @import("../../../sdk/blocks/moe/verify_kernels.zig").moePrefillExpertReduceShared(self.s, down_squeezed, inv_order, norm_scores, reduce_sh);
         if (fused_sum) |value| {
             _ = mlx.mlx_array_free(down_out);
             down_out = value;
             moe_reduced = true;
+            if (reduce_sh != null) shared_fused = true;
             const Once = struct {
                 var verify_logged = false;
                 var prefill_logged = false;
@@ -1077,15 +1131,25 @@ pub fn moeDecodeGatherQmvRows(
     const dshape = [_]c_int{ B, D };
     try mlx.check(mlx.mlx_reshape(&x_2d, expert_x, &dshape, 2, self.s));
 
+    const use_views = mw.bank_views != null and mw.gate_expert_scale.ctx == null and mw.up_expert_scale.ctx == null;
+    const gv_w = if (use_views) mw.bank_views.?.gate.w else mw.switch_gate_w;
+    const gv_s = if (use_views) mw.bank_views.?.gate.s else mw.switch_gate_s;
+    const gv_b = if (use_views) mw.bank_views.?.gate.b else mw.switch_gate_b;
+    const uv_w = if (use_views) mw.bank_views.?.up.w else mw.switch_up_w;
+    const uv_s = if (use_views) mw.bank_views.?.up.s else mw.switch_up_s;
+    const uv_b = if (use_views) mw.bank_views.?.up.b else mw.switch_up_b;
+    const dv_w = if (use_views) mw.bank_views.?.down.w else mw.switch_down_w;
+    const dv_s = if (use_views) mw.bank_views.?.down.s else mw.switch_down_s;
+    const dv_b = if (use_views) mw.bank_views.?.down.b else mw.switch_down_b;
     const act_3d = (try gatherQmvGateUpRows(
         self.s,
         x_2d,
-        mw.switch_gate_w,
-        mw.switch_gate_s,
-        mw.switch_gate_b,
-        mw.switch_up_w,
-        mw.switch_up_s,
-        mw.switch_up_b,
+        gv_w,
+        gv_s,
+        gv_b,
+        uv_w,
+        uv_s,
+        uv_b,
         inds_u32,
         gate_qp.bits,
         gate_qp.group_size,
@@ -1100,9 +1164,9 @@ pub fn moeDecodeGatherQmvRows(
     const sum_2d = (try gatherQmvDownReduceRows(
         self.s,
         act_3d,
-        mw.switch_down_w,
-        mw.switch_down_s,
-        mw.switch_down_b,
+        dv_w,
+        dv_s,
+        dv_b,
         inds_u32,
         scores_2d,
         down_qp.bits,

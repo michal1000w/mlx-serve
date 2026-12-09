@@ -52,6 +52,10 @@ pub fn forwardMoeBatchedVerify(self: *Trunk, token_arr: mlx.mlx_array, ctxs: []c
 }
 
 pub fn forwardMoeBatchedRows(self: *Trunk, token_arr: mlx.mlx_array, ctxs: []const *ForwardCtx, rope_offsets: []const u32, capture_ssm: bool, hidden_last: ?*mlx.mlx_array, hidden_all: ?*mlx.mlx_array) !mlx.mlx_array {
+    if (!capture_ssm and !decode_logged) {
+        decode_logged = true;
+        log.info("[batched] gdn batched decode engaged (slots={d})\n", .{ctxs.len});
+    }
     self.fwd_gen +%= 1;
     const N: c_int = @intCast(ctxs.len);
     std.debug.assert(ctxs.len == rope_offsets.len);
@@ -80,6 +84,12 @@ pub fn forwardMoeBatchedRows(self: *Trunk, token_arr: mlx.mlx_array, ctxs: []con
         for (ml, 0..) |*lw, l| kinds_buf[l] = .{ .linear = lw.is_linear, .ple = lw.ple != null };
         break :blk kinds_buf;
     };
+    const seq_len = mlx.getShape(token_arr)[1];
+    // Flush a non-matching persistent KV+QSA group before `ssmBindTickState` so a membership repack
+    // failure cannot leave a leaver unflushed with a bumped `member_gen`.
+    if (self.group_kv_qsa.live and (seq_len != 1 or capture_ssm or !self.group_kv_qsa.matches(self, ctxs))) {
+        try self.group_kv_qsa.flushAll(self);
+    }
     const bind = try group.ssmBindTickState(self.allocator, self.s, &self.ssm_group, ctxs, kinds, persist);
     const merged = bind.merged;
     defer if (bind.owned) {
@@ -106,16 +116,23 @@ pub fn forwardMoeBatchedRows(self: *Trunk, token_arr: mlx.mlx_array, ctxs: []con
     defer if (capture_ssm) {
         for (merged) |*m| ssmFreeSpecCapture(m);
     };
+    const group_kv = try self.group_kv_qsa.prepareTick(self, ctxs, seq_len, capture_ssm);
     const logits = self.forwardQwen4With(&bctx, token_arr) catch |e| {
+        if (group_kv) self.group_kv_qsa.abortTick(self);
         ple.discardDeferredPle(self, &bctx);
         return e;
     };
     errdefer {
+        if (group_kv) self.group_kv_qsa.abortTick(self);
         ple.discardDeferredPle(self, &bctx);
         _ = mlx.mlx_array_free(logits);
     }
     try ple.flushDeferredPle(self, &bctx);
-    try asyncEvalQsaHistory(self, ctxs, logits);
+    if (group_kv) {
+        try self.group_kv_qsa.finishTick(logits);
+    } else {
+        try asyncEvalQsaHistory(self, ctxs, logits);
+    }
 
     if (persist) {
         if (capture_ssm) {
@@ -183,11 +200,17 @@ pub fn batchedGdnReady(self: *const Trunk, ctxs: []const *ForwardCtx) bool {
 
 /// At the entry of every non-group forward: a member's live row goes back to its own entries first.
 pub fn ssmGroupRelease(self: *Trunk, ctx: *ForwardCtx) !void {
+    try self.group_kv_qsa.flushForCtx(self, ctx);
     try group.ssmGroupReleaseCtx(&self.ssm_group, self.s, ctx);
 }
 
 pub fn ssmGroupDrop(self: *Trunk, entries: []SSMCacheEntry) void {
-    group.ssmGroupDropMember(&self.ssm_group, self.s, entries) catch {};
+    self.group_kv_qsa.dropEntries(entries);
+    group.ssmGroupDropMember(&self.ssm_group, self.s, entries) catch {
+        // `ssmGroupDropMember`'s fallback exports survivors and bumps their `member_gen`: flush KV+QSA
+        // immediately so no surviving member is left with a stale `member_gen`.
+        self.group_kv_qsa.flushAll(self) catch self.group_kv_qsa.clear();
+    };
 }
 
 /// One layer's per-slot recurrent state merged into a batch-N entry.

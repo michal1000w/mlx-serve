@@ -292,6 +292,7 @@ pub fn modelConfig(p: *const abi.Parsed) ModelConfig {
         // Recurrent layers: the slots get SSM entries, the prefix cache keeps checkpoints.
         .has_hybrid_layers = p.cache.ssm_state.entries > 0,
         .ssm_state_f32 = p.cache.ssm_state.dtype == .f32,
+        .ssm_state_fp16 = p.cache.ssm_state.dtype == .f16,
         .pooling_mode = switch (p.embed.pooling) {
             .unset => null,
             .mean => .mean,
@@ -406,6 +407,7 @@ pub fn reparseWithSpan(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, 
     if (b.parsed.weights.prefix.len > 0) config.weight_prefix = b.parsed.weights.prefix.slice();
     config.has_hybrid_layers = b.parsed.cache.ssm_state.entries > 0;
     config.ssm_state_f32 = b.parsed.cache.ssm_state.dtype == .f32;
+    config.ssm_state_fp16 = b.parsed.cache.ssm_state.dtype == .f16;
     if (b.table.cache.layout != null) {
         config.layer_is_global = @splat(false);
         config.num_kv_shared_layers = 0;

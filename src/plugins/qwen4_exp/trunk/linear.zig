@@ -136,6 +136,12 @@ pub fn rowGroupServes(self: *const Trunk, rows: c_int) bool {
     return rows <= FUSED_ROWS_MAX_M;
 }
 
+/// Batched decode ticks past 16 slots also use the joined weight matrices (`la.in`, `fa.qkv`, `mw.shared_gu`)
+/// so a single GEMM replaces 2-4 separate projections per layer without altering small-batch or tape-pinned paths.
+pub fn rowGroupServesBatch(self: *const Trunk, batch: c_int, seq_len: c_int) bool {
+    return self.rowGroupServes(batch * seq_len) or (batch > 16 and seq_len == 1);
+}
+
 /// Attention projection with the decode-only requant (`batch == 1 and !is_prefill`: serial decode and verify).
 pub inline fn attnProj(self: *Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, decode_shape: bool, layer: u32) !mlx.mlx_array {
     if (decode_shape and sc.ctx == null and decode_attn_quant.decodeAttnQuantEnabled()) {

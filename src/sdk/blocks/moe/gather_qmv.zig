@@ -5,6 +5,7 @@ const std = @import("std");
 const env = @import("../../../env.zig");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
+const KernelCfgCache = @import("../../../mlx/kernel_cache.zig").KernelCfgCache;
 const log = @import("../../util/log.zig");
 const QuantMode = @import("../../quant/params.zig").QuantMode;
 const fp4 = @import("../../quant/fp4.zig");
@@ -185,12 +186,7 @@ pub fn affineQmvPackUnits(K: c_int, bits: u32) c_int {
 pub const Scales = moe_fp4.Scales;
 
 const GateUpCfgKey = struct { rows: c_int, topk: c_int, n: c_int, k: c_int, bits: u32, gs: u32, dtype: mlx.mlx_dtype, one_row: bool, limit: u32, gscale: bool, uscale: bool };
-const GateUpCfgSlot = struct {
-    cfg: ?mlx.mlx_fast_metal_kernel_config = null,
-    key: GateUpCfgKey = std.mem.zeroes(GateUpCfgKey),
-};
-/// One slot per layout: the single-row decode and the rows tick alternate in a batched server.
-var gateup_cfg: [2]GateUpCfgSlot = .{ .{}, .{} };
+var gateup_cfgs = KernelCfgCache(GateUpCfgKey, 1, 16){};
 var gqmv_gateup_engaged: bool = false;
 
 pub fn gatherQmvGateUpEnabled() bool {
@@ -307,10 +303,9 @@ pub fn gateUpLaunch(
     if (@rem(N, sgs_per_tg) != 0) return null;
 
     const key = GateUpCfgKey{ .rows = rows, .topk = topk, .n = N, .k = K, .bits = bits, .gs = group_size, .dtype = xd, .one_row = one_row, .limit = scales.clamp, .gscale = scales.gate != null, .uscale = scales.up != null };
-    const slot = &gateup_cfg[@intFromBool(one_row)];
-    if (slot.cfg == null or !std.meta.eql(slot.key, key)) {
-        if (slot.cfg) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    const cfg = if (gateup_cfgs.get(key)) |hit| hit[0] else blk: {
         const config = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
         if (one_row) {
             const y_shape = [_]c_int{ topk, N };
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &y_shape, 2, xd));
@@ -329,8 +324,9 @@ pub fn gateUpLaunch(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "LIMIT", @intCast(scales.clamp)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GSCALE", @intFromBool(scales.gate != null)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "USCALE", @intFromBool(scales.up != null)));
-        slot.* = .{ .cfg = config, .key = key };
-    }
+        gateup_cfgs.put(key, .{config});
+        break :blk config;
+    };
 
     const sigtab = try swigluSigTable(s, xd, std.heap.c_allocator);
     const K_arr = cachedScalarInt(K);
@@ -347,7 +343,7 @@ pub fn gateUpLaunch(
     const kernel = try getGatherQmvGateUpKernel(d);
     var outputs_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outputs_vec);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, slot.cfg.?, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, cfg, s));
     if (mlx.mlx_vector_array_size(outputs_vec) != 1) return error.MetalKernelBadOutputCount;
     var y = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(y);

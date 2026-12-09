@@ -1781,36 +1781,44 @@ fn plantRows(v: []f64, k: usize) void {
     };
 }
 
-const reduce_launch = metal.Launch{ .name = "verify_expert_reduce", .inputs = &.{ "down", "inverse", "scores" }, .outputs = &.{"y"}, .source = vk.VERIFY_EXPERT_REDUCE_SOURCE, .tg_bytes = 0, .m1 = 928, .m2 = 928 };
+const reduce_launch = metal.Launch{ .name = "verify_expert_reduce", .inputs = &.{ "down", "inverse", "scores", "sdown", "glog" }, .outputs = &.{"y"}, .source = vk.VERIFY_EXPERT_REDUCE_SOURCE, .tg_bytes = 0, .m1 = 928, .m2 = 928 };
 
 /// `verify_expert_reduce`: the routed down rows unsorted, weighted and summed over the top-k in bf16, MLX's eight
-/// partial sums (col_reduce_small). Rows are tokens, n = hidden, k = top-k.
+/// partial sums (col_reduce_small), optionally fusing `sigmoid(glog) * sdown`. Rows are tokens, n = hidden, k = top-k.
 const Reduce = struct {
     rig: metal.Rig,
     launch: *const metal.Launch = &reduce_launch,
+    shared: bool = false,
     shape: Shape = undefined,
     down: []f64 = &.{},
     inverse: []f64 = &.{},
     scores: []f64 = &.{},
-    args: [3]mlx.mlx_array = undefined,
+    sdown: []f64 = &.{},
+    glog: []f64 = &.{},
+    args: [5]mlx.mlx_array = undefined,
 
     fn init(a: std.mem.Allocator) Reduce {
         return .{ .rig = metal.Rig.init(a) };
     }
 
+    fn initShared(a: std.mem.Allocator) Reduce {
+        return .{ .rig = metal.Rig.init(a), .shared = true };
+    }
+
     pub fn deinit(self: *Reduce) void {
         const a = self.rig.a;
         self.rig.deinit();
-        for ([_][]f64{ self.down, self.inverse, self.scores }) |s| a.free(s);
+        for ([_][]f64{ self.down, self.inverse, self.scores, self.sdown, self.glog }) |s| a.free(s);
     }
 
-    pub fn geometry(_: *const Reduce, shape: Shape) ?metal.Geometry {
+    pub fn geometry(self: *const Reduce, shape: Shape) ?metal.Geometry {
         if (shape.rows < 2 or shape.n == 0 or shape.k == 0) return null;
         var g = metal.Geometry{ .grid = .{ @intCast(shape.rows * shape.n), 1, 1 }, .tg = .{ 256, 1, 1 } };
         g.out(&.{ 1, @intCast(shape.rows), @intCast(shape.n) }, .bfloat16);
         g.dtype("T", .bfloat16);
         g.int("TOPK", shape.k);
         g.int("H", shape.n);
+        g.int("SHARED", @intFromBool(self.shared));
         return g;
     }
 
@@ -1818,7 +1826,7 @@ const Reduce = struct {
         if (self.geometry(shape) == null) return false;
         const a = self.rig.a;
         self.shape = shape;
-        for ([_]*[]f64{ &self.down, &self.inverse, &self.scores }) |p| {
+        for ([_]*[]f64{ &self.down, &self.inverse, &self.scores, &self.sdown, &self.glog }) |p| {
             a.free(p.*);
             p.* = &.{};
         }
@@ -1829,6 +1837,10 @@ const Reduce = struct {
         host.uniformInto(rng, self.down, -2, 2, .bfloat16);
         self.scores = try a.alloc(f64, m);
         host.uniformInto(rng, self.scores, 0, 1, .bfloat16);
+        self.sdown = try a.alloc(f64, shape.rows * shape.n);
+        host.uniformInto(rng, self.sdown, -2, 2, .bfloat16);
+        self.glog = try a.alloc(f64, shape.rows);
+        host.uniformInto(rng, self.glog, -3, 3, .bfloat16);
         const perm = try a.alloc(u32, m);
         defer a.free(perm);
         for (perm, 0..) |*p, i| p.* = @intCast(i);
@@ -1843,6 +1855,11 @@ const Reduce = struct {
                 const row: usize = perm[t * shape.k];
                 self.down[row * h + p[0]] = p[1];
             }
+            if (self.shared and shape.rows >= 3) {
+                self.sdown[0 * h + 1] = std.math.nan(f64);
+                self.sdown[1 * h + 2] = std.math.inf(f64);
+                self.glog[2] = std.math.nan(f64);
+            }
         }
         const rig = &self.rig;
         rig.reset();
@@ -1850,6 +1867,8 @@ const Reduce = struct {
             try rig.input(.bfloat16, &.{ @intCast(m), @intCast(shape.n) }, self.down),
             try rig.input(.uint32, &.{@intCast(m)}, self.inverse),
             try rig.input(.bfloat16, &.{ 1, @intCast(shape.rows), @intCast(shape.k) }, self.scores),
+            try rig.input(.bfloat16, &.{ 1, @intCast(shape.rows), @intCast(shape.n) }, self.sdown),
+            try rig.input(.bfloat16, &.{ 1, @intCast(shape.rows), 1 }, self.glog),
         };
         return true;
     }
@@ -1876,23 +1895,38 @@ const Reduce = struct {
                 y.* += self.down[row * h + c] * self.scores[at];
                 m.* += @abs(self.down[row * h + c] * self.scores[at]);
             }
+            if (self.shared) {
+                const sg = 1.0 / (1.0 + @exp(-self.glog[r]));
+                const sh_add = sg * self.sdown[p];
+                y.* += sh_add;
+                m.* += @abs(sh_add);
+            }
         }
     }
 
-    /// take (unsort) -> multiply by the scores -> sum over the top-k, MLX's ops in bf16.
+    /// take (unsort) -> multiply by the scores -> sum over the top-k (+ optional sigmoid(glog)*sdown), MLX's ops in bf16.
     pub fn replaced(self: *Reduce) ![]const u8 {
         const s = self.rig.stream();
         var g = ops.Graph.init(self.rig.a, s);
         defer g.deinit();
         const x = self.args;
         const rows = try g.reshape(try g.take(x[0], x[1], 0), &.{ 1, @intCast(self.shape.rows), @intCast(self.shape.k), @intCast(self.shape.n) });
-        return self.rig.bytesOf(&.{try g.sum(try g.mul(rows, try g.expandDims(x[2], -1)), -2, false)});
+        var sum = try g.sum(try g.mul(rows, try g.expandDims(x[2], -1)), -2, false);
+        if (self.shared) {
+            sum = try g.add(sum, try g.mul(try g.sigmoid(x[4]), x[3]));
+        }
+        return self.rig.bytesOf(&.{sum});
     }
 
     fn wrapper(self: *Reduce) ![]const u8 {
         const s = self.rig.stream();
         const x = self.args;
-        const y = (if (self.shape.rows <= 32) try vk.verifyExpertReduce(s, x[0], x[1], x[2]) else try vk.moePrefillExpertReduce(s, x[0], x[1], x[2])) orelse return error.Declined;
+        const y = (if (self.shared)
+            try vk.moePrefillExpertReduceShared(s, x[0], x[1], x[2], .{ .down = x[3], .logit = x[4] })
+        else if (self.shape.rows <= 32)
+            try vk.verifyExpertReduce(s, x[0], x[1], x[2])
+        else
+            try vk.moePrefillExpertReduce(s, x[0], x[1], x[2])) orelse return error.Declined;
         defer _ = mlx.mlx_array_free(y);
         return self.rig.bytesOf(&.{y});
     }
@@ -2138,6 +2172,7 @@ fn registerVerify(set: *kc.Set) !void {
     try set.add(Reduce, .init(a), .{ .name = "verify_expert_reduce bf16 (top-10, hidden 2560)", .accum = .bf16, .depth = routeDepth, .out = .bf16, .replaces = reduce_chain, .served = &.{ .{ .rows = 4, .n = 2560, .k = 10 }, .{ .rows = 32, .n = 2560, .k = 10 }, .{ .rows = 1024, .n = 2560, .k = 10 } } }, null);
     try set.add(Reduce, .init(a), .{ .name = "verify_expert_reduce bf16 (top-8, hidden 2048)", .accum = .bf16, .depth = routeDepth, .out = .bf16, .replaces = reduce_chain, .served = &.{ .{ .rows = 8, .n = 2048, .k = 8 }, .{ .rows = 16, .n = 2048, .k = 8 }, .{ .rows = 512, .n = 2048, .k = 8 } } }, null);
     try set.add(Reduce, .init(a), .{ .name = "verify_expert_reduce bf16 (top-8, hidden 4096)", .accum = .bf16, .depth = routeDepth, .out = .bf16, .replaces = reduce_chain, .served = &.{ .{ .rows = 4, .n = 4096, .k = 8 }, .{ .rows = 512, .n = 4096, .k = 8 } } }, null);
+    try set.add(Reduce, .initShared(a), .{ .name = "verify_expert_reduce bf16 + gated shared (top-8, hidden 2048)", .accum = .bf16, .depth = routeDepth, .out = .bf16, .replaces = "take -> mul -> sum + sigmoid(glog) * sdown", .served = &.{ .{ .rows = 64, .n = 2048, .k = 8 }, .{ .rows = 128, .n = 2048, .k = 8 } } }, null);
     const argsort = "argsort -> argsort (inverse), take, floor_divide (MLX, stable)";
     try set.add(Route, .init(a, .pack, 512), routeSpec("verify_route_pack (top-10, 2..32 tokens)", &.{ .{ .rows = 2, .n = 1, .k = 10 }, .{ .rows = 8, .n = 1, .k = 10 }, .{ .rows = 32, .n = 1, .k = 10 } }, argsort), null);
     const prefill: []const Shape = &.{ .{ .rows = 33, .n = 1, .k = 8 }, .{ .rows = 1000, .n = 1, .k = 8 } };
@@ -3864,6 +3899,15 @@ test "kernel contract moe: each verify launch is its wrapper's bytes, the prefil
         var t = Reduce.init(a);
         defer t.deinit();
         try std.testing.expect(try t.prepare(shape, .random, 7));
+        try t.run();
+        const ours = try a.dupe(u8, t.rig.outputBytes());
+        defer a.free(ours);
+        try std.testing.expectEqualSlices(u8, try t.wrapper(), ours);
+    }
+    {
+        var t = Reduce.initShared(a);
+        defer t.deinit();
+        try std.testing.expect(try t.prepare(.{ .rows = 64, .n = 2048, .k = 8 }, .random, 7));
         try t.run();
         const ours = try a.dupe(u8, t.rig.outputBytes());
         defer a.free(ours);

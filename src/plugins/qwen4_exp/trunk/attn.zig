@@ -26,7 +26,9 @@ const qsaSlotAttn = @import("../qsa/sparse_attn.zig").qsaSlotAttn;
 const standinRef = @import("../../../sdk/diag/standin.zig").standinRef;
 const fusedQkNormRope = @import("../../../sdk/blocks/rope/qk_norm_rope.zig").fusedQkNormRope;
 const fusedQkNormRope256 = @import("../../../sdk/blocks/rope/qk_norm_rope.zig").fusedQkNormRope256;
+const fusedQkNormRope256Batched = @import("../../../sdk/blocks/rope/qk_norm_rope.zig").fusedQkNormRope256Batched;
 const qkNormRopeFusedEnabled = @import("../../../sdk/blocks/rope/qk_norm_rope.zig").qkNormRopeFusedEnabled;
+const ropeAngleDynamic = @import("../../../sdk/blocks/rope/qk_norm_rope.zig").ropeAngleDynamic;
 const ropeAngleRows = @import("../../../sdk/blocks/rope/qk_norm_rope.zig").ropeAngleRows;
 const MropeCosSin = @import("../../../sdk/blocks/rope/mrope.zig").MropeCosSin;
 const mropeContext = @import("../../../engines/mlx/methods/mrope.zig").mropeContext;
@@ -86,7 +88,7 @@ pub fn gatedFullAttnProjected(
     defer for (joined) |a| if (a.ctx != null) {
         _ = mlx.mlx_array_free(a);
     };
-    if (projected == null and fa.qkv.w.ctx != null and self.rowGroupServes(batch * seq_len)) {
+    if (projected == null and fa.qkv.w.ctx != null and self.rowGroupServesBatch(batch, seq_len)) {
         const all = try self.qmatmul(x, fa.qkv.w, fa.qkv.s, fa.qkv.b);
         defer _ = mlx.mlx_array_free(all);
         for (&joined, 0..) |*p, i| {
@@ -230,6 +232,28 @@ pub fn gatedFullAttnProjected(
         k_rope = pair[1];
         fused_qk = true;
     }
+    // Batched decode hd-256 QK-norm + partial RoPE: one 2D-grid dispatch across all N slots.
+    if (!fused_qk and batch > 1 and seq_len == 1 and hd == 256 and
+        ctx.batch_rope_offsets != null and ctx.mrope_cos_cur == null and ctx.head_rope_pos.ctx == null and
+        fa.q_norm.ctx != null and fa.k_norm.ctx != null and
+        self.rms_eps_arr.ctx != null and qkNormRopeFusedEnabled())
+    blk: {
+        const off_arr = ctx.batch_rope_offsets.?;
+        const angles = if (self.batch_qk_angles.arr.ctx != null and self.batch_qk_angles.gen == self.fwd_gen and self.batch_qk_angles.rd == rope_dims and self.batch_qk_angles.batch == batch)
+            self.batch_qk_angles.arr
+        else b_ang: {
+            const fresh = ropeAngleDynamic(self.s, rope_dims, rope_base, rope_freqs, off_arr, batch, self.allocator, rope_mscale, 1.0) catch break :blk;
+            if (self.batch_qk_angles.arr.ctx != null) _ = mlx.mlx_array_free(self.batch_qk_angles.arr);
+            self.batch_qk_angles = .{ .gen = self.fwd_gen, .rd = rope_dims, .batch = batch, .arr = fresh };
+            break :b_ang fresh;
+        };
+        const pair = (fusedQkNormRope256Batched(self.s, queries, k_r, fa.q_norm, fa.k_norm, angles, self.rms_eps_arr, batch, h_count, kv_h, rope_dims) catch null) orelse break :blk;
+        _ = mlx.mlx_array_free(q_rope);
+        _ = mlx.mlx_array_free(k_rope);
+        q_rope = pair[0];
+        k_rope = pair[1];
+        fused_qk = true;
+    }
     if (!fused_qk) {
         // Q/K norms
         const q_normed = try self.rmsNorm(queries, fa.q_norm);
@@ -283,6 +307,11 @@ pub fn gatedFullAttnProjected(
     // shape the standard batched path builds. Everything downstream (gate,
     // o_proj, MLP) is batch-invariant and stays shared.
     if (ctx.batch_slots) |slots| {
+        if (self.group_kv_qsa.tick_active) {
+            const attn_out_g = try self.group_kv_qsa.stepAttn(self, layer, q_rope, k_rope, v_t, attn_scale);
+            defer _ = mlx.mlx_array_free(attn_out_g);
+            return self.gatedAttnTail(attn_out_g, gate, fa, flat_shape, batch, is_prefill, layer, skip_output);
+        }
         var attn_out_b = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(attn_out_b);
         {
@@ -416,7 +445,7 @@ pub fn gatedAttnTail(
     // in the elementwise kernel), then flatten the CONTIGUOUS product —
     // a free view. Flattening attn_t/gate first paid two REAL Copy
     // kernels per call (reshape of a transpose/split view).
-    if (self.config.attn_output_gate and flat_shape[0] * flat_shape[1] <= residual_norm.add_norm_max_rows) {
+    if (self.config.attn_output_gate) {
         if (try stridedSigmoidGateMul(self.s, attn_t, gate)) |gated_4d| {
             defer _ = mlx.mlx_array_free(gated_4d);
             var gated = mlx.mlx_array_new();

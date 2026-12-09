@@ -68,7 +68,7 @@ pub const PersistentSsmGroup = struct {
     live: bool = false,
 
     pub fn matches(self: *const PersistentSsmGroup, ctxs: []const *ForwardCtx) bool {
-        if (!self.live or self.n != ctxs.len) return false;
+        if (!self.live or self.n != ctxs.len or self.keys.len != ctxs.len) return false;
         for (ctxs, 0..) |c, i| {
             const entries = c.ssm_entries orelse return false;
             if (self.keys[i] != @intFromPtr(entries.ptr)) return false;
@@ -213,7 +213,7 @@ fn ssmUnbindEntries(group: *PersistentSsmGroup, entries: []SSMCacheEntry) void {
 
 fn ssmUnbindAll(group: *PersistentSsmGroup) void {
     if (!group.live) return;
-    for (group.member_entries) |entries| ssmUnbindEntries(group, entries);
+    for (group.member_entries) |entries| if (entries.len > 0) ssmUnbindEntries(group, entries);
 }
 
 fn ssmGroupAdopt(
@@ -330,7 +330,7 @@ fn ssmExportRow(s: mlx.mlx_stream, group: *PersistentSsmGroup, row: usize) !void
 
 fn ssmFindOldRow(group: *const PersistentSsmGroup, key: usize, gen: u64) ?usize {
     for (group.keys, 0..) |k, i| {
-        if (k == key and group.gens[i] == gen) return i;
+        if (k != 0 and k == key and group.gens[i] == gen) return i;
     }
     return null;
 }
@@ -372,8 +372,8 @@ fn ssmRepackMembers(
     members: []const SsmGroupMember,
     kinds: []const SsmMergeKind,
 ) !void {
-    var i: usize = 0;
-    while (i < group.n) : (i += 1) {
+    for (group.keys, 0..) |k, i| {
+        if (k == 0) continue;
         var found = false;
         for (members) |m| {
             if (ssmFindOldRow(group, m.key, m.gen) == i) {
@@ -485,7 +485,9 @@ fn ssmRepackMembers(
     }
 }
 
-pub fn ssmGroupDropMember(group: *PersistentSsmGroup, s: mlx.mlx_stream, entries: []SSMCacheEntry) !void {
+/// Tombstones a departing member's row in O(1) with zero GPU ops; the next batched tick repacks
+/// all survivors once instead of cascading N-1 unevaluated `concatenate` chains on burst exits.
+pub fn ssmGroupDropMember(group: *PersistentSsmGroup, _: mlx.mlx_stream, entries: []SSMCacheEntry) !void {
     if (!group.live) return;
     const key = @intFromPtr(entries.ptr);
     var row: ?usize = null;
@@ -497,30 +499,11 @@ pub fn ssmGroupDropMember(group: *PersistentSsmGroup, s: mlx.mlx_stream, entries
     }
     const r = row orelse return;
     ssmUnbindEntries(group, entries);
-    if (group.n == 1) {
-        group.clear();
-        return;
-    }
-    var keep: [MAX_BATCH_ROWS]SsmGroupMember = undefined;
-    var n_keep: usize = 0;
-    for (0..group.n) |i| {
-        if (i == r) continue;
-        keep[n_keep] = .{ .key = group.keys[i], .gen = group.gens[i], .entries = group.member_entries[i] };
-        n_keep += 1;
-    }
-    ssmRepackMembers(group.allocator, s, group, keep[0..n_keep], group.kinds) catch |err| {
-        var export_err: ?anyerror = null;
-        for (0..group.n) |i| {
-            if (i == r) continue;
-            ssmExportRow(s, group, i) catch |e| {
-                export_err = e;
-            };
-        }
-        ssmUnbindAll(group);
-        group.clear();
-        if (export_err) |e| return e;
-        return err;
-    };
+    group.keys[r] = 0;
+    group.gens[r] = 0;
+    group.member_entries[r] = &.{};
+    group.n -= 1;
+    if (group.n == 0) group.clear();
 }
 
 pub fn ssmGroupReleaseCtx(group: *PersistentSsmGroup, s: mlx.mlx_stream, ctx: *ForwardCtx) !void {
@@ -535,21 +518,13 @@ pub fn ssmGroupReleaseCtx(group: *PersistentSsmGroup, s: mlx.mlx_stream, ctx: *F
         }
     }
     const r = row orelse return;
-    if (group.n == 1) {
-        try ssmExportRow(s, group, r);
-        if (entries.len > 0) ctx.ssm_member_gen = entries[0].member_gen;
-        group.clear();
-        return;
-    }
-    var keep: [MAX_BATCH_ROWS]SsmGroupMember = undefined;
-    var n_keep: usize = 0;
-    for (0..group.n) |i| {
-        if (i == r) continue;
-        keep[n_keep] = .{ .key = group.keys[i], .gen = group.gens[i], .entries = group.member_entries[i] };
-        n_keep += 1;
-    }
-    try ssmRepackMembers(group.allocator, s, group, keep[0..n_keep], group.kinds);
+    try ssmExportRow(s, group, r);
     if (entries.len > 0) ctx.ssm_member_gen = entries[0].member_gen;
+    group.keys[r] = 0;
+    group.gens[r] = 0;
+    group.member_entries[r] = &.{};
+    group.n -= 1;
+    if (group.n == 0) group.clear();
 }
 
 /// The tick's bind: a stable membership returns the group's layers with no concat,
@@ -1476,6 +1451,7 @@ test "persistent group: drop failure exports survivor rows" {
     xfm.ssm_group.allocator = failing.allocator();
     xfm.ssmGroupDrop(slots[0].entries);
     xfm.ssm_group.allocator = drop_alloc;
+    try ssmGroupReleaseCtx(&xfm.ssm_group, s, &slots[1].ctx);
     try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(slots[1].entries[0].conv_state, want, s));
 }
 
@@ -1645,4 +1621,49 @@ pub fn ssmBindBatched(self: *Transformer, ctxs: []const *ForwardCtx, kinds: []co
         }
         try ssmSplitAll(self.s, bind.merged, ctxs, kinds);
     }
+}
+
+test "persistent group: burst drops defer repack to next tick with zero GPU ops per drop" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const s = mlx.gpuStream();
+    var cache = try KVCache.init(alloc, 1);
+    defer cache.deinit();
+    const kinds = try ssmTickKinds(alloc, 1);
+    defer alloc.free(kinds);
+    const total: usize = 20;
+    const keep_n: usize = 4;
+    var slots: [total]SsmTickSlot = undefined;
+    for (0..total) |i| {
+        slots[i] = try SsmTickSlot.init(alloc, s, kinds, &cache, @as(f32, @floatFromInt(i + 1)));
+        slots[i].bind();
+    }
+    defer for (&slots) |*sl| sl.deinit(alloc);
+    var ctxs: [total]*ForwardCtx = undefined;
+    for (0..total) |i| ctxs[i] = &slots[i].ctx;
+    var xfm = ssmTickStubXfm(alloc, s, true);
+    defer xfm.ssm_group.deinit();
+    try ssmTickBindXfm(&xfm, &ctxs, kinds);
+    try ssmTickBumpMerged(s, xfm.ssm_group.layers, kinds);
+
+    // Drop 16 departing members in a burst: must queue zero MLX ops instead of 16 cascading repacks.
+    const ops_before = mlx.op_count.load(.monotonic);
+    for (keep_n..total) |i| xfm.ssmGroupDrop(slots[i].entries);
+    const ops_after = mlx.op_count.load(.monotonic);
+    try std.testing.expectEqual(ops_before, ops_after);
+    try std.testing.expect(xfm.ssm_group.live);
+    try std.testing.expectEqual(keep_n, xfm.ssm_group.n);
+
+    // Next tick on the 4 survivors repacks once cleanly and preserves their exact bumped rows.
+    var keep_ctxs: [keep_n]*ForwardCtx = undefined;
+    for (0..keep_n) |i| keep_ctxs[i] = &slots[i].ctx;
+    try ssmTickBindXfm(&xfm, &keep_ctxs, kinds);
+    try std.testing.expectEqual(keep_n, xfm.ssm_group.n);
+    try std.testing.expectEqual(keep_n, xfm.ssm_group.keys.len);
+    for (0..keep_n) |i| {
+        try ssmGroupReleaseCtx(&xfm.ssm_group, s, keep_ctxs[i]);
+        try mlx.check(mlx.mlx_array_eval(slots[i].entries[0].conv_state));
+        try std.testing.expect(slots[i].entries[0].conv_state.ctx != null);
+    }
+    try std.testing.expect(!xfm.ssm_group.live);
 }

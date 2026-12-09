@@ -117,6 +117,7 @@ pub fn moduleStateBytes(sch: *Scheduler) u64 {
         if (entry.state != .ready) continue;
         const t = entry.transformer orelse continue;
         bytes += plugin_driver.stateBytes(t);
+        if (t.qwen4Trunk()) |qt| bytes += qt.group_kv_qsa.residentBytes();
     }
     return bytes;
 }

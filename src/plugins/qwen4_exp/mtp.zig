@@ -944,6 +944,8 @@ pub fn qwen4MtpForwardLive(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stre
     defer endMropeChunk(&ctx);
     const li: u32 = cfg.num_hidden_layers;
     const lw = &m.layer;
+    var pending: ?@import("hc_fused.zig").HcPending = null;
+    defer if (pending) |*pd| pd.deinit();
     var pre = try self.hcRead(h, &lw.hc_attn.?, batch, seq_len);
     defer pre.deinit();
     const attn_out = switch (lw.attn) {
@@ -951,24 +953,27 @@ pub fn qwen4MtpForwardLive(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stre
         .linear => return error.MtpLayerNotAttention,
     };
     defer _ = mlx.mlx_array_free(attn_out);
-    h = try self.hcWrite(h, attn_out, pre.inj, batch, seq_len);
-    var pre2 = try self.hcRead(h, &lw.hc_mlp.?, batch, seq_len);
+    try self.hcWriteOrDefer(&h, attn_out, pre.inj, batch, seq_len, lw.hc_mlp.?.inject_flat, &pending);
+    var pre2 = try self.hcReadPending(&h, &lw.hc_mlp.?, batch, seq_len, &pending);
     defer pre2.deinit();
     const mlp_out = switch (lw.mlp) {
         .moe => |*mw| try self.moeMLP(pre2.mixed, mw),
         .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
     };
     defer _ = mlx.mlx_array_free(mlp_out);
-    h = try self.hcWrite(h, mlp_out, pre2.inj, batch, seq_len);
+    try self.hcWriteOrDefer(&h, mlp_out, pre2.inj, batch, seq_len, m.mixer.inject_flat, &pending);
     qwen4MtpAdvance(live.cache, live.seq_offset, seq_len);
 
-    // History append wants the stream and nothing else: the mixer read and
-    // the vocab-wide projection are pure, so skipping them is free.
-    if (project == .none) return .{ .logits = .{ .ctx = null }, .stream = h };
+    // History append wants the stream and nothing else: flush pending HC write and skip mixer/lm_head.
+    if (project == .none) {
+        try self.hcFlush(&h, batch, seq_len, &pending);
+        return .{ .logits = .{ .ctx = null }, .stream = h };
+    }
     // Last-row-only: cut `h` HERE, so the mixer + lm_head see one row
-    // instead of S. Same values as slicing the outputs afterwards.
+    // instead of S. Flush any pending write before slicing rows.
     var out_seq: c_int = seq_len;
     if ((project == .last_row or project == .mixed_last_row) and seq_len > 1) {
+        try self.hcFlush(&h, batch, seq_len, &pending);
         const hs = mlx.getShape(h);
         var h_last = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(h_last);
@@ -988,7 +993,7 @@ pub fn qwen4MtpForwardLive(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stre
         out_seq = 1;
     }
 
-    const mix = try self.hcRead(h, &m.mixer, batch, out_seq);
+    const mix = try self.hcReadPending(&h, &m.mixer, batch, out_seq, &pending);
     if (mix.inj.ctx != null) _ = mlx.mlx_array_free(mix.inj);
     // Rerank draft: the mixer output IS the answer. Skipping
     // `lmHeadProject` here is the whole point — the 248320-wide 8-bit

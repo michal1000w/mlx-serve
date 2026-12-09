@@ -3,17 +3,17 @@
 
 - **Fusion engine (experimental), for agent fleets on Qwen4** (`qwen4_exp`, `qwen4`, `qwen4_moe`, and their `_text` variants). When several agents share a long system prompt, it is prefilled once and the other agents restore it, instead of every agent prefilling it again. To turn it on, open **Model Settings → Engine → "Fusion (experimental)"**. On an M2 Max with Qwen4-35B-A3B 8-bit and agents sharing a 4.4k-token prompt, total throughput went from 29–31 to 85–140 tok/s at 8–32 agents. The slowest first token went from 61–256 s to 8–15 s. Single-user speed is unchanged.
 - **The Benchmark panel runs several agents at once.** It has 1 to 32 concurrent agents, a shared-prefix toggle and an engine picker, and reports total tokens per second and first-token times.
-- **Agent fleets on GLM-5.3-Flash and DeepSeek-V4.1.** Up to 512 conversations share each decode step. Each expert's weights are read once for every agent routed to it through register-direct fused QMV-MMA and sparse QMV MoE kernels. Prompts that arrive together prefill in one weight-shared forward on both models, DeepSeek-V4.1 batches its indexer, window/compressed decode attention, and up-to-32-agent DSpark verification across agents, and GLM-5.3-Flash batches dense/sparse latent attention plus pre-projected KDA steps across agents (with optional `MLX_SERVE_KDA_STATE_FP16=1` for half-size recurrent state). Measured steady-state decode speed on a Mac Studio M3 Ultra (80-core GPU, 512 GB, macOS 27.2):
+- **Agent fleets on GLM-5.3-Flash, DeepSeek-V4.1, and Qwen4-35B-A3B.** Up to 512 conversations share each decode step. Each expert's weights are read once for every agent routed to it through register-direct fused QMV-MMA and sparse QMV MoE kernels. Prompts that arrive together prefill in one weight-shared forward, DeepSeek-V4.1 batches its indexer, window/compressed decode attention, and up-to-32-agent DSpark verification across agents, GLM-5.3-Flash batches dense/sparse latent attention plus pre-projected KDA steps (with optional `MLX_SERVE_KDA_STATE_FP16=1`), and Qwen4-35B-A3B runs single-dispatch batched GDN, 2D QK-norm+RoPE, vectorized hyper-connections, and persistent group KV+QSA attention (with optional `MLX_SERVE_GDN_STATE_FP16=1`). Measured steady-state decode speed on a Mac Studio M3 Ultra (80-core GPU, 512 GB, macOS 27.2):
 
-   | Agents | GLM-5.3-Flash (F32 / FP16 KDA), tok/s | DeepSeek-V4.1-Flash, tok/s | Slowest first token, GLM / DeepSeek |
-   |---:|---:|---:|---:|
-   | 1 | 40.4 / 38.6 | 51.1 | 0.5 s / 1.1 s |
-   | 16 | 150.7 / 150.7 | 140.4 | 4.6 s / 4.8 s |
-   | 128 | 326.8 / 348.5 | 375.0 | 35.5 s / 35.7 s |
-   | 256 | 381.0 / 413.4 | 420.5 | 98.6 s / 94.9 s |
-   | 512 | — / 447.3 | 476.1 | 232.0 s / 217.0 s |
+   | Agents | GLM-5.3-Flash (F32 / FP16 KDA), tok/s | DeepSeek-V4.1-Flash, tok/s | Qwen4-35B-A3B (F32 / FP16 GDN), tok/s | Slowest first token, GLM / DeepSeek / Qwen4 |
+   |---:|---:|---:|---:|---:|
+   | 1 | 40.4 / 38.6 | 51.1 | 151.2–153.3 *(MTP `--ple-gpu`)* / 129.7 | 0.5 s / 1.1 s / 0.1–0.2 s |
+   | 16 | 150.7 / 150.7 | 140.4 | 533.2 / 571.8 | 4.6 s / 4.8 s / 1.7 s |
+   | 128 | 326.8 / 348.5 | 375.0 | 1,315.3 / 1,515.9 | 35.5 s / 35.7 s / 13.9 s |
+   | 256 | 381.0 / 413.4 | 420.5 | 1,446.1 / 1,678.4 | 98.6 s / 94.9 s / 29.7 s |
+   | 512 | — / 447.3 | 476.1 | — / 1,760.1 | 232.0 s / 217.0 s / 68.8 s |
 
-   Packs: `GLM-5.3-Flash-MLX-mixed-4_8bit` (peak RSS 166.0 GB at 512 agents) and `DeepSeek-V4.1-Flash-1017-MLX-Serve-iQ-MLX-3.0bpw` (DSpark on, peak RSS 84.1 GB at 512 agents). Every agent sends its own ~140-token prompt at once and generates 128 tokens (1 agent) or 192 tokens (16–512 agents) with greedy sampling (`--warmup-full`). Speed is total decode throughput while all agents are decoding simultaneously (single-user prefill: 278–287 tok/s GLM, 124 tok/s DeepSeek; at 512 agents GLM F32 finished in 395.7 s / 248.5 tok/s aggregate without an all-concurrent steady window).
+   Packs: `GLM-5.3-Flash-MLX-mixed-4_8bit` (peak RSS 166.0 GB at 512 agents), `DeepSeek-V4.1-Flash-1017-MLX-Serve-iQ-MLX-3.0bpw` (DSpark on, peak RSS 84.1 GB at 512 agents), and `Qwen4-35B-A3B-oQ4e-mtp` (MTP on, peak RSS 21.6 GB at 512 agents with FP16 GDN; 64 agents: 1,259.4 tok/s). Agents send ~140-token (GLM/DeepSeek) or ~260-token (Qwen4) prompts at once and generate 96–192 tokens with greedy sampling (`--warmup-full`). Speed is total decode throughput while all agents are decoding simultaneously (single-user prefill: 278–287 tok/s GLM, 124 tok/s DeepSeek, 1,426 tok/s Qwen4; at 512 agents GLM F32 finished in 395.7 s / 248.5 tok/s aggregate without an all-concurrent steady window).
 
 > No support for M5 Neural Accelerators for now as I don't have an M5 machine nor budget for one
 

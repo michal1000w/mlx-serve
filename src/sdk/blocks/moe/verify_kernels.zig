@@ -78,29 +78,39 @@ pub fn verifyExpertReuse(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, 
 // Match the eight bf16 partial sums used by MLX col_reduce_small (top-k rows, hidden H).
 pub const VERIFY_EXPERT_REDUCE_SOURCE = kernelSource("kernels/moe/verify_expert_reduce.metal");
 var verify_expert_reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
-const ExpertReduceCfgs = QsaCfgCache([4]c_int, 1);
+const ExpertReduceCfgs = QsaCfgCache([5]c_int, 1);
 var verify_expert_reduce_cfgs = ExpertReduceCfgs{};
 var prefill_expert_reduce_cfgs = ExpertReduceCfgs{};
+
+pub const ReduceShared = struct { down: mlx.mlx_array, logit: mlx.mlx_array };
 
 pub fn verifyExpertReduce(s: mlx.mlx_stream, down: mlx.mlx_array, inverse: mlx.mlx_array, scores: mlx.mlx_array) !?mlx.mlx_array {
     if (!verifySharedHardware() or scores.ctx == null) return null;
     const ss = mlx.getShape(scores);
     if (ss.len != 3 or ss[0] != 1 or ss[1] > 32) return null;
-    return expertReduceApply(s, down, inverse, scores, &verify_expert_reduce_cfgs);
+    return expertReduceApply(s, down, inverse, scores, null, &verify_expert_reduce_cfgs);
 }
 
 /// The verify reduction at prefill widths, on every GPU: it only removes the
 /// [B*S*K, hidden] unsorted and weighted intermediates.
 pub fn moePrefillExpertReduce(s: mlx.mlx_stream, down: mlx.mlx_array, inverse: mlx.mlx_array, scores: mlx.mlx_array) !?mlx.mlx_array {
-    if (scores.ctx == null) return null;
-    const ss = mlx.getShape(scores);
-    // Verify widths (<= 32 tokens) keep verifyExpertReduce's own gates.
-    if (ss.len != 3 or ss[0] * ss[1] <= 32) return null;
-    if (mlx.cudaAvailable()) return @import("moe_prefill_cuda.zig").weightedSum(s, down, inverse, scores);
-    return expertReduceApply(s, down, inverse, scores, &prefill_expert_reduce_cfgs);
+    return moePrefillExpertReduceShared(s, down, inverse, scores, null);
 }
 
-fn expertReduceApply(s: mlx.mlx_stream, down: mlx.mlx_array, inverse: mlx.mlx_array, scores: mlx.mlx_array, cfgs: *ExpertReduceCfgs) !?mlx.mlx_array {
+/// Same reduction with an optional gated shared-expert tail (`sigmoid(logit) * down` added in-kernel).
+pub fn moePrefillExpertReduceShared(s: mlx.mlx_stream, down: mlx.mlx_array, inverse: mlx.mlx_array, scores: mlx.mlx_array, shared: ?ReduceShared) !?mlx.mlx_array {
+    if (scores.ctx == null) return null;
+    const ss = mlx.getShape(scores);
+    // Serial verify widths (B=1, S <= 32) keep verifyExpertReduce's own gates; batched decode (B > 1) rides this.
+    if (ss.len != 3 or (ss[0] == 1 and ss[1] <= 32) or ss[0] * ss[1] < 2) return null;
+    if (mlx.cudaAvailable()) {
+        if (shared != null) return null;
+        return @import("moe_prefill_cuda.zig").weightedSum(s, down, inverse, scores);
+    }
+    return expertReduceApply(s, down, inverse, scores, shared, &prefill_expert_reduce_cfgs);
+}
+
+fn expertReduceApply(s: mlx.mlx_stream, down: mlx.mlx_array, inverse: mlx.mlx_array, scores: mlx.mlx_array, shared: ?ReduceShared, cfgs: *ExpertReduceCfgs) !?mlx.mlx_array {
     if (!mlx.streamIsGpu(s)) return null;
     if (down.ctx == null or inverse.ctx == null or scores.ctx == null) return null;
     if (mlx.mlx_array_dtype(down) != .bfloat16 or mlx.mlx_array_dtype(scores) != .bfloat16 or mlx.mlx_array_dtype(inverse) != .uint32) return null;
@@ -115,9 +125,14 @@ fn expertReduceApply(s: mlx.mlx_stream, down: mlx.mlx_array, inverse: mlx.mlx_ar
     const batch = ss[0];
     const tokens = ss[1];
     if (batch < 1 or tokens < 1 or batch * tokens < 2 or ds[0] != batch * tokens * topk or ix[0] != ds[0]) return null;
+    if (shared) |sh| {
+        if (sh.down.ctx == null or sh.logit.ctx == null) return null;
+        if (mlx.mlx_array_dtype(sh.down) != .bfloat16 or mlx.mlx_array_dtype(sh.logit) != .bfloat16) return null;
+        if (mlx.mlx_array_size(sh.down) != @as(usize, @intCast(batch * tokens * hidden)) or mlx.mlx_array_size(sh.logit) != @as(usize, @intCast(batch * tokens))) return null;
+    }
     const kernel = blk: {
         if (verify_expert_reduce_kernel) |value| break :blk value;
-        const ins = [_][*:0]const u8{ "down", "inverse", "scores" };
+        const ins = [_][*:0]const u8{ "down", "inverse", "scores", "sdown", "glog" };
         const outs = [_][*:0]const u8{"y"};
         const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
         defer _ = mlx.mlx_vector_string_free(iv);
@@ -128,8 +143,9 @@ fn expertReduceApply(s: mlx.mlx_stream, down: mlx.mlx_array, inverse: mlx.mlx_ar
         verify_expert_reduce_kernel = value;
         break :blk value;
     };
-    // The config carries the output shape and H: hidden is part of the key.
-    const key = [4]c_int{ batch, tokens, topk, hidden };
+    const sh_flag: c_int = @intFromBool(shared != null);
+    // The config carries the output shape, H, and SHARED flag.
+    const key = [5]c_int{ batch, tokens, topk, hidden, sh_flag };
     const cfg = blk: {
         if (cfgs.get(key)) |hit| break :blk hit[0];
         const value = mlx.mlx_fast_metal_kernel_config_new();
@@ -140,10 +156,11 @@ fn expertReduceApply(s: mlx.mlx_stream, down: mlx.mlx_array, inverse: mlx.mlx_ar
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(value, "T", .bfloat16));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(value, "TOPK", topk));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(value, "H", hidden));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(value, "SHARED", sh_flag));
         cfgs.put(key, .{value});
         break :blk value;
     };
-    const values = [_]mlx.mlx_array{ down, inverse, scores };
+    const values = [_]mlx.mlx_array{ down, inverse, scores, if (shared) |sh| sh.down else down, if (shared) |sh| sh.logit else scores };
     const iv = mlx.mlx_vector_array_new_data(&values, values.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();

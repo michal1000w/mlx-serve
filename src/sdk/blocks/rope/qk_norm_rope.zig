@@ -4,6 +4,7 @@
 const std = @import("std");
 const env = @import("../../../env.zig");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
+const KernelCfgCache = @import("../../../mlx/kernel_cache.zig").KernelCfgCache;
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../util/log.zig");
 const testing = std.testing;
@@ -240,9 +241,78 @@ pub fn ropeAngleRows(
 // gate 16 -> 32 in 033f622).
 // Bit-identity with the composed chain is the acceptance bar.
 pub const QK_NORM_ROPE_256_SOURCE = kernelSource("kernels/rope/qk_norm_rope_256.metal");
+pub const QK_NORM_ROPE_256_BATCHED_SOURCE = kernelSource("kernels/rope/qk_norm_rope_256_batched.metal");
 
 var qk256_fused_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var qk256_fused_engaged: bool = false;
+var qk256_batched_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var qk256_batched_engaged: bool = false;
+const Qk256BatchedCfgKey = struct { batch: c_int, hq: c_int, hk: c_int, rd: c_int, normed: bool, dtype: mlx.mlx_dtype };
+var qk256_batched_cfgs = KernelCfgCache(Qk256BatchedCfgKey, 1, 16){};
+
+fn getQkNormRope256BatchedKernel() !mlx.mlx_fast_metal_kernel {
+    if (qk256_batched_kernel) |k| return k;
+    const input_names = [_][*:0]const u8{ "q", "k", "qw", "kw", "angles", "eps" };
+    const output_names = [_][*:0]const u8{ "oq", "ok" };
+    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(
+        "mlxserve_qk_norm_rope_256_batched",
+        in_vec,
+        out_vec,
+        QK_NORM_ROPE_256_BATCHED_SOURCE,
+        "",
+        true,
+        false,
+    );
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    qk256_batched_kernel = kernel;
+    return kernel;
+}
+
+/// Dynamic-offset angle rows `[batch * rd]` f32 for batched decode (one `[batch]` int32 offsets array).
+pub fn ropeAngleDynamic(
+    s: mlx.mlx_stream,
+    rd: c_int,
+    base: mlx.mlx_optional_float,
+    freqs: mlx.mlx_array,
+    offsets: mlx.mlx_array,
+    batch: c_int,
+    allocator: std.mem.Allocator,
+    mscale: f32,
+    scale: f32,
+) !mlx.mlx_array {
+    const n: usize = @intCast(rd);
+    const nb: usize = @intCast(batch);
+    const buf = try allocator.alloc(f32, n * nb);
+    defer allocator.free(buf);
+    for (buf, 0..) |*v, i| v.* = if ((i % n) < n / 2) 1.0 else 0.0;
+    const shape = [_]c_int{ batch, 1, 1, rd };
+    const probe = mlx.mlx_array_new_data(buf.ptr, &shape, 4, .float32);
+    defer _ = mlx.mlx_array_free(probe);
+    var rotated = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(rotated);
+    try mlx.check(mlx.mlx_fast_rope_dynamic(&rotated, probe, rd, false, base, scale, offsets, freqs, s));
+    if (mscale == 1.0) {
+        var flat = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(flat);
+        const flat_shape = [_]c_int{batch * rd};
+        try mlx.check(mlx.mlx_reshape(&flat, rotated, &flat_shape, 1, s));
+        return flat;
+    }
+    var scaled = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(scaled);
+    const ms = mlx.mlx_array_new_float(mscale);
+    defer _ = mlx.mlx_array_free(ms);
+    try mlx.check(mlx.mlx_multiply(&scaled, rotated, ms, s));
+    var flat = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(flat);
+    const flat_shape = [_]c_int{batch * rd};
+    try mlx.check(mlx.mlx_reshape(&flat, scaled, &flat_shape, 1, s));
+    return flat;
+}
 
 fn getQkNormRope256Kernel() !mlx.mlx_fast_metal_kernel {
     if (qk256_fused_kernel) |k| return k;
@@ -357,6 +427,79 @@ pub fn fusedQkNormRope256(
     if (!qk256_fused_engaged) {
         qk256_fused_engaged = true;
         log.info("[attn] fused QK-norm+RoPE (hd-256) engaged: hq={d} hk={d} hv={d} S={d} rd={d}\n", .{ hq, hk, hv, seq, rd });
+    }
+    return outs;
+}
+
+/// Fused hd-256 QK-norm + partial RoPE for batched decode (`[B, 1, H, 256]` -> `[B, H, 1, 256]`).
+/// Uses 2D grid ((HQ + HK) * 64, B, 1) with no batch template arg so every concurrency shares one Metal pipeline.
+pub fn fusedQkNormRope256Batched(
+    s: mlx.mlx_stream,
+    q_in: mlx.mlx_array,
+    k_in: mlx.mlx_array,
+    q_norm_w: mlx.mlx_array,
+    k_norm_w: mlx.mlx_array,
+    angles: mlx.mlx_array,
+    eps_arr: mlx.mlx_array,
+    batch: c_int,
+    hq: c_int,
+    hk: c_int,
+    rd: c_int,
+) !?[2]mlx.mlx_array {
+    if (!qkNormRopeFusedEnabled() or !mlx.streamIsGpu(s)) return null;
+    if (batch < 1 or hq < 1 or hk < 1) return null;
+    if (q_in.ctx == null or k_in.ctx == null or angles.ctx == null or eps_arr.ctx == null) return null;
+    const dt = mlx.mlx_array_dtype(q_in);
+    if ((dt != .bfloat16 and dt != .float16) or mlx.mlx_array_dtype(k_in) != dt) return null;
+    const normed = q_norm_w.ctx != null;
+    if (normed != (k_norm_w.ctx != null)) return null;
+    if (normed and (mlx.mlx_array_dtype(q_norm_w) != dt or mlx.mlx_array_dtype(k_norm_w) != dt)) return null;
+    if (rd != 32 and rd != 64 and rd != 128 and rd != 256) return null;
+    const b_u: usize = @intCast(batch);
+    if (mlx.mlx_array_size(q_in) != b_u * @as(usize, @intCast(hq)) * 256) return null;
+    if (mlx.mlx_array_size(k_in) != b_u * @as(usize, @intCast(hk)) * 256) return null;
+    if (normed and (mlx.mlx_array_size(q_norm_w) != 256 or mlx.mlx_array_size(k_norm_w) != 256)) return null;
+    if (mlx.mlx_array_dtype(angles) != .float32 or mlx.mlx_array_size(angles) != b_u * @as(usize, @intCast(rd))) return null;
+    if (mlx.mlx_array_dtype(eps_arr) != .float32 or mlx.mlx_array_ndim(eps_arr) != 0) return null;
+
+    const key = Qk256BatchedCfgKey{ .batch = batch, .hq = hq, .hk = hk, .rd = rd, .normed = normed, .dtype = dt };
+    const cfg = if (qk256_batched_cfgs.get(key)) |hit| hit[0] else blk: {
+        const config = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
+        const oq_shape = [_]c_int{ batch, hq, 1, 256 };
+        const ok_shape = [_]c_int{ batch, hk, 1, 256 };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &oq_shape, 4, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &ok_shape, 4, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, (hq + hk) * 64, batch, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 64, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "HQ", hq));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "HK", hk));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RD", rd));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(config, "NORM", normed));
+        qk256_batched_cfgs.put(key, .{config});
+        break :blk config;
+    };
+
+    const kernel = try getQkNormRope256BatchedKernel();
+    const inputs_arr = [_]mlx.mlx_array{ q_in, k_in, if (normed) q_norm_w else q_in, if (normed) k_norm_w else k_in, angles, eps_arr };
+    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var outputs_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, cfg, s));
+    if (mlx.mlx_vector_array_size(outputs_vec) != 2) return error.MetalKernelBadOutputCount;
+    var outs: [2]mlx.mlx_array = @splat(.{ .ctx = null });
+    errdefer for (outs) |a| {
+        if (a.ctx != null) _ = mlx.mlx_array_free(a);
+    };
+    for (&outs, 0..) |*o, i| {
+        o.* = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(o, outputs_vec, i));
+    }
+    if (!qk256_batched_engaged) {
+        qk256_batched_engaged = true;
+        log.info("[attn] fused batched QK-norm+RoPE (hd-256) engaged: B={d} hq={d} hk={d} rd={d}\n", .{ batch, hq, hk, rd });
     }
     return outs;
 }

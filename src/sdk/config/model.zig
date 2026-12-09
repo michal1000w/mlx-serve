@@ -250,8 +250,9 @@ pub const ModelConfig = struct {
     linear_key_head_dim: u32 = 128,
     linear_value_head_dim: u32 = 128,
     linear_conv_kernel_dim: u32 = 4,
-    /// Set at parse for qwen4_exp (`gdnStateF32Enabled`); read through `ssmStateDtype`.
+    /// Set at parse for qwen4_exp (`gdnStateF32Enabled` / `MLX_SERVE_GDN_STATE_FP16`); read through `ssmStateDtype`.
     ssm_state_f32: bool = false,
+    ssm_state_fp16: bool = false,
 
     // KDA (Kimi Delta Attention, bailing_hybrid) variations on the
     // GatedDeltaNet recurrence:
@@ -1218,6 +1219,7 @@ pub const ModelConfig = struct {
     /// since a gate near one rounds to 1.0 in bf16 and that head stops forgetting.
     pub fn ssmStateDtype(self: *const ModelConfig) mlx.mlx_dtype {
         if (self.isGlm5() and env.on(.MLX_SERVE_KDA_STATE_FP16)) return .float16;
+        if (self.ssm_state_fp16) return .float16;
         return if (self.hadamard_block > 0 or self.isGlm5() or self.ssm_state_f32) .float32 else .bfloat16;
     }
 
@@ -1238,7 +1240,8 @@ pub const ModelConfig = struct {
         if (self.rope_llama3 != null) return "llama3-rope-v1";
         // A pool's completing indexer row stores the pool's key in its gate half; v2: the KDA q/k norm epsilon.
         if (self.dsa_kv_lora_rank > 0) return if (env.on(.MLX_SERVE_KDA_STATE_FP16)) "glm5-pooled-keys-v2-f16" else "glm5-pooled-keys-v2";
-        // A restored bf16 state would keep running bf16: every GDN kernel takes its state's dtype.
+        // A restored bf16/f16 state would keep running in its own dtype: every GDN kernel takes its state's dtype.
+        if (self.ssm_state_fp16) return "gdn-f16-state-v1";
         if (self.ssm_state_f32) return "gdn-f32-state-v1";
         return null;
     }
@@ -3111,7 +3114,8 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
         config.attn_output_gate = true;
         config.kda_sigmoid_out_gate = true; // output_gate_type "sigmoid"
         // Keyed on the arch: the HF reference ignores `mamba_ssm_dtype` and is f32 regardless.
-        config.ssm_state_f32 = gdnStateF32Enabled();
+        config.ssm_state_fp16 = env.on(.MLX_SERVE_GDN_STATE_FP16);
+        config.ssm_state_f32 = !config.ssm_state_fp16 and gdnStateF32Enabled();
         config.rope_scaling_factor = 1.0;
         config.rope_local_base_freq = config.rope_theta;
         if (jsonField(cfg_obj, "query_pre_attn_scalar") == null) {
@@ -9643,6 +9647,13 @@ test "a qwen4_exp checkpoint bills its f32 GatedDeltaNet state and gets its own 
     const old = try parseConfigFromJson(testing.allocator, qwen4CaseJson(QWEN4_GOOD_FIELDS ++ QWEN4_GDN_FIELDS));
     try testing.expectEqual(@as(u64, 58_834_944), old.ssmCheckpointBytes());
     try testing.expect(old.cacheLayoutNamespace() == null);
+    // Opt-in fp16 state halves checkpoint bytes and gets its own cache namespace.
+    const fp16_env = env.override(.MLX_SERVE_GDN_STATE_FP16, "1");
+    defer fp16_env.restore();
+    const f16_cfg = try parseConfigFromJson(testing.allocator, qwen4CaseJson(QWEN4_GOOD_FIELDS ++ QWEN4_GDN_FIELDS));
+    try testing.expectEqual(mlx.mlx_dtype.float16, f16_cfg.ssmStateDtype());
+    try testing.expectEqual(@as(u64, 58_834_944), f16_cfg.ssmCheckpointBytes());
+    try testing.expectEqualStrings("gdn-f16-state-v1", f16_cfg.cacheLayoutNamespace() orelse "");
 }
 
 /// One qwen4_exp config document with `extra` fields spliced in.

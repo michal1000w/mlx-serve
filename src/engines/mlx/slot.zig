@@ -431,7 +431,10 @@ pub const Slot = struct {
         self.cancelled_prefill.deinit();
         self.cache.deinit();
         if (self.ssm_entries) |entries| {
-            if (self.model.transformer) |xfm| xfm.ssmGroupDrop(entries);
+            if (self.model.transformer) |xfm| {
+                if (xfm.qwen4Trunk()) |t| t.group_kv_qsa.dropEntries(entries);
+                xfm.ssmGroupDrop(entries);
+            }
             for (entries) |*e| {
                 _ = mlx.mlx_array_free(e.conv_state);
                 _ = mlx.mlx_array_free(e.ssm_state);

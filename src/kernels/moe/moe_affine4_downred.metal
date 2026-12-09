@@ -11,7 +11,14 @@ for (int e = 0; e < TOPK; ++e) {
     if (kk < I) {
       float xr[16];
       float xs = 0.0f;
-      for (int i = 0; i < 16; ++i) { xr[i] = float(act[size_t(e) * I + kk + i]); xs += xr[i]; }
+      const size_t abase = size_t(e) * I + kk;
+      for (int g = 0; g < 16; g += 4) {
+        const vec<T, 4> xv = *(const device vec<T, 4>*)(act + abase + g);
+        xr[g + 0] = float(xv[0]); xs += xr[g + 0];
+        xr[g + 1] = float(xv[1]); xs += xr[g + 1];
+        xr[g + 2] = float(xv[2]); xs += xr[g + 2];
+        xr[g + 3] = float(xv[3]); xs += xr[g + 3];
+      }
       const int gi = kk / GS;
       for (int r = 0; r < ROWS; ++r) {
         const size_t sg = (row + r) * KG + gi;
@@ -29,7 +36,14 @@ if (SI > 0) {
     if (kk < SI) {
       float xr[16];
       float xs = 0.0f;
-      for (int i = 0; i < 16; ++i) { xr[i] = float(act[size_t(TOPK) * I + kk + i]); xs += xr[i]; }
+      const size_t sbase = size_t(TOPK) * I + kk;
+      for (int g = 0; g < 16; g += 4) {
+        const vec<T, 4> xv = *(const device vec<T, 4>*)(act + sbase + g);
+        xr[g + 0] = float(xv[0]); xs += xr[g + 0];
+        xr[g + 1] = float(xv[1]); xs += xr[g + 1];
+        xr[g + 2] = float(xv[2]); xs += xr[g + 2];
+        xr[g + 3] = float(xv[3]); xs += xr[g + 3];
+      }
       const int gi = kk / GS;
       for (int r = 0; r < ROWS; ++r) {
         const size_t sg = size_t(row0 + r) * SG + gi;

@@ -3,11 +3,16 @@
 const std = @import("std");
 const env = @import("../../../env.zig");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
+const KernelCfgCache = @import("../../../mlx/kernel_cache.zig").KernelCfgCache;
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../util/log.zig");
 
 var kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var upmix_kernel: ?mlx.mlx_fast_metal_kernel = null;
+const NormCfgKey = struct { batch: c_int, seq: c_int, hc: c_int, hidden: c_int, wr: bool };
+const MixCfgKey = struct { batch: c_int, seq: c_int, hc: c_int, hidden: c_int };
+var norm_cfgs = KernelCfgCache(NormCfgKey, 1, 16){};
+var mix_cfgs = KernelCfgCache(MixCfgKey, 1, 16){};
 var announced = false;
 var upmix_announced = false;
 
@@ -21,7 +26,8 @@ pub fn eligible(batch: c_int, seq: c_int, hc: u32, hidden: u32, inject: mlx.mlx_
 }
 
 fn geometry(batch: c_int, seq: c_int) bool {
-    return batch >= 1 and batch <= 2 and seq > 16 and seq <= @divTrunc(max_seq, batch);
+    const rows: i64 = @as(i64, batch) * @as(i64, seq);
+    return batch >= 1 and seq >= 1 and rows > 16 and rows <= max_seq;
 }
 
 pub const Pending = struct { out: mlx.mlx_array, inj: mlx.mlx_array };
@@ -64,19 +70,24 @@ pub fn norm(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, iw: mlx.mlx_a
     if (mlx.mlx_array_size(x) != @as(usize, @intCast(batch * seq * width)) or mlx.mlx_array_size(iw) != @as(usize, @intCast(width * hc))) return null;
     if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w) != .bfloat16 or mlx.mlx_array_dtype(iw) != .bfloat16) return null;
     if (pending) |p| if (mlx.mlx_array_dtype(p.out) != .bfloat16 or mlx.mlx_array_dtype(p.inj) != .bfloat16) return null;
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    const shape = [_]c_int{ batch, seq, hc, hidden };
-    const xsh = if (pending != null) [_]c_int{ batch, seq, width } else [_]c_int{ 1, 1, 1 };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &shape, 4, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &xsh, 3, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ batch, seq, hc }, 3, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, batch * seq * @divTrunc(hidden, 4), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @divTrunc(hidden, 4), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", hidden));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HC", hc));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "WR", @intFromBool(pending != null)));
+    const nkey = NormCfgKey{ .batch = batch, .seq = seq, .hc = hc, .hidden = hidden, .wr = pending != null };
+    const cfg = if (norm_cfgs.get(nkey)) |hit| hit[0] else blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        const shape = [_]c_int{ batch, seq, hc, hidden };
+        const xsh = if (pending != null) [_]c_int{ batch, seq, width } else [_]c_int{ 1, 1, 1 };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &shape, 4, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &xsh, 3, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ batch, seq, hc }, 3, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, batch * seq * @divTrunc(hidden, 4), 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, @divTrunc(hidden, 4), 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "H", hidden));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HC", hc));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "WR", @intFromBool(pending != null)));
+        norm_cfgs.put(nkey, .{c});
+        break :blk c;
+    };
     const arrays = [_]mlx.mlx_array{ x, w, eps, if (pending) |p| p.out else x, if (pending) |p| p.inj else x, iw };
     const ins = mlx.mlx_vector_array_new_data(&arrays, arrays.len);
     defer _ = mlx.mlx_vector_array_free(ins);
@@ -114,15 +125,20 @@ pub fn mix(s: mlx.mlx_stream, up: mlx.mlx_array, normalized: mlx.mlx_array, batc
     if (hc < 1 or hc > 8 or hidden < 128 or hidden > 4096 or @mod(hidden, 128) != 0) return null;
     const count = @as(usize, @intCast(batch * seq * hc * hidden));
     if (mlx.mlx_array_size(up) != count or mlx.mlx_array_size(normalized) != count) return null;
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    const shape = [_]c_int{ batch, seq, hidden };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &shape, 3, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, batch * seq * hidden, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HC", hc));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", hidden));
+    const mkey = MixCfgKey{ .batch = batch, .seq = seq, .hc = hc, .hidden = hidden };
+    const cfg = if (mix_cfgs.get(mkey)) |hit| hit[0] else blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        const shape = [_]c_int{ batch, seq, hidden };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &shape, 3, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, batch * seq * @divExact(hidden, 4), 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HC", hc));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "H", hidden));
+        mix_cfgs.put(mkey, .{c});
+        break :blk c;
+    };
     const rows = mlx.mlx_array_new_int(batch * seq);
     defer _ = mlx.mlx_array_free(rows);
     const ins = mlx.mlx_vector_array_new_data(&.{ up, normalized, try sigmoidTable(s), rows }, 4);

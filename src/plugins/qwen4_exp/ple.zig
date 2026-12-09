@@ -349,13 +349,37 @@ pub fn pleSettleFromArray(self: *Trunk, token_ids: mlx.mlx_array, entry: *SSMCac
 }
 
 /// `plePrepareIds` evaluated now: the host read of the ids, timed as `ple_sync`.
+/// Evaluates `token_ids` first so already-contiguous int32 host/device arrays skip
+/// queueing `astype` + `contiguous` behind in-flight GPU work.
 pub fn pleEvalIds(self: *Trunk, token_ids: mlx.mlx_array) !mlx.mlx_array {
+    var sync_lap = io_util_mod.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
+    try mlx.check(mlx.mlx_array_eval(token_ids));
+    if (mlx.mlx_array_dtype(token_ids) == .int32 and isRowContiguousAfterEval(token_ids)) {
+        self.verify_laps.ple_sync_ns = sync_lap.read();
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_set(&out, token_ids));
+        return out;
+    }
     const ids_c = try self.plePrepareIds(token_ids);
     errdefer _ = mlx.mlx_array_free(ids_c);
-    var sync_lap = io_util_mod.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
     try mlx.check(mlx.mlx_array_eval(ids_c));
     self.verify_laps.ple_sync_ns = sync_lap.read();
     return ids_c;
+}
+
+fn isRowContiguousAfterEval(arr: mlx.mlx_array) bool {
+    const st = mlx.arrayStridesIfAvailable(arr) orelse return false;
+    const sh = mlx.getShape(arr);
+    var expected: usize = 1;
+    var i: usize = sh.len;
+    while (i > 0) {
+        i -= 1;
+        const dim: usize = @intCast(sh[i]);
+        if (dim > 1 and st[i] != expected) return false;
+        expected *= dim;
+    }
+    return true;
 }
 
 /// An evaluated int32 id array copied out as tokens. Caller frees.

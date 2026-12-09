@@ -428,17 +428,31 @@ fn runBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     };
     // The legacy tick's PLE gather defers inside it and settles once, before it returns: nothing is left owed.
     if (n > 1 and m.trunk.batchedGdnReady(ptrs[0..n])) {
-        var hrows: ?[]Array = null;
-        const got = try m.trunk.forwardMoeBatchedDecode(f.tokens.slice(), ptrs[0..n], cpos[0..n], if (f.want_hidden) &hrows else null);
-        defer gpa.free(got);
-        @memcpy(rows[0..n], got);
-        made = n;
-        if (hrows) |hr| {
-            defer gpa.free(hr);
-            @memcpy(hidden[0..n], hr);
-            made_hidden = n;
+        var tok_buf: [MAX_BATCH_ROWS]i32 = undefined;
+        for (f.tokens.slice()[0..n], 0..) |t, i| tok_buf[i] = @intCast(t);
+        const token_arr = mlx.mlx_array_new_data(&tok_buf, &[_]c_int{ @intCast(n), 1 }, 2, .int32);
+        defer _ = mlx.mlx_array_free(token_arr);
+        var h_all = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(h_all);
+        const stacked_logits = try m.trunk.forwardMoeBatchedRows(token_arr, ptrs[0..n], cpos[0..n], false, if (f.want_hidden) &h_all else null, null);
+        defer _ = mlx.mlx_array_free(stacked_logits);
+        for (0..n) |i| {
+            if (caches[i].own) |o| o.pos = cpos[i] + 1;
+            if (f.slots.len > i) {
+                const r = try m.rec(f.slots.slice()[i]);
+                r.ssm = caches[i].ssm;
+                r.arms.add(ctxs[i].qsa_arms);
+            }
         }
-    } else for (0..n) |i| {
+        out.logits = .{ .ctx = (try shapeLogits(m, stacked_logits, false)).ctx };
+        if (f.want_hidden and h_all.ctx != null) {
+            var h_out = mlx.mlx_array_new();
+            _ = mlx.mlx_array_set(&h_out, h_all);
+            out.hidden = .{ .ctx = h_out.ctx };
+        }
+        return;
+    }
+    for (0..n) |i| {
         var id: i32 = @intCast(f.tokens.slice()[i]);
         const ids = mlx.mlx_array_new_data(&id, &[_]c_int{ 1, 1 }, 2, .int32);
         defer _ = mlx.mlx_array_free(ids);
@@ -618,6 +632,7 @@ test "qwen4_exp resident bill: an embedded n-gram table's payload is not residen
 
 test {
     _ = config;
+    _ = @import("group_kv_qsa.zig");
     _ = bill_mod;
     _ = fixture;
     _ = @import("model_config.zig");

@@ -581,7 +581,7 @@ test "hc prefill: pending write, normalized streams, fused inject projection and
     const rnd = prng.random();
     const eps = mlx.mlx_array_new_float(1e-6);
     defer _ = mlx.mlx_array_free(eps);
-    for ([_][4]c_int{ .{ 2, 17, 4, 2560 }, .{ 1, 65, 4, 2560 }, .{ 1, 513, 4, 2560 }, .{ 1, 17, 1, 128 }, .{ 1, 33, 2, 1536 }, .{ 1, 33, 3, 1536 }, .{ 1, 33, 5, 1536 }, .{ 1, 33, 6, 1536 }, .{ 1, 33, 7, 1536 }, .{ 1, 33, 8, 4096 }, .{ 1, 8703, 4, 2560 } }) |shape| {
+    for ([_][4]c_int{ .{ 2, 17, 4, 2560 }, .{ 1, 65, 4, 2560 }, .{ 32, 1, 4, 2048 }, .{ 128, 1, 4, 2048 }, .{ 1, 513, 4, 2560 }, .{ 1, 17, 1, 128 }, .{ 1, 33, 2, 1536 }, .{ 1, 33, 3, 1536 }, .{ 1, 33, 5, 1536 }, .{ 1, 33, 6, 1536 }, .{ 1, 33, 7, 1536 }, .{ 1, 33, 8, 4096 }, .{ 1, 8703, 4, 2560 } }) |shape| {
         const b = shape[0];
         const seq = shape[1];
         xfm.config.hc_count = @intCast(shape[2]);
@@ -603,7 +603,7 @@ test "hc prefill: pending write, normalized streams, fused inject projection and
         const wi = try attn256RandBf16(rnd, &.{ b, seq, hc, 1 }, s);
         defer _ = mlx.mlx_array_free(wi);
         try testing.expect((try hp.norm(s, x, w, .{ .ctx = null }, eps, b, seq, null)) == null);
-        try testing.expect((try hp.norm(s, x, w, iw, eps, b, 16, null)) == null);
+        try testing.expect((try hp.norm(s, x, w, iw, eps, 1, 16, null)) == null);
         var f32_w = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(f32_w);
         try mlx.check(mlx.mlx_astype(&f32_w, w, .float32, s));
@@ -708,8 +708,11 @@ test "hc prefill: unsupported configuration and coalesced chunk bounds decline" 
     const inject = mlx.mlx_array_new_data(&[_]u16{0}, &.{1}, 1, .bfloat16);
     defer _ = mlx.mlx_array_free(inject);
     try testing.expect(hp.eligible(2, 4351, 4, 128, inject, .bfloat16));
+    try testing.expect(hp.eligible(128, 1, 4, 2048, inject, .bfloat16));
+    try testing.expect(hp.eligible(512, 1, 4, 2048, inject, .bfloat16));
     try testing.expect(!hp.eligible(2, 4352, 4, 128, inject, .bfloat16));
-    for ([_][4]u32{ .{ 0, 17, 4, 2560 }, .{ 3, 17, 4, 2560 }, .{ 1, 16, 4, 2560 }, .{ 1, 8704, 4, 2560 }, .{ 1, 17, 0, 2560 }, .{ 1, 17, 9, 2560 }, .{ 1, 17, 4, 64 }, .{ 1, 17, 4, 4097 }, .{ 1, 17, 4, 129 } }) |shape| {
+    try testing.expect(!hp.eligible(16, 1, 4, 2048, inject, .bfloat16));
+    for ([_][4]u32{ .{ 0, 17, 4, 2560 }, .{ 1, 0, 4, 2560 }, .{ 1, 16, 4, 2560 }, .{ 2, 8, 4, 2560 }, .{ 1, 8704, 4, 2560 }, .{ 1, 17, 0, 2560 }, .{ 1, 17, 9, 2560 }, .{ 1, 17, 4, 64 }, .{ 1, 17, 4, 4097 }, .{ 1, 17, 4, 129 } }) |shape| {
         try testing.expect(!hp.eligible(@intCast(shape[0]), @intCast(shape[1]), shape[2], shape[3], inject, .bfloat16));
     }
     try testing.expectEqual(@as(usize, @intCast(hp.max_seq)), @import("../../engines/mlx/generate.zig").nextChunkEnd(0, 8703, 8192, false, 0, 0, true, false));
