@@ -1338,8 +1338,8 @@ fn mropeAngles(xfm: *const Transformer, ctx: *const ForwardCtx, base: usize, row
 /// The engine's eval cadence for a forward of `rows` over `total_kv` keys (the legacy dense forward's).
 pub fn evalEvery(cfg: *const ModelConfig, positions: Positions, rows: u32, total_kv: u64, kv_dequant: bool) u32 {
     if (!eval_cadence.prefillEvalCadenceApplies(@intCast(rows))) return 0;
-    // A recurrent model's linear layers each hold a chunk-wide stream until the next point, as the admission bill counts.
-    if (positions != .kv_step) return eval_cadence.prefillEvalCadenceFor(eval_cadence.PREFILL_EVAL_CADENCE_DEFAULT, cfg, rows, total_kv, kv_dequant);
+    // Recurrent and MoE models hold chunk-wide streams/routed intermediates until the next flush, matching admission bills.
+    if (positions != .kv_step or cfg.isMoe()) return eval_cadence.prefillEvalCadenceFor(eval_cadence.PREFILL_EVAL_CADENCE_DEFAULT, cfg, rows, total_kv, kv_dequant);
     return eval_cadence.prefillEvalCadence(eval_cadence.EVAL_EVERY_N_LAYERS, cfg.head_dim, cfg.head_dim, cfg.num_attention_heads, cfg.num_key_value_heads, rows, total_kv, kv_dequant);
 }
 

@@ -13,13 +13,28 @@ const appendJsonString = @import("../../sdk/util/json_text.zig").appendJsonStrin
 /// Qwen3.8's effort vocabulary (xhigh|medium|low); `qwen38EffortFor` maps an
 /// absent effort to low on this family.
 pub fn isQwen38EffortTemplate(tpl: []const u8) bool {
-    // Kolibri's and Qwen4's effort lists also spell 'xhigh' but have their own vocabularies.
-    return std.mem.indexOf(u8, tpl, "'xhigh'") != null and !isKolibriEffortTemplate(tpl) and !isQwen4EffortTemplate(tpl);
+    // Kolibri's, Qwen4's and Muse Spark's effort lists also spell 'xhigh' with their own vocabularies.
+    return std.mem.indexOf(u8, tpl, "'xhigh'") != null and !isKolibriEffortTemplate(tpl) and !isQwen4EffortTemplate(tpl) and !isMuseSparkEffortTemplate(tpl);
+}
+
+/// Muse Spark's effort vocabulary (low|medium|high|xhigh) keyed by `reasoning_effort_map`.
+pub fn isMuseSparkEffortTemplate(tpl: []const u8) bool {
+    return std.mem.indexOf(u8, tpl, "reasoning_effort_map") != null and std.mem.indexOf(u8, tpl, "'xhigh'") != null;
+}
+
+/// OpenAI's effort vocabulary -> Muse Spark's low|medium|high|xhigh.
+fn museSparkEffortFor(effort: ?[]const u8, enable_thinking: bool) []const u8 {
+    if (!enable_thinking) return "low";
+    const e = effort orelse return "high";
+    if (std.mem.eql(u8, e, "none") or std.mem.eql(u8, e, "minimal") or std.mem.eql(u8, e, "low")) return "low";
+    if (std.mem.eql(u8, e, "medium")) return "medium";
+    if (std.mem.eql(u8, e, "xhigh") or std.mem.eql(u8, e, "max") or std.mem.eql(u8, e, "ultra")) return "xhigh";
+    return "high";
 }
 
 /// Qwen4's effort vocabulary (xhigh|high|low|off): its accepted list spells 'off', Qwen3.8's never does.
 fn isQwen4EffortTemplate(tpl: []const u8) bool {
-    return std.mem.indexOf(u8, tpl, "'xhigh'") != null and std.mem.indexOf(u8, tpl, "'off'") != null and !isKolibriEffortTemplate(tpl);
+    return std.mem.indexOf(u8, tpl, "'xhigh'") != null and std.mem.indexOf(u8, tpl, "'off'") != null and !isKolibriEffortTemplate(tpl) and !isMuseSparkEffortTemplate(tpl);
 }
 
 /// OpenAI's effort vocabulary -> Qwen4's xhigh|high|low|off. The template raises on any other word, on `off` beside
@@ -227,6 +242,10 @@ pub fn serializeExtraContext(allocator: std.mem.Allocator, chat_config: *const C
         const v41 = std.mem.indexOf(u8, chat_config.chat_template, "(range 1-100") != null;
         try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
         try buf.appendSlice(allocator, if (v41) dsv41EffortFor(effort) else dsv4EffortFor(effort));
+        try buf.append(allocator, '"');
+    } else if (isMuseSparkEffortTemplate(chat_config.chat_template)) {
+        try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
+        try buf.appendSlice(allocator, museSparkEffortFor(effort, enable_thinking));
         try buf.append(allocator, '"');
     } else if (isQwen4EffortTemplate(chat_config.chat_template)) {
         try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
@@ -621,4 +640,30 @@ test "K2-Horizon: assistant history always carries a thinking field, and the eff
     const extra = try serializeExtraContext(testing.allocator, &cfg, true, "xhigh");
     defer testing.allocator.free(extra);
     try testing.expect(std.mem.indexOf(u8, extra, "\"reasoning_effort\":\"high\"") != null);
+}
+
+test "Muse Spark: reasoning_effort_map uses low|medium|high|xhigh and is excluded from Qwen3.8" {
+    const ms_tpl = "{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}{# 'off' in comment must not route to Qwen4 #}";
+    try testing.expect(isMuseSparkEffortTemplate(ms_tpl));
+    try testing.expect(!isQwen38EffortTemplate(ms_tpl));
+    try testing.expect(!isQwen4EffortTemplate(ms_tpl));
+    const cfg = ChatConfig{ .chat_template = ms_tpl, .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = testing.allocator };
+    const cases = [_]struct { in: ?[]const u8, think: bool, want: []const u8 }{
+        .{ .in = null, .think = true, .want = "high" },
+        .{ .in = null, .think = false, .want = "low" },
+        .{ .in = "low", .think = true, .want = "low" },
+        .{ .in = "minimal", .think = true, .want = "low" },
+        .{ .in = "medium", .think = true, .want = "medium" },
+        .{ .in = "high", .think = true, .want = "high" },
+        .{ .in = "xhigh", .think = true, .want = "xhigh" },
+        .{ .in = "max", .think = true, .want = "xhigh" },
+        .{ .in = "high", .think = false, .want = "low" },
+    };
+    for (cases) |c| {
+        const extra = try serializeExtraContext(testing.allocator, &cfg, c.think, c.in);
+        defer testing.allocator.free(extra);
+        var needle_buf: [64]u8 = undefined;
+        const needle = try std.fmt.bufPrint(&needle_buf, "\"reasoning_effort\":\"{s}\"", .{c.want});
+        try testing.expect(std.mem.indexOf(u8, extra, needle) != null);
+    }
 }

@@ -43,6 +43,7 @@ const areas = .{
     @import("../../../plugins/idol/contract.zig"),
     @import("../../../plugins/inkling2/contract.zig"),
     @import("../../../plugins/acestep/contract.zig"),
+    @import("../../../plugins/muse_spark/contract.zig"),
 };
 
 pub const Set = @import("set.zig").Set;

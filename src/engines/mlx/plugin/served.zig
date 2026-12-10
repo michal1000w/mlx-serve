@@ -14,6 +14,8 @@ pub const types = [_][]const u8{
     "flint",
     "muse_glimmer",
     "muse_glimmer_text",
+    "muse_spark",
+    "muse_spark_text",
     "gpt_oss",
     "bert",
     "lfm2",

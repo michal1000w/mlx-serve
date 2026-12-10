@@ -48,6 +48,7 @@ test {
     _ = @import("plugins/deepseek_v41/numerics.zig");
     _ = @import("plugins/deepseek_v41/batched_slots.zig");
     _ = @import("plugins/muse_glimmer/proof_test.zig");
+    _ = @import("plugins/muse_spark/proof_test.zig");
     _ = @import("plugins/qwen3_asr/proof_test.zig");
     _ = @import("plugins/qwen3_5/proof_test.zig");
     _ = @import("plugins/qwen3_5/served_test.zig");

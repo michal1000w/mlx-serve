@@ -140,6 +140,7 @@ DSpark arms with `--dspark` when a `-DSpark-` GGUF sits beside the model (`mtpDr
 | `lfm3`, `lfm3_vl`, `lfm3_audio`, `lfm3_omni` | `lfm3` | Gated conv + full/sliding gated attention, sandwich norms, zero-tail partial RoPE; VL + speech towers via `MediaHooks`; speech OUT via `SpeechHooks` (OpenAI `modalities`, `/v1/audio/speech`) |
 | `laguna`, `flint` | same | Sliding + NoPE attention arms with sigmoid MoE and an UNGATED shared expert |
 | `gpt_oss`, `spark2_5`, `k2_horizon`, `muse_glimmer(_text)` | same | Sink attention / sliding dense / grouped-RMS Llama / Muse VL (Harmony channels, ATEM tools) |
+| `muse_spark(_text)` | `muse_spark` | Muse-Spark-816B-A42B: 46 sliding-2048 RoPE + 16 full NoPE, FP32 residual, 256-expert latent MoE, DFlash2, `prefill_rows`, batched decode |
 | `inkling2_loop` | `inkling2` | Inkling 2 Mini, as released or in mlx-lm's layout: 24 layers run as 48 visits (the middle 12 three times), depth attention in place of the residual; images, its bundled draft head, batched decode |
 | `deepseek_v4`, `deepseek_v41` | `deepseek_v4`, `deepseek_v41` | 1M ctx, module-owned state (V4 single-flight; V4.1 one state per slot, decode and DSpark rounds batched), DSML tools on our byte-pinned templates, DSpark; V4.1 images; EXL3 stream packs through a quant plugin's bank; `stream_experts` streams an MLX pack's experts |
 | `bailing_hybrid` | `bailing_hybrid` | Ling 3.0: KDA + MLA hybrid MoE |

@@ -79,7 +79,7 @@ pub fn splitMuseChannels(text: []const u8) ?ThinkSplit {
                     const r = std.mem.trim(u8, s.body, "\n ");
                     if (r.len > 0) reasoning = r;
                 }
-            } else if (s.recipient.len == 0 or std.mem.eql(u8, s.recipient, "user")) {
+            } else if (s.recipient.len == 0 or std.mem.eql(u8, s.recipient, "user") or std.mem.eql(u8, s.recipient, "commentary")) {
                 if (content == null) content = std.mem.trim(u8, s.body, "\n ");
             } else {
                 if (tool_body == null) tool_body = s.body;
@@ -149,7 +149,7 @@ pub fn museHeaderRoute(header: []const u8) MuseRoute {
     else
         "";
     if (std.mem.eql(u8, recipient, "self")) return .self;
-    return if (recipient.len == 0 or std.mem.eql(u8, recipient, "user")) .visible else .tool;
+    return if (recipient.len == 0 or std.mem.eql(u8, recipient, "user") or std.mem.eql(u8, recipient, "commentary")) .visible else .tool;
 }
 
 /// The current segment's verdict. A null route is a header still arriving.
@@ -186,7 +186,7 @@ pub fn museHeaderHoldsForTools(buf: []const u8) bool {
         else
             "";
         if (recipient.len == 0) return false;
-        if (std.mem.eql(u8, recipient, "self") or std.mem.eql(u8, recipient, "user")) return false;
+        if (std.mem.eql(u8, recipient, "self") or std.mem.eql(u8, recipient, "user") or std.mem.eql(u8, recipient, "commentary")) return false;
         return true;
     }
     // Unresolved: hold only while the bytes still fit `assistant to=<r>`.
@@ -330,4 +330,14 @@ test "a muse header the MODEL writes at position 0 is resolved, self means reaso
     try std.testing.expect(!museHeaderOpensReasoning(" to=user"));
     try std.testing.expect(!museHeaderOpensReasoning(" to=selfish"));
     try std.testing.expect(!museHeaderOpensReasoning(""));
+}
+
+test "muse commentary channel routes as visible content across streaming and non-streaming gates" {
+    try testing.expectEqual(MuseRoute.visible, museHeaderRoute("assistant to=commentary"));
+    try testing.expectEqual(StreamThinkGate.split_think, museStreamVerdict("<|start|>assistant to=commentary<|message|>Checking files...").?);
+    try testing.expect(!museHeaderHoldsForTools("<|start|>assistant to=commentary<|message|>Checking files..."));
+    try testing.expect(museHeaderHoldsForTools("<|start|>assistant to=functions.read<|message|>"));
+    const split = splitMuseChannels("<|start|>assistant to=self<|message|>plan<|eom|><|start|>assistant to=commentary<|message|>Checking files...<|eom|>").?;
+    try testing.expectEqualStrings("plan", split.reasoning_content.?);
+    try testing.expectEqualStrings("Checking files...", split.content);
 }

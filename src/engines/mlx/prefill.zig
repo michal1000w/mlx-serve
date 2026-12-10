@@ -251,6 +251,9 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         (intree.dsv4(slot.model.transformer.?) != null or intree.dsv41(slot.model.transformer.?) != null or plugin_driver.nativeDrafter(slot.model.transformer.?) != null);
     const module_spec_rollback = slot.model.transformer != null and
         slot.model.transformer.?.moduleStateSpecRollback();
+    // A sparse target admitted into a batched prefill group already has >= GROUP_MIN_ROWS company: skip
+    // DFlash at admission so the group shares one forward and decodes batched from token 1.
+    const in_prefill_group = @import("batched/prefill_rows.zig").forSlot(slot) != null;
     const wiring = specInitWiring(
         owns_module_state,
         module_spec_rollback,
@@ -259,7 +262,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         slot.mtp != null,
         slot.enable_drafter,
         slot.drafter != null,
-        slot.dflash != null,
+        slot.dflash != null and !in_prefill_group,
         slot.enable_pld,
     );
     const use_mtp = wiring.use_mtp;

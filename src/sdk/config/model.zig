@@ -4855,6 +4855,35 @@ fn pluginTensorNocache(config: *const ModelConfig) bool {
     return plugin_config.supportsTensor(config, sh.size);
 }
 
+fn needsNocacheForSize(pack_bytes: u64, total_ram: u64) bool {
+    return total_ram > 0 and pack_bytes >= total_ram / 2;
+}
+
+/// Sum regular-file `.safetensors` sizes in `model_dir` (following symlinks to files, skipping directories).
+fn safetensorsPackBytes(io: std.Io, model_dir: []const u8) u64 {
+    if (model_dir.len == 0) return 0;
+    var dir = std.Io.Dir.cwd().openDir(io, model_dir, .{ .iterate = true }) catch return 0;
+    defer dir.close(io);
+    var pack_bytes: u64 = 0;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .file and entry.kind != .sym_link) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
+        const st = dir.statFile(io, entry.name, .{}) catch continue;
+        if (st.kind != .file) continue;
+        pack_bytes +|= st.size;
+    }
+    return pack_bytes;
+}
+
+/// Bypass the OS page cache (`F_NOCACHE`) when a pack's safetensors exceed half of physical RAM so file-cache pages
+/// do not double resident weight footprint past RAM and trigger Jetsam on large models (e.g. 370 GB on 512 GB).
+fn largePackNocache(io: std.Io, model_dir: []const u8) bool {
+    const total_ram = @import("../util/system.zig").getTotalMemBytes();
+    if (total_ram == 0) return false;
+    return needsNocacheForSize(safetensorsPackBytes(io, model_dir), total_ram);
+}
+
 /// The text model's weights for `config`.
 pub fn loadModelWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *ModelConfig, load_vision: bool) !Weights {
     var gguf_weights = Weights.init(allocator);
@@ -4889,7 +4918,7 @@ pub fn loadModelWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []c
     } else null;
     // A pack an outside quant plugin reads keeps its tensors as stored: the plugin reads its own dtypes.
     const keep_f16 = config.actDtype() == .float16 or @import("../quant/outside.zig").claimsPack(io, allocator, model_dir);
-    var weights = try loadWeightsOpt(io, allocator, model_dir, .{ .vision = load_vision, .audio_tower = config.qwen_audio != null or config.pluginHears(), .keep_f16 = keep_f16, .skip = if (config.isQwen4() and config.embedded_ple_payload_bytes != null) qwen4_exp.embeddedTensorName else null, .keep_key = plugin_keep, .defer_qwen4_norms = config.isQwen4(), .dsv41 = config.isDsv41(), .nocache = pluginTensorNocache(config), .modelopt = config.modelopt });
+    var weights = try loadWeightsOpt(io, allocator, model_dir, .{ .vision = load_vision, .audio_tower = config.qwen_audio != null or config.pluginHears(), .keep_f16 = keep_f16, .skip = if (config.isQwen4() and config.embedded_ple_payload_bytes != null) qwen4_exp.embeddedTensorName else null, .keep_key = plugin_keep, .defer_qwen4_norms = config.isQwen4(), .dsv41 = config.isDsv41(), .nocache = pluginTensorNocache(config) or largePackNocache(io, model_dir), .modelopt = config.modelopt });
     errdefer weights.deinit();
     // Still lazy here, so the other ranks' tensors are dropped before any byte is read.
     // A `ModelTable.dist` plugin keeps global checkpoint layer names filtered by `keep_key`, without renumbering,
@@ -10251,4 +10280,31 @@ test "loadModelWeights: .shard skips applyShard and enables nocache only for ten
     try std.testing.expectEqual(@as(?distributed.Shard, .{ .rank = 0, .size = 2 }), qcfg.dist_shard);
     try std.testing.expectEqual(@as(u32, 256), qcfg.moe_intermediate_size);
     try std.testing.expect(!pluginTensorNocache(&qcfg));
+}
+
+test "needsNocacheForSize: enables F_NOCACHE only when pack reaches half of physical RAM" {
+    const gib: u64 = 1024 * 1024 * 1024;
+    try std.testing.expect(!needsNocacheForSize(20 * gib, 512 * gib));
+    try std.testing.expect(!needsNocacheForSize(255 * gib, 512 * gib));
+    try std.testing.expect(needsNocacheForSize(256 * gib, 512 * gib));
+    try std.testing.expect(needsNocacheForSize(371 * gib, 512 * gib));
+    try std.testing.expect(!needsNocacheForSize(100 * gib, 0));
+}
+
+test "safetensorsPackBytes: sums shards and file symlinks while skipping non-safetensors and dir symlinks" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-00001.safetensors", .data = "0123456789" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-00002.safetensors", .data = "abcdef" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"ignore\":true}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "target.bin", .data = "1234" });
+    try tmp.dir.symLink(io, "target.bin", "linked.safetensors", .{});
+    try tmp.dir.createDir(io, "subdir", .default_dir);
+    try tmp.dir.symLink(io, "subdir", "dirlink.safetensors", .{ .is_directory = true });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(io, &path_buf);
+    try std.testing.expectEqual(@as(u64, 10 + 6 + 4), safetensorsPackBytes(io, path_buf[0..path_len]));
+    try std.testing.expectEqual(@as(u64, 0), safetensorsPackBytes(io, "/nonexistent-mlx-serve-dir-check"));
 }

@@ -269,7 +269,7 @@ fn modelKindFromType(model_type: []const u8) ModelKind {
         .decision => .decision,
         .diarization => .diarization,
     };
-    if (std.mem.endsWith(u8, model_type, "_assistant")) return .drafter;
+    if (std.mem.endsWith(u8, model_type, "_assistant") or std.mem.endsWith(u8, model_type, "_dspark")) return .drafter;
     if (std.mem.eql(u8, model_type, "gguf")) return .chat;
     if (isSupportedModelType(model_type)) return .chat;
     return .unsupported;
@@ -1737,6 +1737,9 @@ test "modelKindFromType labels every family (list TYPE column + run preflight)" 
     // DFlash sidecars ride the same `*_assistant` suffix rule — never listed
     // as primary models.
     try testing.expectEqual(ModelKind.drafter, modelKindFromType("muse_glimmer_assistant"));
+    try testing.expectEqual(ModelKind.drafter, modelKindFromType("muse_spark_dspark"));
+    try testing.expectEqual(ModelKind.chat, modelKindFromType("muse_spark"));
+    try testing.expectEqual(ModelKind.chat, modelKindFromType("muse_spark_text"));
     try testing.expectEqual(ModelKind.unsupported, modelKindFromType("vit"));
     // Labels stay column-friendly.
     try testing.expectEqualStrings("3d", ModelKind.mesh.label());

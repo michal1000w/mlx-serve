@@ -26,12 +26,20 @@ pub const GROUP_MIN_ROWS: usize = 3;
 
 pub const Fact = struct { model: usize, eligible: bool };
 
+/// True when a slot's DFlash sidecar blocks it from joining a batched prefill group.
+/// Sparse MoE targets yield DFlash to company (`prefill_interleave.yieldsToCompany`), so they join a
+/// prefill group of >= GROUP_MIN_ROWS slots instead of prefilling serial and burning 2 serial DFlash rounds.
+pub fn dflashBlocksGroup(enable_drafter: bool, has_dflash: bool, is_moe: bool) bool {
+    return enable_drafter and has_dflash and !is_moe;
+}
+
 /// What the grouping reads off a slot: a text-only qwen4_exp prompt whose spec wiring forwards nothing of its own.
 pub fn factOf(slot: *Slot, no_batched_decode: bool) Fact {
     const xfm = slot.model.transformer orelse return .{ .model = 0, .eligible = false };
+    const dflash_blocks = dflashBlocksGroup(slot.enable_drafter, slot.dflash != null, xfm.config.isMoe());
     const eligible = !no_batched_decode and (intree.inner(xfm) != null or joinsPrefill(xfm, slot)) and !slot.warm and
         slot.vision_embeddings == null and slot.mrope_pos == null and slot.media.len == 0 and
-        !slot.prompt_logprobs and slot.speech == null and slot.dflash == null and
+        !slot.prompt_logprobs and slot.speech == null and !dflash_blocks and
         !(slot.enable_drafter and slot.drafter != null) and slotUncachedTail(slot) <= GROUP_MAX_TAIL;
     return .{ .model = @intFromPtr(slot.model), .eligible = eligible };
 }
@@ -311,4 +319,12 @@ test "Row.take: spans in order, captures filled, a wrong width refused, the ctx 
     _ = mlx.mlx_array_free(l1);
     try testing.expect(ctx.prefilled == null);
     try testing.expectError(error.PrefilledSpanMismatch, row.take(&ctx, a2));
+}
+
+test "dflashBlocksGroup: disabled drafter never blocks; sparse MoE DFlash yields to prefill group; dense DFlash stays solo" {
+    try testing.expect(!dflashBlocksGroup(false, true, false));
+    try testing.expect(!dflashBlocksGroup(false, true, true));
+    try testing.expect(!dflashBlocksGroup(true, false, false));
+    try testing.expect(!dflashBlocksGroup(true, true, true));
+    try testing.expect(dflashBlocksGroup(true, true, false));
 }
