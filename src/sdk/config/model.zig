@@ -1779,17 +1779,17 @@ fn parseConfigWith(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
     // parse asks for it (`Parsed.engine_config`); otherwise its facts alone.
     const binding = if (served) try plugin_config.bindServed(io, allocator, model_dir, scoped, null) else null;
     errdefer if (binding) |b| b.destroy(allocator);
-    if (binding) |b| if (b.outside and !b.parsed.wantsEngineConfig()) return stamped(plugin_config.adapted(b), &per_model);
+    if (binding) |b| if (b.outside and !b.parsed.wantsEngineConfig()) return stamped(adaptedWithHeadTransform(allocator, b, scoped), &per_model);
     var config = parseConfigFromJson(allocator, scoped) catch |e| {
         const b = binding orelse return e;
         log.info("[plugin] {s}: the legacy parse refused {s} ({s}); the engine config is the plugin's facts\n", .{ b.table.name.slice(), b.parsed.shell.model_type.slice(), @errorName(e) });
-        return stamped(plugin_config.adapted(b), &per_model);
+        return stamped(adaptedWithHeadTransform(allocator, b, scoped), &per_model);
     };
     // A type the legacy parse knows only as a llama guess is the plugin's facts alone (the layout, the recurrent
     // states), never a full-attention llama.
     if (binding) |b| if (std.mem.eql(u8, config.model_type, "unknown")) {
         config.deinit(allocator);
-        return stamped(plugin_config.adapted(b), &per_model);
+        return stamped(adaptedWithHeadTransform(allocator, b, scoped), &per_model);
     };
     errdefer config.deinit(allocator);
     if (config.isDsv41()) config.pack_dir = try allocator.dupe(u8, model_dir);
@@ -1941,6 +1941,25 @@ fn parseConfigWith(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
 
     config.plugin = binding;
     return stamped(config, &per_model);
+}
+
+fn adaptedWithHeadTransform(allocator: std.mem.Allocator, b: *plugin_config.Binding, content: []const u8) ModelConfig {
+    var cfg = plugin_config.adapted(b);
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, content, .{}) catch return cfg;
+    defer parsed.deinit();
+    if (parsed.value != .object) return cfg;
+    const root = parsed.value.object;
+    const sub = if (root.get("text_config")) |tc| (if (tc == .object) tc.object else root) else root;
+    if (sub.get("output_multiplier") orelse root.get("output_multiplier")) |v| {
+        if (jsonFloat(v)) |f| cfg.output_multiplier = f else |_| {}
+    }
+    if (sub.get("final_logit_softcapping") orelse root.get("final_logit_softcapping")) |v| {
+        if (jsonFloat(v)) |f| cfg.final_logit_softcapping = f else |_| {}
+    }
+    if ((std.mem.eql(u8, cfg.model_type, "muse_spark") or std.mem.eql(u8, cfg.model_type, "muse_spark_text")) and cfg.output_multiplier == 0) {
+        cfg.output_multiplier = 0.17677669529663687;
+    }
+    return cfg;
 }
 
 /// Moves the `config_overrides` document that was merged into these bytes onto the config they produced, so the

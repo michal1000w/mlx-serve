@@ -256,6 +256,9 @@ const DtypeCastCache = @import("../../mlx/dtype.zig").DtypeCastCache;
 // sdk/diag/standin.zig
 pub const Standin = @import("../../sdk/diag/standin.zig").Standin;
 pub const qwen4Standin = @import("../../sdk/diag/standin.zig").qwen4Standin;
+pub const vhead_bitplane_mod = @import("../../sdk/blocks/linear/vhead_bitplane.zig");
+pub const VheadBitplane = vhead_bitplane_mod.VheadBitplane;
+pub const VheadLazyArgmax = vhead_bitplane_mod.LazyArgmax;
 // sdk/blocks/linear/fused_rows.zig
 // sdk/blocks/attention/decode_attn_quant.zig
 const AttnDqCopy = @import("../../sdk/blocks/attention/decode_attn_quant.zig").AttnDqCopy;
@@ -488,6 +491,10 @@ pub const Transformer = struct {
     // (Unsloth Dynamic checkpoints — null for the common all-quantized case).
     /// Prism Hadamard sign vectors keyed on weight handles; null on every other checkpoint.
     rht: ?*rht.Registry = null,
+    /// Bit-plane progressive exact target verify lm_head (non-NAX, V >= 65536).
+    vhead_bitplane: ?VheadBitplane = null,
+    /// Online controller comparing batched DFlash2 vs plain batched decode (exponential backoff).
+    dflash_group_ctrl: @import("spec/dflash_group.zig").DflashGroupController = .{},
     /// A 2-bit group-128 pack without rotations whose every matmul weight has
     /// biases == -scales (Prism's ternary codec): qmv2's ternary kernel applies.
     ternary_2bit: bool = false,
@@ -822,6 +829,166 @@ pub const Transformer = struct {
     pub const createSlidingWindowDecodeMask = @import("methods/masks.zig").createSlidingWindowDecodeMask;
     pub const createSlidingWindowMask = @import("methods/masks.zig").createSlidingWindowMask;
 
+    /// Build the exact bit-plane progressive lm_head screen on non-NAX GPUs for large vocabularies
+    /// (dense BF16/F16, affine 8-bit/gs64, or affine 6-bit/gs64 when V >= 200K).
+    pub fn initVheadBitplane(self: *Transformer) void {
+        if (naxAvailable() or mlx.noGpuBackend() or mlx.cudaAvailable()) return;
+        if (self.lm_head_w.ctx == null or self.rht != null) return;
+        if (self.config.plugin) |pb| if (pb.parsed.caps.streamed_weights) return;
+        if (self.embedding_mode) return;
+        const sh = mlx.getShape(self.lm_head_w);
+        if (sh.len != 2 or sh[0] < @as(c_int, @intCast(vhead_bitplane_mod.MIN_VOCAB))) return;
+        const vocab: u32 = @intCast(sh[0]);
+        const hidden: u32 = self.config.hidden_size;
+        if (hidden == 0 or hidden % 64 != 0) return;
+
+        const SrcSpec = struct { fmt: @import("../../sdk/blocks/linear/vhead_bitplane.zig").SourceFormat, coarse: u32, round_bf16: bool };
+        const spec_opt: ?SrcSpec = blk: {
+            if (self.lm_head_s.ctx == null) {
+                const dt = mlx.mlx_array_dtype(self.lm_head_w);
+                if (dt != .bfloat16 or sh[1] != @as(c_int, @intCast(hidden))) break :blk null;
+                break :blk .{ .fmt = .dense_16, .coarse = 4, .round_bf16 = true };
+            }
+            if (self.lm_head_b.ctx == null or mlx.mlx_array_dtype(self.lm_head_w) != .uint32) break :blk null;
+            const ssh = mlx.getShape(self.lm_head_s);
+            if (ssh.len != 2 or ssh[0] != sh[0] or ssh[1] != @as(c_int, @intCast(hidden / 64))) break :blk null;
+            const dt = mlx.mlx_array_dtype(self.lm_head_s);
+            if (dt != .bfloat16) break :blk null;
+            if (sh[1] == @as(c_int, @intCast((hidden * 8) / 32))) {
+                break :blk .{ .fmt = .affine_8, .coarse = 4, .round_bf16 = true };
+            }
+            if (sh[1] == @as(c_int, @intCast((hidden * 6) / 32)) and vocab >= 200_000 and hidden >= 2048) {
+                break :blk .{ .fmt = .affine_6, .coarse = 3, .round_bf16 = true };
+            }
+            break :blk null;
+        };
+        const sp = spec_opt orelse return;
+        const mult: f32 = if (self.config.output_multiplier > 0) self.config.output_multiplier else 1.0;
+        const cap: f32 = if (self.config.final_logit_softcapping > 0) self.config.final_logit_softcapping else 0.0;
+        const valid_v: u32 = if (self.config.vocab_size > 0 and self.config.vocab_size < vocab) self.config.vocab_size else vocab;
+        self.vhead_bitplane = VheadBitplane.build(
+            self.s,
+            self.lm_head_w,
+            self.lm_head_s,
+            self.lm_head_b,
+            sp.fmt,
+            sp.coarse,
+            vocab,
+            valid_v,
+            hidden,
+            sp.round_bf16,
+            mult,
+            cap,
+        ) catch |e| blk: {
+            log.warn("[vhead] build failed ({s}); staying on full lm_head\n", .{@errorName(e)});
+            break :blk null;
+        };
+    }
+
+    pub fn vheadEligible(self: *const Transformer, rows: usize, suppress_mask: ?mlx.mlx_array) bool {
+        if (!mlx.streamIsGpu(self.s)) return false;
+        const vh = &(self.vhead_bitplane orelse return false);
+        if (rows == 0 or rows > vhead_bitplane_mod.MAX_ROWS) return false;
+        if (suppress_mask) |m| {
+            if (m.ctx != null and (mlx.mlx_array_dtype(m) != .bool_ or mlx.mlx_array_size(m) < vh.vocab)) return false;
+        }
+        return true;
+    }
+
+    /// Project a single `[1, 1, H]` hidden row through the full trunk `lm_head` -> `[1, 1, V]` f32 logits.
+    pub fn vheadProjectLogits(self: *Transformer, hidden_row: mlx.mlx_array) !mlx.mlx_array {
+        const vh = &(self.vhead_bitplane orelse return error.VheadUnavailable);
+        var logits = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(logits);
+        const dt = mlx.mlx_array_dtype(vh.q_s);
+        var h_cast = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(h_cast);
+        if (mlx.mlx_array_dtype(hidden_row) != dt) {
+            try mlx.check(mlx.mlx_astype(&h_cast, hidden_row, dt, self.s));
+        } else {
+            _ = mlx.mlx_array_set(&h_cast, hidden_row);
+        }
+        var h2d = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(h2d);
+        try mlx.check(mlx.mlx_reshape(&h2d, h_cast, &[_]c_int{ 1, @intCast(vh.hidden) }, 2, self.s));
+        if (vh.src_fmt == .dense_16) {
+            var wt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(wt);
+            try mlx.check(mlx.mlx_transpose(&wt, self.lm_head_w, self.s));
+            try mlx.check(mlx.mlx_matmul(&logits, h2d, wt, self.s));
+        } else {
+            try mlx.check(mlx.mlx_quantized_matmul(
+                &logits,
+                h2d,
+                self.lm_head_w,
+                self.lm_head_s,
+                self.lm_head_b,
+                true,
+                mlx.mlx_optional_int.some(64),
+                mlx.mlx_optional_int.some(@intFromEnum(vh.src_fmt)),
+                "affine",
+                self.s,
+            ));
+        }
+        var f32_l = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(f32_l);
+        try mlx.check(mlx.mlx_astype(&f32_l, logits, .float32, self.s));
+        if (vh.output_multiplier != 1.0) {
+            const ms = mlx.mlx_array_new_float(vh.output_multiplier);
+            defer _ = mlx.mlx_array_free(ms);
+            var tmp = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(tmp);
+            try mlx.check(mlx.mlx_multiply(&tmp, f32_l, ms, self.s));
+            _ = mlx.mlx_array_set(&f32_l, tmp);
+        }
+        if (vh.logit_softcap > 0.0) {
+            const inv = mlx.mlx_array_new_float(1.0 / vh.logit_softcap);
+            defer _ = mlx.mlx_array_free(inv);
+            const cap_a = mlx.mlx_array_new_float(vh.logit_softcap);
+            defer _ = mlx.mlx_array_free(cap_a);
+            var t0 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(t0);
+            var t1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(t1);
+            var t2 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(t2);
+            try mlx.check(mlx.mlx_multiply(&t0, f32_l, inv, self.s));
+            try mlx.check(mlx.mlx_tanh(&t1, t0, self.s));
+            try mlx.check(mlx.mlx_multiply(&t2, t1, cap_a, self.s));
+            _ = mlx.mlx_array_set(&f32_l, t2);
+        }
+        var out3d = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out3d);
+        try mlx.check(mlx.mlx_reshape(&out3d, f32_l, &[_]c_int{ 1, 1, @intCast(vh.vocab) }, 3, self.s));
+        _ = mlx.mlx_array_free(f32_l);
+        return out3d;
+    }
+
+    /// Exact full-vocab argmax fallback for a single overflowing `[1, 1, H]` hidden row.
+    pub fn vheadExactFallback(self: *Transformer, hidden_row: mlx.mlx_array, suppress_mask: ?mlx.mlx_array) !i32 {
+        const vh = &(self.vhead_bitplane orelse return error.VheadUnavailable);
+        const f32_l = try self.vheadProjectLogits(hidden_row);
+        defer _ = mlx.mlx_array_free(f32_l);
+        try mlx.check(mlx.mlx_array_eval(f32_l));
+        const data = mlx.mlx_array_data_float32(f32_l) orelse return error.MlxArrayDataNull;
+        var sup_flags: ?[*]const bool = null;
+        if (suppress_mask) |sm| if (sm.ctx != null) {
+            try mlx.check(mlx.mlx_array_eval(sm));
+            sup_flags = mlx.mlx_array_data_bool(sm);
+        };
+        var best_v: f32 = -std.math.inf(f32);
+        var best_id: i32 = 0;
+        for (0..vh.valid_vocab) |r| {
+            if (sup_flags) |sf| if (sf[r]) continue;
+            const v = data[r];
+            if (!std.math.isNan(v) and v > best_v) {
+                best_v = v;
+                best_id = @intCast(r);
+            }
+        }
+        return best_id;
+    }
+
     pub fn deinit(self: *Transformer) void {
         lane_qmm.release(@intFromPtr(self));
         if (self.ane_prefill) |eng| {
@@ -833,6 +1000,7 @@ pub const Transformer = struct {
             self.allocator.free(rests);
             self.ane_chan = null;
         }
+        if (self.vhead_bitplane) |*vh| vh.deinit();
         if (self.plugin) |b| {
             plugin_driver.unbind(b, self.allocator);
             self.plugin = null;

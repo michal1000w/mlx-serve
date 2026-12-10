@@ -212,6 +212,19 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     const kv_step_snap = self.ctx.cache.step;
     // A drafted round reads the whole context: whatever the plain rounds parked joins it first.
     if (m_draft > 0) try self.dflashFlushPending(allocator);
+    // Resync after crowd plain-batched decode where the trunk advanced without feeding assistant taps.
+    if (dctx.absLen() + self.dflash_pending_rows != anchor_pos) {
+        for (self.dflash_pending.items) |a| _ = mlx.mlx_array_free(a);
+        self.dflash_pending.clearRetainingCapacity();
+        self.dflash_pending_rounds = 0;
+        self.dflash_pending_rows = 0;
+        try dctx.cache.truncate(0, self.xfm.s);
+        if (dctx.anchor.ctx != null) {
+            _ = mlx.mlx_array_free(dctx.anchor);
+            dctx.anchor = .{ .ctx = null };
+        }
+        dctx.base_pos = anchor_pos;
+    }
     std.debug.assert(dctx.absLen() + self.dflash_pending_rows == anchor_pos);
 
     const tracing = dflashTraceEnabled();
@@ -364,7 +377,7 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     }
     if (lazy_sel and m_plan >= 1) {
         const lazy_ids = if (lazy_rerank)
-            try dflash_mod.selectPathLazyRerank(model, xfm, blk_hidden, m_plan, t1, s)
+            try dflash_mod.selectPathLazyRerank(model, xfm, blk_hidden, m_plan, t1, &dctx.ctx_ring, s)
         else
             try dflash_mod.selectPathLazyDirect(model, xfm, blk_hidden, m_plan, t1, s);
         defer _ = mlx.mlx_array_free(lazy_ids);
@@ -676,15 +689,21 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
     defer self.ctx.capture_layers = null;
     // Per-position SSM capture on a GDN trunk so partial accept can roll
     // back the recurrent state without re-forwarding (mirrors nextMtp).
+    const use_vhead = !stochastic and !serial and xfm.vheadEligible(bs, self.sampling.suppress_mask);
     self.ctx.ple_defer = true;
     self.ctx.capture_ssm_seq = self.ctx.ssm_entries != null;
+    if (use_vhead) self.ctx.skip_lm_head = true;
     var verify_logits = xfm.forwardWith(&self.ctx, verify_input) catch |e| {
+        self.ctx.skip_lm_head = false;
         self.ctx.ple_defer = false;
         self.ctx.capture_ssm_seq = false;
         xfm.discardDeferredPle(&self.ctx);
         return e;
     };
-    errdefer _ = mlx.mlx_array_free(verify_logits);
+    self.ctx.skip_lm_head = false;
+    errdefer if (verify_logits.ctx != null) {
+        _ = mlx.mlx_array_free(verify_logits);
+    };
     self.ctx.ple_defer = false;
     self.ctx.capture_ssm_seq = false;
     if (!Transformer.deferredPleOnGpu(&self.ctx)) try xfm.flushDeferredPle(&self.ctx);
@@ -758,14 +777,28 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
     // Committed entries: masked like every other block decoder's.
     var verify_argmax: CommittedArgmax = .{};
     defer verify_argmax.deinit();
+    var vhead_res: ?transformer_mod.VheadLazyArgmax = null;
+    defer if (vhead_res) |*vr| vr.deinit();
+    var vhead_hidden: mlx.mlx_array = .{ .ctx = null };
+    defer if (vhead_hidden.ctx != null) {
+        _ = mlx.mlx_array_free(vhead_hidden);
+    };
     if (!stochastic) {
-        verify_argmax = if (serial)
-            try self.verifySerialSamples(verify_logits, 1 + m)
-        else
-            try verifyArgmax(verify_logits, self.sampling.suppress_mask, s);
+        if (use_vhead) {
+            vhead_res = try xfm.vhead_bitplane.?.argmaxLazy(verify_logits, self.sampling.suppress_mask, s);
+            vhead_hidden = verify_logits;
+            verify_logits = .{ .ctx = null };
+        } else {
+            verify_argmax = if (serial)
+                try self.verifySerialSamples(verify_logits, 1 + m)
+            else
+                try verifyArgmax(verify_logits, self.sampling.suppress_mask, s);
+        }
     }
-    _ = mlx.mlx_array_free(verify_logits);
-    verify_logits = .{ .ctx = null };
+    if (verify_logits.ctx != null) {
+        _ = mlx.mlx_array_free(verify_logits);
+        verify_logits = .{ .ctx = null };
+    }
 
     // Append all 1+m verify captures into the assistant cache inside the verify
     // dispatch; partial accept trims the tail with an O(1) truncate (same path
@@ -788,6 +821,11 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
             _ = mlx.mlx_vector_array_append_value(eval_vec, bg.accept_p);
             if (bg.accept_q.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, bg.accept_q);
             _ = mlx.mlx_vector_array_append_value(eval_vec, bg.corr_samples);
+        } else if (vhead_res) |*vr| {
+            _ = mlx.mlx_vector_array_append_value(eval_vec, vr.ids);
+            _ = mlx.mlx_vector_array_append_value(eval_vec, vr.overflow);
+        } else if (use_vhead) {
+            _ = mlx.mlx_vector_array_append_value(eval_vec, vhead_hidden);
         } else {
             _ = mlx.mlx_vector_array_append_value(eval_vec, verify_argmax.lazy());
         }
@@ -809,7 +847,39 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
         @memcpy(verify_ids[1..], drafts[0..m]);
         try xfm.settleDeferredPle(&self.ctx, verify_ids);
     }
-    if (!stochastic) try mlx.check(mlx.mlx_array_eval(verify_argmax.lazy()));
+    var vhead_ids_buf: [transformer_mod.vhead_bitplane_mod.MAX_ROWS]i32 = undefined;
+    if (!stochastic) {
+        if (use_vhead) {
+            const hsh = mlx.getShape(vhead_hidden);
+            if (vhead_res) |*vr| {
+                try mlx.check(mlx.mlx_array_eval(vr.ids));
+                try mlx.check(mlx.mlx_array_eval(vr.overflow));
+                const raw_ids = mlx.mlx_array_data_int32(vr.ids) orelse return error.MlxArrayDataNull;
+                const raw_ovf = mlx.mlx_array_data_uint32(vr.overflow) orelse return error.MlxArrayDataNull;
+                for (0..bs) |ri| {
+                    if (raw_ovf[ri] == 0) {
+                        vhead_ids_buf[ri] = raw_ids[ri];
+                    } else {
+                        var row_h = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(row_h);
+                        const rc: c_int = @intCast(ri);
+                        try mlx.check(mlx.mlx_slice(&row_h, vhead_hidden, &[_]c_int{ 0, rc, 0 }, 3, &[_]c_int{ 1, rc + 1, hsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+                        vhead_ids_buf[ri] = try xfm.vheadExactFallback(row_h, self.sampling.suppress_mask);
+                    }
+                }
+            } else {
+                for (0..bs) |ri| {
+                    var row_h = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(row_h);
+                    const rc: c_int = @intCast(ri);
+                    try mlx.check(mlx.mlx_slice(&row_h, vhead_hidden, &[_]c_int{ 0, rc, 0 }, 3, &[_]c_int{ 1, rc + 1, hsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+                    vhead_ids_buf[ri] = try xfm.vheadExactFallback(row_h, self.sampling.suppress_mask);
+                }
+            }
+        } else {
+            try mlx.check(mlx.mlx_array_eval(verify_argmax.lazy()));
+        }
+    }
 
     var accepted: u32 = 0;
     if (batched_accept) |*bg| {
@@ -823,7 +893,7 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
         }
         accepted = mtp_acceptance.exactPrefix(p_data[0..m], q_data, null, &self.prng);
     } else {
-        const argmax_data = try verify_argmax.ids(1 + m);
+        const argmax_data = if (use_vhead) vhead_ids_buf[0..bs] else try verify_argmax.ids(1 + m);
         var k: u32 = 0;
         while (k < m) : (k += 1) {
             if (@as(u32, @intCast(argmax_data[k])) != drafts[k]) break;
@@ -849,7 +919,7 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
             const corr_data = mlx.mlx_array_data_int32(bg.corr_samples) orelse return error.MlxArrayDataNull;
             break :blk @intCast(corr_data[accepted]);
         } else {
-            const argmax_data = try verify_argmax.ids(1 + m);
+            const argmax_data = if (use_vhead) vhead_ids_buf[0..bs] else try verify_argmax.ids(1 + m);
             break :blk @intCast(argmax_data[accepted]);
         }
     };
@@ -939,6 +1009,10 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
     for (drafts[0..accepted], 0..) |d, idx| tokens[1 + idx] = d;
     try self.generated_ids.append(allocator, t1);
     for (drafts[0..accepted]) |d| try self.generated_ids.append(allocator, d);
+    if (model.draft_vocab) |*dv| {
+        dctx.ctx_ring.noteToken(t1, dv);
+        for (drafts[0..accepted]) |d| dctx.ctx_ring.noteToken(d, dv);
+    }
     allocator.free(drafts);
 
     self.dflash_accepted_tokens += accepted;

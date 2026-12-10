@@ -80,7 +80,14 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     const moe_seq_offset_snap = st.moe_seq_offset_snap;
     var verify_logits = st.verify_logits;
     st.verify_logits = .{ .ctx = null };
-    errdefer _ = mlx.mlx_array_free(verify_logits);
+    errdefer if (verify_logits.ctx != null) {
+        _ = mlx.mlx_array_free(verify_logits);
+    };
+    const verify_vhead_ovf = st.verify_vhead_ovf;
+    st.verify_vhead_ovf = .{ .ctx = null };
+    defer if (verify_vhead_ovf.ctx != null) {
+        _ = mlx.mlx_array_free(verify_vhead_ovf);
+    };
     var new_hidden = st.new_hidden;
     st.new_hidden = .{ .ctx = null };
     errdefer _ = mlx.mlx_array_free(new_hidden);
@@ -114,7 +121,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     // calls cost one GPU round-trip sync EACH — 3-5 syncs per round that
     // stalled the pipeline for milliseconds while the GPU sat idle.
     const stochastic = self.sampling.temperature > 0.01 and !self.mtp_serial_accept;
-    const vl_shape = mlx.getShape(verify_logits);
+    const vl_shape: []const c_int = if (verify_logits.ctx != null) mlx.getShape(verify_logits) else &.{};
 
     var per_pos_probs: ?[]mlx.mlx_array = null;
     var per_pos_probs_n: usize = 0;
@@ -291,18 +298,20 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         }
     }
 
-    const group_argmax = st.verify_argmax.present();
+    const group_argmax = st.verify_argmax.present() and verify_vhead_ovf.ctx == null;
     var verify_argmax = st.verify_argmax;
     st.verify_argmax = .{};
     defer verify_argmax.deinit();
-    if (!group_argmax and !stochastic) {
+    if (!verify_argmax.present() and !stochastic) {
         verify_argmax = if (self.mtp_serial_accept and self.sampling.temperature > 0.01)
             try self.verifySerialSamples(verify_logits, st.verify_len)
         else
             try verifyArgmax(verify_logits, self.sampling.suppress_mask, s);
     }
-    _ = mlx.mlx_array_free(verify_logits);
-    verify_logits = .{ .ctx = null };
+    if (verify_logits.ctx != null) {
+        _ = mlx.mlx_array_free(verify_logits);
+        verify_logits = .{ .ctx = null };
+    }
     if (tracing) {
         self.mtp_trace.add(.corr, ph.read());
         ph.reset();
@@ -326,6 +335,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
             }
         } else {
             _ = mlx.mlx_vector_array_append_value(eval_vec, verify_argmax.lazy());
+            if (verify_vhead_ovf.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, verify_vhead_ovf);
         }
         _ = mlx.mlx_vector_array_append_value(eval_vec, new_hidden);
         _ = mlx.mlx_vector_array_append_value(eval_vec, verify_hidden_all);
@@ -362,10 +372,45 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         @memcpy(verify_ids[1..], drafts[0..m]);
         try xfm.settleDeferredPle(&self.ctx, verify_ids);
     }
+    var vhead_ids_buf: [transformer_mod.vhead_bitplane_mod.MAX_ROWS]i32 = undefined;
+    var use_vhead_ids = false;
     if (!stochastic) {
         // Separate graph branch from the draft chain — force it before
         // bulk-reading (see the v26.5.6 0%-acceptance note in nextDrafter).
         try mlx.check(mlx.mlx_array_eval(verify_argmax.lazy()));
+        if (verify_vhead_ovf.ctx != null) {
+            try mlx.check(mlx.mlx_array_eval(verify_vhead_ovf));
+            const raw_ovf = mlx.mlx_array_data_uint32(verify_vhead_ovf) orelse return error.MlxArrayDataNull;
+            var any_ovf = false;
+            for (0..st.verify_len) |ri| {
+                if (raw_ovf[ri] != 0) {
+                    any_ovf = true;
+                    break;
+                }
+            }
+            if (any_ovf) {
+                const raw_ids = try verify_argmax.ids(st.verify_len);
+                const hsh = mlx.getShape(verify_hidden_all);
+                for (0..st.verify_len) |ri| {
+                    if (raw_ovf[ri] == 0) {
+                        vhead_ids_buf[ri] = raw_ids[ri];
+                    } else {
+                        var row_h = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(row_h);
+                        const rc: c_int = @intCast(ri);
+                        try mlx.check(mlx.mlx_slice(&row_h, verify_hidden_all, &[_]c_int{ 0, rc, 0 }, 3, &[_]c_int{ 1, rc + 1, hsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+                        vhead_ids_buf[ri] = try xfm.vheadExactFallback(row_h, self.sampling.suppress_mask);
+                    }
+                }
+                use_vhead_ids = true;
+                // Cancel lazy predraft if the anchor position it read overflowed.
+                if (lazy != null and raw_ovf[m] != 0) {
+                    lazy.?.deinit(allocator);
+                    lazy = null;
+                    try self.mtp_cache.?.truncate(mtp_off0, s);
+                }
+            }
+        }
     }
     wait_lap.stop(&self.mtp_trace, .wait);
 
@@ -400,6 +445,11 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
             self.completion_tokens,
             self.max_tokens,
         );
+    } else if (use_vhead_ids) {
+        const verdict = @import("round.zig").mtpGreedyVerdict(vhead_ids_buf[0..st.verify_len], drafts[0..m], self.completion_tokens, self.max_tokens);
+        accepted = verdict.accepted;
+        greedy_next_pending = verdict.next_pending;
+        greedy_raw = mtpGreedyPrefix(vhead_ids_buf[0..st.verify_len], drafts[0..m]);
     } else {
         const verdict = try mtpAcceptRowGreedy(verify_argmax, st.verify_len, drafts[0..m], self.completion_tokens, self.max_tokens);
         accepted = verdict.accepted;
@@ -509,6 +559,10 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
 
         try self.generated_ids.append(allocator, t1);
         for (drafts[0..m]) |d| try self.generated_ids.append(allocator, d);
+        if (self.mtp) |h| if (h.draftVocab()) |dv| {
+            self.mtp_ctx_ring.noteToken(t1, dv);
+            for (drafts[0..m]) |d| self.mtp_ctx_ring.noteToken(d, dv);
+        };
 
         if (self.has_last_hidden) _ = mlx.mlx_array_free(self.last_hidden);
         self.last_hidden = new_hidden;
@@ -619,6 +673,10 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
 
     try self.generated_ids.append(allocator, t1);
     for (drafts[0..accepted]) |d| try self.generated_ids.append(allocator, d);
+    if (self.mtp) |h| if (h.draftVocab()) |dv| {
+        self.mtp_ctx_ring.noteToken(t1, dv);
+        for (drafts[0..accepted]) |d| self.mtp_ctx_ring.noteToken(d, dv);
+    };
 
     if (self.has_last_hidden) _ = mlx.mlx_array_free(self.last_hidden);
     self.last_hidden = re_new_hidden;

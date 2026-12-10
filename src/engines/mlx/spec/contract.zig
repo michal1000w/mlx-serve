@@ -8,6 +8,7 @@ const kernelSource = @import("../../../mlx/kernels.zig").source;
 const kc = @import("../../../sdk/testing/kernel_contract/root.zig");
 const dflash = @import("dflash/dflash.zig");
 const mtp = @import("../../../sdk/spec/mtp/mtp.zig");
+const draft_vocab_mod = @import("../../../sdk/spec/draft_vocab.zig");
 const device = @import("../../../mlx/device.zig").device;
 
 const spec = kc.spec;
@@ -97,6 +98,19 @@ const selector_trace_launch: metal.Launch = .{
 };
 
 const trace_rule = "greedy argmax over vals[t, j] + codebook edge dot(pred[prev], hp[t], succ[cands[t, j]]) (NaNs lose to finite values; ties break to lowest slot; all-NaN falls back to slot 0)";
+
+/// Threadgroup bytes: `sh_ord`/`sh_id` [64] + `sg_best_*` [8] + scalars.
+const draft_vocab_merge_launch: metal.Launch = .{
+    .name = "msv_draft_vocab_merge",
+    .inputs = &.{ "base_idx", "base_val", "base_id_map", "ctx_logits", "ctx_ids", "ctx_suppress" },
+    .outputs = &.{"out_ids"},
+    .source = draft_vocab_mod.MERGE_SOURCE,
+    .tg_bytes = (64 * 2 + 8 * 3 + 4) * 4,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const merge_rule = "exact top-32 global vocab IDs merging base top-32 (via base_id_map) and unmasked ctx_logits (NaNs lose to finite values; masked ctx excluded; ties break to lowest global ID)";
 
 // ── grouped dynamic conv ──
 
@@ -916,7 +930,174 @@ pub fn register(set: *kc.Set) !void {
     var trace_ctrl = SelectorTrace.init(a, .bfloat16);
     trace_ctrl.bad_anchor = true;
     try set.add(SelectorTrace, trace_ctrl, selection("dflash_selector_trace control (wrong anchor)", trace_rule, trace_shapes[2..3]), .shapes);
+    const merge_shapes: []const Shape = &.{
+        .{ .rows = 1, .n = 64, .k = 1 },
+        .{ .rows = 1, .n = 64, .k = 40 },
+        .{ .rows = 7, .n = 128, .k = 512 },
+        .{ .rows = 7, .n = 128, .k = 1024 },
+    };
+    try set.add(DraftVocabMerge, .init(a, .bfloat16), selection("draft_vocab_merge bf16", merge_rule, merge_shapes), null);
+    try set.add(DraftVocabMerge, .init(a, .float32), selection("draft_vocab_merge f32", merge_rule, merge_shapes), null);
+    var merge_ctrl = DraftVocabMerge.init(a, .float32);
+    merge_ctrl.ignore_suppress = true;
+    try set.add(DraftVocabMerge, merge_ctrl, selection("draft_vocab_merge control (unmasked suppress)", merge_rule, merge_shapes[1..2]), .shapes);
 }
+
+const DraftVocabMerge = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    dt: mlx.mlx_dtype,
+    ignore_suppress: bool = false,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    base_idx: []i32 = &.{},
+    base_val: []f64 = &.{},
+    base_map: []i32 = &.{},
+    ctx_logits: []f64 = &.{},
+    ctx_ids: []i32 = &.{},
+    ctx_sup: []u8 = &.{},
+    args: [6]mlx.mlx_array = undefined,
+    msg: [256]u8 = undefined,
+
+    const K: usize = draft_vocab_mod.TOPK;
+
+    fn init(a: std.mem.Allocator, dt: mlx.mlx_dtype) DraftVocabMerge {
+        return .{ .rig = metal.Rig.init(a), .launch = &draft_vocab_merge_launch, .dt = dt, .arena = .init(a) };
+    }
+
+    pub fn deinit(self: *DraftVocabMerge) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    pub fn geometry(self: *const DraftVocabMerge, shape: Shape) ?metal.Geometry {
+        if (shape.rows == 0 or shape.n < K or shape.k == 0 or shape.k > draft_vocab_mod.CTX_RING_CAP) return null;
+        const m: c_int = @intCast(shape.rows);
+        var g = metal.Geometry{ .grid = .{ m * 256, 1, 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{ m, @intCast(K) }, .int32);
+        g.dtype("T", self.dt);
+        return g;
+    }
+
+    pub fn prepare(self: *DraftVocabMerge, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        const m = shape.rows;
+        const base_rows = shape.n;
+        const r = shape.k;
+
+        var prng = std.Random.DefaultPrng.init(seed ^ 0xD2A7_0C0B);
+        const rng = prng.random();
+        self.base_idx = try a.alloc(i32, m * K);
+        self.base_val = try a.alloc(f64, m * K);
+        self.base_map = try a.alloc(i32, base_rows);
+        self.ctx_logits = try a.alloc(f64, m * r);
+        self.ctx_ids = try a.alloc(i32, r);
+        self.ctx_sup = try a.alloc(u8, r);
+
+        for (0..base_rows) |i| self.base_map[i] = @intCast(i * 2);
+        self.base_map[base_rows - 1] = 248044;
+        for (0..r) |j| {
+            self.ctx_ids[j] = @intCast(50000 + j * 3);
+            self.ctx_sup[j] = if (j % 7 == 3) 1 else 0;
+        }
+        for (0..m) |row| {
+            const perm = try a.alloc(i32, base_rows);
+            for (perm, 0..) |*p, i| p.* = @intCast(i);
+            rng.shuffle(i32, perm);
+            @memcpy(self.base_idx[row * K ..][0..K], perm[0..K]);
+            for (0..K) |k| self.base_val[row * K + k] = host.rt(.float32, rng.floatNorm(f64) * 3.0);
+            for (0..r) |j| self.ctx_logits[row * r + j] = host.rt(self.dt, rng.floatNorm(f64) * 3.0);
+            if (r > 3) self.ctx_logits[row * r + 3] = host.rt(self.dt, 50.0); // masked giant score
+        }
+        if (fill == .nonfinite) {
+            self.base_val[0] = std.math.nan(f64);
+            self.base_val[1] = -std.math.inf(f64);
+            self.base_val[2] = std.math.inf(f64);
+            self.ctx_logits[0] = std.math.nan(f64);
+            if (r > 1) self.ctx_logits[1] = host.rt(self.dt, self.base_val[3]); // tie check
+            if (r > 2) self.ctx_logits[2] = std.math.inf(f64);
+        }
+
+        self.rig.reset();
+        const bi_f = try a.alloc(f64, m * K);
+        for (bi_f, self.base_idx) |*d, s| d.* = @floatFromInt(s);
+        const bm_f = try a.alloc(f64, base_rows);
+        for (bm_f, self.base_map) |*d, s| d.* = @floatFromInt(s);
+        const ci_f = try a.alloc(f64, r);
+        for (ci_f, self.ctx_ids) |*d, s| d.* = @floatFromInt(s);
+        const cs_f = try a.alloc(f64, r);
+        for (cs_f, self.ctx_sup) |*d, s| d.* = if (self.ignore_suppress) 0.0 else @floatFromInt(s);
+        self.args = .{
+            try self.rig.input(.int32, &.{ @intCast(m), @intCast(K) }, bi_f),
+            try self.rig.input(.float32, &.{ @intCast(m), @intCast(K) }, self.base_val),
+            try self.rig.input(.int32, &.{@intCast(base_rows)}, bm_f),
+            try self.rig.input(self.dt, &.{ @intCast(m), @intCast(r) }, self.ctx_logits),
+            try self.rig.input(.int32, &.{@intCast(r)}, ci_f),
+            try self.rig.input(.uint8, &.{@intCast(r)}, cs_f),
+        };
+        return true;
+    }
+
+    pub fn run(self: *DraftVocabMerge) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const DraftVocabMerge) usize {
+        return self.shape.rows * K;
+    }
+
+    pub fn reference(_: *const DraftVocabMerge, _: []f64, _: []f64) !void {}
+
+    fn fail(self: *DraftVocabMerge, comptime fmt: []const u8, args: anytype) []const u8 {
+        return std.fmt.bufPrint(&self.msg, fmt, args) catch &self.msg;
+    }
+
+    pub fn check(self: *DraftVocabMerge, _: spec.Gate) !?[]const u8 {
+        const m = self.shape.rows;
+        const r = self.shape.k;
+        const out_ids = std.mem.bytesAsSlice(i32, self.rig.outputBytes());
+        const Item = struct { val: f64, id: i32 };
+        const lt = struct {
+            fn f(_: void, lhs: Item, rhs: Item) bool {
+                const ln = std.math.isNan(lhs.val);
+                const rn = std.math.isNan(rhs.val);
+                if (ln != rn) return !ln;
+                if (!ln and lhs.val != rhs.val) return lhs.val > rhs.val;
+                return lhs.id < rhs.id;
+            }
+        }.f;
+        var items_buf: [K + draft_vocab_mod.CTX_RING_CAP]Item = undefined;
+        for (0..m) |row| {
+            var n_it: usize = 0;
+            for (0..K) |k| {
+                const li: usize = @intCast(self.base_idx[row * K + k]);
+                items_buf[n_it] = .{ .val = self.base_val[row * K + k], .id = self.base_map[li] };
+                n_it += 1;
+            }
+            for (0..r) |j| {
+                if (self.ctx_sup[j] != 0) continue;
+                items_buf[n_it] = .{ .val = self.ctx_logits[row * r + j], .id = self.ctx_ids[j] };
+                n_it += 1;
+            }
+            std.sort.pdq(Item, items_buf[0..n_it], {}, lt);
+            for (0..K) |k| {
+                const want = items_buf[k].id;
+                const got = out_ids[row * K + k];
+                if (got != want) return self.fail("row {d} rank {d}: got id {d}, want {d}", .{ row, k, got, want });
+            }
+        }
+        return null;
+    }
+
+    fn wrapper(self: *DraftVocabMerge) ![]const u8 {
+        const out = try draft_vocab_mod.mergeApply(self.args[0], self.args[1], self.args[2], self.args[3], self.args[4], self.args[5], self.shape.rows, self.rig.stream());
+        defer _ = mlx.mlx_array_free(out);
+        return self.rig.bytesOf(&.{out});
+    }
+};
 
 // ── tests ──
 
@@ -1007,5 +1188,15 @@ test "kernel contract spec: each declared launch is the shipped wrapper's, byte 
         const st_ours = try a.dupe(u8, st.rig.outputBytes());
         defer a.free(st_ours);
         try std.testing.expectEqualSlices(u8, try st.wrapper(), st_ours);
+    }
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |dt| {
+        var dm = DraftVocabMerge.init(a, dt);
+        defer dm.deinit();
+        try std.testing.expect(try dm.prepare(.{ .rows = 7, .n = 128, .k = 512 }, .nonfinite, 23));
+        try dm.run();
+        if (try dm.check(undefined)) |msg| return std.testing.expectEqualStrings("", msg);
+        const dm_ours = try a.dupe(u8, dm.rig.outputBytes());
+        defer a.free(dm_ours);
+        try std.testing.expectEqualSlices(u8, try dm.wrapper(), dm_ours);
     }
 }

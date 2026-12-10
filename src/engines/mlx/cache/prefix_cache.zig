@@ -2481,6 +2481,7 @@ pub const HotPrefixCache = struct {
         // invariant cache.offset == matched. The stale KV tail has no matching
         // token id, so the match can never reach into it — discarding it is correct.
         try target_cache.truncate(final_len, s);
+        target_cache.setPrefixInfo(e.id, @intCast(final_len));
 
         const full_reuse = full_match and effective_matched > 1;
         const matched = if (full_reuse) effective_matched - 1 else effective_matched;
@@ -3538,6 +3539,8 @@ pub const HotPrefixCache = struct {
             e.media = media_owned;
             e.cache_key = cache_key;
             e.quant_config = quant_config;
+            // Bump entry id on in-place replacement so distinct snapshots never alias cascade prefix_id.
+            e.id = self.bumpCounter();
             e.kv_bytes = new_kv_bytes + merged_ssm_bytes + new_dflash_bytes + new_mtp_bytes;
             e.ssm_checkpoints = merged_cps;
             e.ssm_bytes = merged_ssm_bytes;

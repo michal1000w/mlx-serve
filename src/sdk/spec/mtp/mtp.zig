@@ -55,6 +55,7 @@ const QuantMode = @import("../../quant/params.zig").QuantMode;
 const KVCache = cache_mod.KVCache;
 const Weights = @import("../../weights/resident.zig").Weights;
 const mtp_source = @import("source.zig");
+const draft_vocab_mod = @import("../draft_vocab.zig");
 const gguf_claim = @import("../../quant/gguf/claim.zig");
 const gguf_root = @import("../../quant/gguf/root.zig");
 
@@ -744,10 +745,28 @@ pub const RerankCoarse = struct {
     /// The head's rows at `RERANK_EXACT_BITS`/gs64 for the re-score, where its own cannot be gathered (an outside
     /// quant plugin's head); null: the target head's own rows.
     exact: ?QLinear = null,
+    /// Optional 41K + pinned-specials subset of `q` for 5-6x smaller draft reads on solo greedy MTP.
+    draft_vocab: ?draft_vocab_mod.DraftVocabHead = null,
 
     pub fn deinit(self: *RerankCoarse) void {
+        if (self.draft_vocab) |*dv| dv.deinit();
         self.q.deinit();
         if (self.exact) |*e| e.deinit();
+    }
+
+    pub fn attachDraftVocab(self: *RerankCoarse, s: mlx.mlx_stream, full_vocab: u32, pinned_extra: []const u32, suppress_mask: mlx.mlx_array) void {
+        if (self.draft_vocab != null) return;
+        self.draft_vocab = draft_vocab_mod.DraftVocabHead.build(
+            s,
+            self.q.w,
+            self.q.s,
+            self.q.b,
+            self.bits,
+            self.group_size,
+            full_vocab,
+            pinned_extra,
+            suppress_mask,
+        ) catch null;
     }
 };
 
@@ -1135,6 +1154,112 @@ pub fn rerankSelect(
     x: mlx.mlx_array,
     suppress_mask: ?mlx.mlx_array,
 ) !?mlx.mlx_array {
+    return rerankSelectWithRing(s, target, coarse, logged, x, suppress_mask, null);
+}
+
+/// Greedy draft proposal via rerank, optionally scoring only the 41K + pinned subset plus `ring`'s
+/// dynamic context rows before exact trunk top-32 rescoring.
+pub fn rerankSelectWithRing(
+    s: mlx.mlx_stream,
+    target: anytype,
+    coarse: *?RerankCoarse,
+    logged: *bool,
+    x: mlx.mlx_array,
+    suppress_mask: ?mlx.mlx_array,
+    ring: ?*draft_vocab_mod.DraftCtxRing,
+) !?mlx.mlx_array {
+    const rc = if (coarse.*) |*p| p else return null;
+    const use_subset = if (rc.draft_vocab) |*dv|
+        ring != null and !ring.?.bypass and mlx.streamIsGpu(s) and dv.base_rows >= TOP32_MIN_ROWS
+    else
+        false;
+    if (use_subset) {
+        const dv = &rc.draft_vocab.?;
+        const r_ptr = ring.?;
+        const sup_arr: mlx.mlx_array = suppress_mask orelse .{};
+        var base_sup_owned = false;
+        const base_sup = try dv.suppressFor(sup_arr, s, &base_sup_owned);
+        defer if (base_sup_owned and base_sup.ctx != null) {
+            _ = mlx.mlx_array_free(base_sup);
+        };
+
+        var base_logits = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(base_logits);
+        try mlx.check(mlx.mlx_quantized_matmul(
+            &base_logits,
+            x,
+            dv.base_q.w,
+            dv.base_q.s,
+            dv.base_q.b,
+            true,
+            mlx.mlx_optional_int.some(@intCast(dv.group_size)),
+            mlx.mlx_optional_int.some(@intCast(dv.bits)),
+            "affine",
+            s,
+        ));
+        try rerankMaskCoarse(s, &base_logits, if (base_sup.ctx != null) base_sup else null);
+
+        const topk_opt = try draftTopKWithValues(s, base_logits, 1, @intCast(dv.base_rows), TOP32_K);
+        if (topk_opt) |topk| {
+            defer _ = mlx.mlx_array_free(topk[0]);
+            defer _ = mlx.mlx_array_free(topk[1]);
+
+            var cands_u32 = mlx.mlx_array_new();
+            errdefer if (cands_u32.ctx != null) {
+                _ = mlx.mlx_array_free(cands_u32);
+            };
+            const has_ctx = try r_ptr.ensureGpu(s, rc.q.w, rc.q.s, rc.q.b, sup_arr);
+            if (has_ctx) {
+                const cq = &r_ptr.ctx_q.?;
+                var ctx_logits_3d = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(ctx_logits_3d);
+                try mlx.check(mlx.mlx_quantized_matmul(
+                    &ctx_logits_3d,
+                    x,
+                    cq.w,
+                    cq.s,
+                    cq.b,
+                    true,
+                    mlx.mlx_optional_int.some(@intCast(rc.group_size)),
+                    mlx.mlx_optional_int.some(@intCast(rc.bits)),
+                    "affine",
+                    s,
+                ));
+                var ctx_logits_2d = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(ctx_logits_2d);
+                try mlx.check(mlx.mlx_reshape(&ctx_logits_2d, ctx_logits_3d, &[_]c_int{ 1, @intCast(r_ptr.len) }, 2, s));
+                var b_idx_2d = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(b_idx_2d);
+                try mlx.check(mlx.mlx_reshape(&b_idx_2d, topk[0], &[_]c_int{ 1, TOP32_K }, 2, s));
+                var b_val_2d = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(b_val_2d);
+                try mlx.check(mlx.mlx_reshape(&b_val_2d, topk[1], &[_]c_int{ 1, TOP32_K }, 2, s));
+                const merged = try draft_vocab_mod.mergeApply(b_idx_2d, b_val_2d, dv.base_id_map, ctx_logits_2d, r_ptr.ctx_ids_gpu, r_ptr.ctx_suppress_gpu, 1, s);
+                defer _ = mlx.mlx_array_free(merged);
+                var merged_1d = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(merged_1d);
+                try mlx.check(mlx.mlx_reshape(&merged_1d, merged, &[_]c_int{TOP32_K}, 1, s));
+                try mlx.check(mlx.mlx_astype(&cands_u32, merged_1d, .uint32, s));
+            } else {
+                var idx_1d = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(idx_1d);
+                try mlx.check(mlx.mlx_reshape(&idx_1d, topk[0], &[_]c_int{TOP32_K}, 1, s));
+                var mapped = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(mapped);
+                try mlx.check(mlx.mlx_take_axis(&mapped, dv.base_id_map, idx_1d, 0, s));
+                try mlx.check(mlx.mlx_astype(&cands_u32, mapped, .uint32, s));
+            }
+            const owned_cands = cands_u32;
+            cands_u32 = .{ .ctx = null };
+            var sl = try rerankRescoreRow(s, target, rc, owned_cands, rc.rows, x);
+            defer sl.deinit();
+            if (!logged.*) {
+                log.info("[mtp] draft rerank engaged ({d}-bit 41K subset -> top-32 -> trunk re-score)\n", .{rc.bits});
+                logged.* = true;
+            }
+            return try shortlistArgmax(s, sl);
+        }
+    }
     var sl = (try rerankShortlist(s, target, coarse, logged, x, suppress_mask)) orelse return null;
     defer sl.deinit();
     return try shortlistArgmax(s, sl);
@@ -1678,6 +1803,111 @@ fn loadTrunkLinear(w: *const Weights, allocator: std.mem.Allocator, prefix: []co
 /// A DENSE source (`scales.ctx == null`, e.g. a bf16 lm_head) skips the
 /// dequantize and quantizes the row chunk directly — same chunking, one
 /// requantizer.
+/// Requantize a 3D draft-only MoE expert bank `[E, out, in_packed]` from affine `src_bits` (> 2)
+/// down to 2-bit/gs64 in 32-expert chunks. Returns NEW owned arrays; NEVER frees the input arrays.
+pub fn requantizeExpertBank2Bit(
+    s: mlx.mlx_stream,
+    w: mlx.mlx_array,
+    scales: mlx.mlx_array,
+    biases: mlx.mlx_array,
+    src_bits: u32,
+    src_gs: u32,
+) !QLinear {
+    const sh = mlx.getShape(w);
+    if (sh.len != 3 or sh[0] <= 0 or src_bits <= 2 or (src_gs != 32 and src_gs != 64)) {
+        return error.UnsupportedDraftHeadShape;
+    }
+    if (scales.ctx == null or biases.ctx == null) return error.UnsupportedDraftHeadShape;
+    const n_exp = sh[0];
+    const out_d = sh[1];
+    const w_cols = sh[2];
+    const s_cols = mlx.getShape(scales)[2];
+    const b_cols = mlx.getShape(biases)[2];
+    const total_bits = @as(u64, @intCast(w_cols)) * 32;
+    if (total_bits % src_bits != 0) return error.UnsupportedDraftHeadShape;
+    const in_dim: u32 = @intCast(total_bits / src_bits);
+    if (in_dim % 64 != 0) return error.UnsupportedDraftHeadShape;
+    const scale_dt = mlx.mlx_array_dtype(scales);
+
+    const wv = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(wv);
+    const sv = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(sv);
+    const bv = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(bv);
+
+    const chunk: c_int = 32;
+    var e0: c_int = 0;
+    while (e0 < n_exp) : (e0 += chunk) {
+        const e1: c_int = @min(n_exp, e0 + chunk);
+        var wq = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wq);
+        var sq = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sq);
+        var bq = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bq);
+        try mlx.check(mlx.mlx_slice(&wq, w, &[_]c_int{ e0, 0, 0 }, 3, &[_]c_int{ e1, out_d, w_cols }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        try mlx.check(mlx.mlx_slice(&sq, scales, &[_]c_int{ e0, 0, 0 }, 3, &[_]c_int{ e1, out_d, s_cols }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        try mlx.check(mlx.mlx_slice(&bq, biases, &[_]c_int{ e0, 0, 0 }, 3, &[_]c_int{ e1, out_d, b_cols }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+
+        var dense = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(dense);
+        try mlx.check(mlx.mlx_dequantize(
+            &dense,
+            wq,
+            sq,
+            bq,
+            mlx.mlx_optional_int.some(@intCast(src_gs)),
+            mlx.mlx_optional_int.some(@intCast(src_bits)),
+            "affine",
+            .{ .ctx = null },
+            mlx.mlx_optional_dtype{ .value = scale_dt, .has_value = true },
+            s,
+        ));
+        var qres = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(qres);
+        try mlx.check(mlx.mlx_quantize(
+            &qres,
+            dense,
+            mlx.mlx_optional_int.some(64),
+            mlx.mlx_optional_int.some(2),
+            "affine",
+            .{ .ctx = null },
+            s,
+        ));
+        var cw = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(cw);
+        var cs = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(cs);
+        var cb = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(cb);
+        try mlx.check(mlx.mlx_vector_array_get(&cw, qres, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&cs, qres, 1));
+        try mlx.check(mlx.mlx_vector_array_get(&cb, qres, 2));
+        try mlx.check(mlx.mlx_eval(qres));
+        _ = mlx.mlx_vector_array_append_value(wv, cw);
+        _ = mlx.mlx_vector_array_append_value(sv, cs);
+        _ = mlx.mlx_vector_array_append_value(bv, cb);
+        _ = mlx.mlx_array_free(cw);
+        _ = mlx.mlx_array_free(cs);
+        _ = mlx.mlx_array_free(cb);
+    }
+
+    var out: QLinear = .{
+        .w = mlx.mlx_array_new(),
+        .s = mlx.mlx_array_new(),
+        .b = mlx.mlx_array_new(),
+    };
+    errdefer out.deinit();
+    try mlx.check(mlx.mlx_concatenate_axis(&out.w, wv, 0, s));
+    try mlx.check(mlx.mlx_concatenate_axis(&out.s, sv, 0, s));
+    try mlx.check(mlx.mlx_concatenate_axis(&out.b, bv, 0, s));
+    const ev = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ out.w, out.s, out.b }, 3);
+    defer _ = mlx.mlx_vector_array_free(ev);
+    try mlx.check(mlx.mlx_eval(ev));
+    return out;
+}
+
 pub fn requantizeRows(
     s: mlx.mlx_stream,
     w: mlx.mlx_array,
@@ -3591,6 +3821,47 @@ pub fn draftTop32Batched(s: mlx.mlx_stream, logits: mlx.mlx_array, batch: c_int,
 // ── Tests ──
 
 const testing = std.testing;
+
+test "requantizeExpertBank2Bit: halves 4-bit expert bank bytes, preserves shape, and leaves input untouched" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or mlx.cudaAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const E: c_int = 8;
+    const OUT_D: c_int = 32;
+    const IN_D: c_int = 128;
+    var host_w: [E * OUT_D * IN_D]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x2B17);
+    for (&host_w) |*v| v.* = prng.random().floatNorm(f32) * 0.1;
+    const dense_f32 = mlx.mlx_array_new_data(@ptrCast(&host_w), &[_]c_int{ E, OUT_D, IN_D }, 3, .float32);
+    defer _ = mlx.mlx_array_free(dense_f32);
+    var dense = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dense);
+    try mlx.check(mlx.mlx_astype(&dense, dense_f32, .bfloat16, s));
+
+    var qres4 = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(qres4);
+    try mlx.check(mlx.mlx_quantize(&qres4, dense, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{ .ctx = null }, s));
+    var w4 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w4);
+    var s4 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(s4);
+    var b4 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b4);
+    try mlx.check(mlx.mlx_vector_array_get(&w4, qres4, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&s4, qres4, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&b4, qres4, 2));
+    try mlx.check(mlx.mlx_eval(qres4));
+
+    var q2 = try requantizeExpertBank2Bit(s, w4, s4, b4, 4, 64);
+    defer q2.deinit();
+    const sh2 = mlx.getShape(q2.w);
+    try testing.expectEqual(@as(usize, 3), sh2.len);
+    try testing.expectEqual(E, sh2[0]);
+    try testing.expectEqual(OUT_D, sh2[1]);
+    try testing.expectEqual(@divExact(IN_D, 16), sh2[2]);
+    try testing.expectEqual(mlx.mlx_array_size(w4) / 2, mlx.mlx_array_size(q2.w));
+    // Source arrays remain valid and readable.
+    try testing.expectEqual(@divExact(IN_D, 8), mlx.getShape(w4)[2]);
+}
 
 test "draftTop32 on CUDA: the 32 largest ids of a vocab row, as a set" {
     if (!mlx.cudaAvailable()) return error.SkipZigTest;

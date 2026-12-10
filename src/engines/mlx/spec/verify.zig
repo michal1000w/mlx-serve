@@ -45,6 +45,11 @@ pub const CommittedArgmax = struct {
         try mlx.check(mlx.mlx_slice(&out, self.arr, &[_]c_int{ 0, off }, 2, &[_]c_int{ 1, off + len }, 2, &[_]c_int{ 1, 1 }, 2, s));
         return .{ .arr = out };
     }
+
+    /// Construct from already-masked, exact-verified token IDs (e.g. `VheadBitplane.argmaxLazy`).
+    pub fn fromExactIds(ids_arr: mlx.mlx_array) CommittedArgmax {
+        return .{ .arr = ids_arr };
+    }
 };
 
 /// The greedy spec-verify argmax, over the reserved-id mask when the model has

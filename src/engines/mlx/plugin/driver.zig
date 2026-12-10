@@ -2579,6 +2579,81 @@ pub fn forwardBatchedVerify(xfm: *Transformer, b: *Bound, token_arr: Array, ctxs
     return shaped;
 }
 
+/// Batched verify with optional DFlash2 `capture_layers` and `skip_lm_head` (`VheadBitplane`).
+/// When `skip_lm_head` is true, returns `[N, W, H]` final-normed hidden instead of `[N, W, V]` logits.
+pub fn forwardBatchedVerifyCaptures(
+    xfm: *Transformer,
+    b: *Bound,
+    token_arr: Array,
+    ctxs: []const *ForwardCtx,
+    rope_offsets: []const u32,
+    capture_ids: []const u32,
+    captured_out: []Array,
+    skip_lm_head: bool,
+) !Array {
+    const n = ctxs.len;
+    const width: c_int = mlx.getShape(token_arr)[1];
+    if (n > MAX_BATCH_ROWS or capture_ids.len > 64 or captured_out.len != capture_ids.len) return error.PluginForwardUnsupported;
+    var slots: [MAX_BATCH_ROWS]cache_ops.Slot = undefined;
+    var handles: [MAX_BATCH_ROWS]abi.Handle = undefined;
+    var positions: [MAX_BATCH_ROWS]u32 = undefined;
+    var slot_ids: [MAX_BATCH_ROWS]u32 = undefined;
+    for (ctxs, 0..) |c, i| {
+        if (unservedFeature(xfm, c)) |what| {
+            log.err("[plugin] {s}: {s} is not served on the plugin path yet\n", .{ b.table.name.slice(), what });
+            return error.PluginForwardUnsupported;
+        }
+        slots[i] = slotFor(xfm, c);
+        handles[i] = slots[i].handle();
+        positions[i] = ropePosition(c, rope_offsets[i], false);
+        slot_ids[i] = settle.slotId(b, c);
+    }
+    var captured: [64]abi.Array = @splat(.{});
+    const f: abi.Forward = .{
+        .mode = .batched_rows,
+        .logits = if (skip_lm_head) .none else .all_rows,
+        .want_hidden = skip_lm_head,
+        .row_exact = xfm.config.dflash_bound,
+        .rows = @intCast(width),
+        .tokens = .{},
+        .ids = .{ .ctx = token_arr.ctx },
+        .slots = .of(slot_ids[0..n]),
+        .positions = .of(positions[0..n]),
+        .caches = .of(handles[0..n]),
+        .capture_layers = .of(capture_ids),
+        .cache_ops = &cache_ops.ops,
+        .adapter_id = batchAdapter(ctxs),
+    };
+    var out: abi.ForwardOut = .{ .captured = &captured };
+    intree.enterBatch(ctxs);
+    const v = b.table.forward(b.model, &f, &out);
+    intree.leaveBatch();
+    if (!v.isOk()) {
+        freeOut(&out, captured[0..capture_ids.len]);
+        log.err("[plugin] {s}: batched verify captures failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
+        return error.PluginForwardFailed;
+    }
+    for (ctxs) |c| c.moe_seq_offset.* += @intCast(width);
+    for (captured_out, captured[0..capture_ids.len]) |*dst, src| {
+        dst.* = .{ .ctx = src.ctx };
+    }
+    const nc: c_int = @intCast(n);
+    if (skip_lm_head) {
+        const hidden: Array = .{ .ctx = out.hidden.ctx };
+        defer _ = mlx.mlx_array_free(hidden);
+        var shaped = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(shaped);
+        try mlx.check(mlx.mlx_reshape(&shaped, hidden, &[_]c_int{ nc, width, -1 }, 3, xfm.s));
+        return shaped;
+    }
+    const logits: Array = .{ .ctx = out.logits.ctx };
+    defer _ = mlx.mlx_array_free(logits);
+    var shaped = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(shaped);
+    try mlx.check(mlx.mlx_reshape(&shaped, logits, &[_]c_int{ nc, width, -1 }, 3, xfm.s));
+    return shaped;
+}
+
 /// A batched tick on a GDN-cadence trunk keeps its slots' recurrent state merged across ticks (`PersistentSsmGroup`,
 /// as the legacy batched rows did): concatenating and splitting every layer's state each tick cost Qwen3.5-0.8B a
 /// quarter of its 4-way throughput. qwen4_exp keeps its own group; one slot reads its own entries.

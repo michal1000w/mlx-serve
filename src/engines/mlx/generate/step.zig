@@ -61,66 +61,134 @@ pub fn next(self: *Generator, allocator: std.mem.Allocator) !?u32 {
     // A penalty stays on the slow path: here the pending token is not in `generated_ids` yet.
     if (self.has_pending_logits and self.logprobs_n == 0 and !self.sampling.penalized() and self.step + 1 < self.max_tokens) {
         const step_logits = self.pending_logits;
+        const step_is_vhead = self.pending_logits_is_vhead;
         self.has_pending_logits = false;
+        self.pending_logits_is_vhead = false;
 
-        const lazy_token = self.sampleLazy(step_logits);
-        _ = mlx.mlx_array_free(step_logits);
+        const use_vhead = self.ctx.ssm_entries == null and !self.xfm.ownsModuleDecodeState() and
+            self.ctx.capture_layers == null and
+            self.sampling.temperature <= 0.01 and
+            (self.sampling.thinking_temperature == null or self.sampling.thinking_temperature.? <= 0.01) and
+            self.pipelinedPhaseSplit() == null and
+            self.xfm.vheadEligible(1, self.sampling.suppress_mask) and
+            self.xfm.vhead_bitplane.?.pipelinedArAllowed();
+
+        var next_vhead_ovf: mlx.mlx_array = .{};
+        var next_vhead_hidden: mlx.mlx_array = .{};
+        var has_next_vhead = false;
+        const lazy_token: mlx.mlx_array = blk: {
+            if (step_is_vhead) {
+                const vhead_opt = self.xfm.vhead_bitplane.?.argmaxLazy(step_logits, self.sampling.suppress_mask, self.xfm.s) catch |e| {
+                    _ = mlx.mlx_array_free(step_logits);
+                    return e;
+                };
+                if (vhead_opt) |vr| {
+                    _ = mlx.mlx_array_free(vr.vals);
+                    next_vhead_ovf = vr.overflow;
+                    next_vhead_hidden = step_logits;
+                    has_next_vhead = true;
+                    self.sampling.draw +%= 1;
+                    break :blk vr.ids;
+                }
+                const tok_u = try self.samplePendingVheadExact(step_logits);
+                const ti: i32 = @intCast(tok_u);
+                self.sampling.draw +%= 1;
+                break :blk mlx.mlx_array_new_data(&ti, &[_]c_int{1}, 1, .int32);
+            }
+            const lt = self.sampleLazy(step_logits);
+            _ = mlx.mlx_array_free(step_logits);
+            break :blk lt;
+        };
 
         var adopted = false;
         defer if (!adopted) {
             _ = mlx.mlx_array_free(lazy_token);
+            if (has_next_vhead) {
+                _ = mlx.mlx_array_free(next_vhead_ovf);
+                _ = mlx.mlx_array_free(next_vhead_hidden);
+            }
         };
         self.pushSsmLag();
-        if (lazyForward(self.xfm, &self.ctx, lazy_token)) |next_logits| {
+        if (lazyForwardWithVhead(self.xfm, &self.ctx, lazy_token, use_vhead)) |next_logits| {
             defer if (!adopted) {
                 _ = mlx.mlx_array_free(next_logits);
             };
             var sw = StepTrace.watch();
-            const arr = [_]mlx.mlx_array{ lazy_token, next_logits };
-            const vec = mlx.mlx_vector_array_new_data(&arr, 2);
+            const vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(vec);
+            _ = mlx.mlx_vector_array_append_value(vec, lazy_token);
+            _ = mlx.mlx_vector_array_append_value(vec, next_logits);
+            if (has_next_vhead) _ = mlx.mlx_vector_array_append_value(vec, next_vhead_ovf);
             _ = mlx.mlx_async_eval(vec);
-            _ = mlx.mlx_vector_array_free(vec);
             StepTrace.lap(&sw, .submit);
 
             // NOW resolve the pending token — GPU already computed it as a
             // dependency of the graph we just submitted. Should be instant.
-            try self.resolvePendingToken();
+            const prev_ovf = try self.resolvePendingTokenCheckingVhead();
             StepTrace.lap(&sw, .resolve);
             if (sw != null) StepTrace.steps += 1;
 
-            // Check stop conditions on the resolved token
-            if (try self.checkStop()) {
-                // A module that owns its state keeps them forwarded too (`commitModuleDecodeEnd`).
-                if (self.ssmWrittenInPlace() or self.xfm.ownsModuleDecodeState()) {
-                    var look: i32 = 0;
-                    try mlx.check(mlx.mlx_array_item_int32(&look, lazy_token));
-                    self.forwarded_stop = .{ self.next_token_id, @intCast(look) };
-                    self.forwarded_stop_len = 2;
+            if (prev_ovf) {
+                // Rare bit-plane overflow: latch breaker if it repeats, truncate speculative KV, fall through to slow path.
+                if (self.xfm.vhead_bitplane) |*vh| vh.notePipelinedOverflow();
+                try self.ctx.cache.truncate(self.prompt_tokens + self.completion_tokens, self.xfm.s);
+                self.ctx.moe_seq_offset.* = self.prompt_tokens + self.completion_tokens;
+            } else {
+                // Check stop conditions on the resolved token
+                if (try self.checkStop()) {
+                    // A module that owns its state keeps them forwarded too (`commitModuleDecodeEnd`).
+                    if (self.ssmWrittenInPlace() or self.xfm.ownsModuleDecodeState()) {
+                        var look: i32 = 0;
+                        try mlx.check(mlx.mlx_array_item_int32(&look, lazy_token));
+                        self.forwarded_stop = .{ self.next_token_id, @intCast(look) };
+                        self.forwarded_stop_len = 2;
+                    }
+                    return null;
                 }
-                return null;
+
+                const token = self.next_token_id;
+                self.advanceStep(1);
+                try self.generated_ids.append(allocator, token);
+
+                // Store new pending state
+                self.pending_token = lazy_token;
+                self.has_pending_token = true;
+                self.pending_logits = next_logits;
+                self.has_pending_logits = true;
+                self.pending_logits_is_vhead = use_vhead;
+                if (has_next_vhead) {
+                    self.pending_vhead_ovf = next_vhead_ovf;
+                    self.pending_vhead_hidden = next_vhead_hidden;
+                    self.has_pending_vhead = true;
+                }
+                adopted = true;
+
+                return token;
             }
-
-            const token = self.next_token_id;
-            self.advanceStep(1);
-            try self.generated_ids.append(allocator, token);
-
-            // Store new pending state
-            self.pending_token = lazy_token;
-            self.has_pending_token = true;
-            self.pending_logits = next_logits;
-            self.has_pending_logits = true;
-            adopted = true;
-
-            return token;
         } else |_| {
-            // lazyForward failed — fall through to slow path
-            try mlx.check(mlx.mlx_array_eval(lazy_token));
-            var val: i32 = 0;
-            try mlx.check(mlx.mlx_array_item_int32(&val, lazy_token));
-            _ = mlx.mlx_array_free(lazy_token);
-            adopted = true;
-            self.next_token_id = @intCast(val);
-            self.has_pending_token = false;
+            // lazyForward failed — resolve the current pending token first so nothing is lost or leaked,
+            // then fall back cleanly (defer frees lazy_token and any next_vhead_* handles).
+            const prev_ovf = try self.resolvePendingTokenCheckingVhead();
+            if (prev_ovf) {
+                try self.ctx.cache.truncate(self.prompt_tokens + self.completion_tokens, self.xfm.s);
+                self.ctx.moe_seq_offset.* = self.prompt_tokens + self.completion_tokens;
+            } else {
+                if (try self.checkStop()) return null;
+                const token = self.next_token_id;
+                self.advanceStep(1);
+                try self.generated_ids.append(allocator, token);
+                self.syncThinkingTemperatureCommitted();
+                try mlx.check(mlx.mlx_array_eval(lazy_token));
+                var val: i32 = 0;
+                try mlx.check(mlx.mlx_array_item_int32(&val, lazy_token));
+                if (has_next_vhead) {
+                    try mlx.check(mlx.mlx_array_eval(next_vhead_ovf));
+                    const ovf = mlx.mlx_array_data_uint32(next_vhead_ovf) orelse return error.MlxArrayDataNull;
+                    if (ovf[0] != 0) val = try self.xfm.vheadExactFallback(next_vhead_hidden, self.sampling.suppress_mask);
+                }
+                self.next_token_id = @intCast(val);
+                return token;
+            }
         }
     }
 
@@ -134,10 +202,27 @@ pub fn next(self: *Generator, allocator: std.mem.Allocator) !?u32 {
     try self.generated_ids.append(allocator, token);
     self.syncThinkingTemperatureCommitted();
 
-    const step_logits = if (self.has_pending_logits) blk: {
-        const logits = self.pending_logits;
+    const step_is_vhead_slow = self.has_pending_logits and self.pending_logits_is_vhead;
+    if (step_is_vhead_slow and self.logprobs_n == 0 and !self.sampling.penalized() and self.sampling.temperature <= 0.01) {
+        const sh = self.pending_logits;
         self.has_pending_logits = false;
-        break :blk logits;
+        self.pending_logits_is_vhead = false;
+        self.next_token_id = try self.samplePendingVheadExact(sh);
+        self.sampling.draw +%= 1;
+        if (self.step < self.max_tokens) self.startAsyncForward(self.next_token_id);
+        return token;
+    }
+
+    const step_logits = if (self.has_pending_logits) blk: {
+        const raw = self.pending_logits;
+        const was_vhead = self.pending_logits_is_vhead;
+        self.has_pending_logits = false;
+        self.pending_logits_is_vhead = false;
+        if (was_vhead) {
+            defer _ = mlx.mlx_array_free(raw);
+            break :blk try self.xfm.vheadProjectLogits(raw);
+        }
+        break :blk raw;
     } else blk: {
         const tok_i32: i32 = @intCast(token);
         const tok_shape = [_]c_int{ 1, 1 };
@@ -669,32 +754,30 @@ pub const StepTrace = struct {
 /// Build forward pass from a lazy sampled token array.
 /// Reshapes [1] -> [1, 1] and calls transformer forward. All lazy (no eval).
 pub fn lazyForward(xfm: *Transformer, ctx: *ForwardCtx, lazy_token: mlx.mlx_array) !mlx.mlx_array {
+    return lazyForwardWithVhead(xfm, ctx, lazy_token, false);
+}
+
+fn lazyForwardWithVhead(xfm: *Transformer, ctx: *ForwardCtx, lazy_token: mlx.mlx_array, skip_lm_head: bool) !mlx.mlx_array {
     const tok_shape = [_]c_int{ 1, 1 };
     var reshaped = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(reshaped);
     try mlx.check(mlx.mlx_reshape(&reshaped, lazy_token, &tok_shape, 2, xfm.s));
-    // Every array of an async batch carries that batch's END event, so the GPU PLE arm sends
-    // the sampled token out as its own batch: its deferred history settle then waits on the
-    // sampler, not on the forward built on it.
     if (plugin_settle.defersHost(xfm)) {
         const tv = mlx.mlx_vector_array_new_value(reshaped);
         defer _ = mlx.mlx_vector_array_free(tv);
         try mlx.check(mlx.mlx_async_eval(tv));
     }
-    // The graph is built while the previous step still runs on the GPU; an
-    // arch with a host-side token lookup (qwen4 n-gram PLE) fills its leaf
-    // afterwards, so the one sync on the token comes AFTER the build.
     ctx.ple_defer = true;
     defer ctx.ple_defer = false;
+    const saved_skip = ctx.skip_lm_head;
+    if (skip_lm_head) ctx.skip_lm_head = true;
+    defer ctx.skip_lm_head = saved_skip;
     var sw = StepTrace.watch();
     const logits = xfm.forwardWith(ctx, reshaped) catch |e| {
         xfm.discardDeferredPle(ctx);
         return e;
     };
     StepTrace.lap(&sw, .build);
-    // The GPU arm owes only the host history, and its ids are the token this very forward
-    // waits on; settling now would idle the GPU for the round trip. The next PLE embedding
-    // (or the slot's drain / finish) settles it, when those ids are long evaluated.
     if (!Transformer.deferredPleOnGpu(ctx)) xfm.flushDeferredPle(ctx) catch |e| {
         xfm.discardDeferredPle(ctx);
         _ = mlx.mlx_array_free(logits);

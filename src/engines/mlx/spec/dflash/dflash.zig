@@ -38,6 +38,7 @@ const plugin_driver = @import("../../plugin/driver.zig");
 // MTP head — both sidecars shrink the SAME trunk lm_head for drafts only, and
 // one requantizer with one chunking discipline is the point.
 const mtp_mod = @import("../../../../sdk/spec/mtp/mtp.zig");
+const draft_vocab_mod = @import("../../../../sdk/spec/draft_vocab.zig");
 const device = @import("../../../../mlx/device.zig").device;
 const simd_qmm = @import("../../../../sdk/blocks/qmm/simd_qmm.zig");
 const lane_qmm = @import("../../../../sdk/blocks/qmm/lane_qmm.zig");
@@ -186,11 +187,14 @@ fn probeIsDflashGguf(allocator: std.mem.Allocator, path: []const u8) bool {
         f.getArray("dflash.target_layers") != null;
 }
 
-/// Effective default quantization width for a parsed DFlash config: large DFlash2 sidecars (hidden >= 4096)
-/// quantize to 4-bit to halve per-round draft reads when the platform default is 8-bit.
+/// Effective default quantization width for a parsed DFlash config: DFlash2 sidecars
+/// quantize to 4-bit on non-NAX for all hidden sizes >= 1024 (and >= 4096 on NAX) to shrink per-round draft reads.
 fn defaultQuantBitsForCfg(cfg: *const DflashConfig, nax: bool) u32 {
     const base = defaultQuantBits(nax);
-    if (base == DEFAULT_QUANT_BITS and cfg.isDflash2() and cfg.hidden_size >= 4096) return 4;
+    if (base == DEFAULT_QUANT_BITS and cfg.isDflash2()) {
+        if (cfg.hidden_size >= 4096) return 4;
+        if (!nax and cfg.hidden_size >= 1024 and cfg.hidden_size % QUANT_GROUP == 0) return 4;
+    }
     return base;
 }
 
@@ -1152,8 +1156,10 @@ pub const DflashModel = struct {
     draft_head: ?mtp_mod.QLinear = null,
     draft_head_bits: u32 = 0,
     draft_head_group: u32 = 0,
-    /// 4-bit NAX-tiled coarse copy of a wider trunk lm_head for top-32 selector shortlisting.
+    /// Coarse copy of a wider trunk lm_head for top-32 selector shortlisting.
     rerank_coarse: ?mtp_mod.RerankCoarse = null,
+    /// Optional 41K + pinned-specials subset of `rerank_coarse` for 5-6x smaller draft reads.
+    draft_vocab: ?draft_vocab_mod.DraftVocabHead = null,
 
     /// DFlash2 path selector — null on a v1 assistant.
     selector: ?Selector = null,
@@ -1172,6 +1178,7 @@ pub const DflashModel = struct {
         if (self.lilicorr) |*hd| hd.deinit();
         if (self.own_lm_head) |*head| head.deinit();
         if (self.draft_head) |*dh| dh.deinit();
+        if (self.draft_vocab) |*dv| dv.deinit();
         if (self.rerank_coarse) |*rc| rc.deinit();
         self.fc.deinit();
         _ = mlx.mlx_array_free(self.enc_norm);
@@ -1232,7 +1239,7 @@ pub const DflashModel = struct {
     pub fn bind(self: *DflashModel, target: *Transformer) !void {
         const auto_bits: u32 = if (DEFAULT_DRAFT_HEAD_BITS != 0)
             DEFAULT_DRAFT_HEAD_BITS
-        else if (self.selector != null and target.config.hidden_size >= 4096 and !transformer_mod.naxAvailable())
+        else if (self.selector != null and target.config.hidden_size >= 1024 and !transformer_mod.naxAvailable())
             4
         else
             0;
@@ -1301,48 +1308,73 @@ pub const DflashModel = struct {
             return error.UnsupportedDflashCapture;
         }
         target.config.dflash_bound = true;
-        // Build the 4-bit rerank coarse head BEFORE `buildDraftHead` so non-NAX targets with
-        // >4-bit lm_heads (e.g. GLM-5.3 8-bit) avoid allocating a second duplicate 4-bit draft_head.
+        // Build the coarse rerank head BEFORE `buildDraftHead` so targets with wider heads
+        // (dense BF16 or >4-bit affine) shortlist top-32 cheaply and reuse 4-bit copies for sampled drafts.
+        if (self.draft_vocab) |*old_dv| {
+            old_dv.deinit();
+            self.draft_vocab = null;
+        }
         if (self.rerank_coarse) |*old_rc| {
             old_rc.deinit();
             self.rerank_coarse = null;
         }
+        var trunk_src_bits: u32 = 0;
         if (!(strict_head and draft_head_bits == 0) and self.own_lm_head == null and self.selector != null and
-            target.config.caps().dflash_policy and target.lm_head_w.ctx != null and target.lm_head_s.ctx != null and
-            target.lm_head_b.ctx != null and target.rht == null and target.config.draftVocab() == 0 and
-            self.config.output_multiplier == 1.0 and self.config.logit_softcap <= 0 and
+            target.config.caps().dflash_policy and target.lm_head_w.ctx != null and
+            target.rht == null and target.config.draftVocab() == 0 and
+            self.config.output_multiplier > 0 and self.config.logit_softcap >= 0 and
             self.config.selector_top_k > 0 and self.config.selector_top_k <= 32 and
             target.config.vocab_size >= @as(u32, @intCast(mtp_mod.TOP32_MIN_ROWS)) and
             mlx.getShape(target.lm_head_w)[0] == @as(c_int, @intCast(target.config.vocab_size)) and
-            mlx.mlx_array_dtype(target.lm_head_w) == .uint32 and
-            !fp8_rows.isRowScaledFp8(target.lm_head_w, target.lm_head_s) and
-            gguf_root.kernels.infoOf(target.lm_head_w, target.lm_head_s) == null)
+            target.config.hidden_size % mtp_mod.RERANK_COARSE_GROUP == 0)
         {
             const sel = &self.selector.?;
-            const s_dt = mlx.mlx_array_dtype(target.lm_head_s);
-            const dt_ok = (s_dt == .bfloat16 or s_dt == .float16) and
-                mlx.mlx_array_dtype(target.lm_head_b) == s_dt and
-                mlx.mlx_array_dtype(sel.pred_codebook) == s_dt and
-                mlx.mlx_array_dtype(sel.succ_codebook) == s_dt;
-            const head_qp = transformer_mod.computeQuantParams(.of(&target.config), target.lm_head_w, target.lm_head_s, target.config.hidden_size);
-            if (dt_ok and head_qp.mode == .affine and head_qp.bits > 4 and head_qp.group_size > 0 and
-                target.config.hidden_size % head_qp.group_size == 0 and
-                (target.config.hidden_size * head_qp.bits) % 32 == 0 and
-                target.config.hidden_size % mtp_mod.RERANK_COARSE_GROUP == 0)
+            const dense_head = target.lm_head_s.ctx == null;
+            const cb_dt = mlx.mlx_array_dtype(sel.pred_codebook);
+            const cb_ok = (cb_dt == .bfloat16 or cb_dt == .float16) and mlx.mlx_array_dtype(sel.succ_codebook) == cb_dt;
+            const is_nax = transformer_mod.naxAvailable();
+            if (dense_head) {
+                const w_dt = mlx.mlx_array_dtype(target.lm_head_w);
+                if (cb_ok and w_dt == cb_dt) {
+                    trunk_src_bits = 16;
+                    // 4-bit coarse rerank for dense BF16/FP16 heads (e.g. Muse-Spark): reused directly by sampled draftLogits.
+                    self.rerank_coarse = mtp_mod.buildRerankCoarse(self.s, target, 4);
+                    if (self.rerank_coarse) |rc| log.info("[dflash] coarse {d}-bit rerank head built for dense lm_head top-{d} selector rescoring\n", .{ rc.bits, RERANK_SHORTLIST_K });
+                }
+            } else if (target.lm_head_b.ctx != null and mlx.mlx_array_dtype(target.lm_head_w) == .uint32 and
+                !fp8_rows.isRowScaledFp8(target.lm_head_w, target.lm_head_s) and
+                gguf_root.kernels.infoOf(target.lm_head_w, target.lm_head_s) == null)
             {
-                self.rerank_coarse = mtp_mod.buildRerankCoarse(self.s, target, 4);
-                if (self.rerank_coarse) |rc| log.info("[dflash] coarse {d}-bit rerank head built for exact top-{d} selector rescoring\n", .{ rc.bits, RERANK_SHORTLIST_K });
+                const s_dt = mlx.mlx_array_dtype(target.lm_head_s);
+                const dt_ok = cb_ok and s_dt == cb_dt and mlx.mlx_array_dtype(target.lm_head_b) == s_dt;
+                const head_qp = transformer_mod.computeQuantParams(.of(&target.config), target.lm_head_w, target.lm_head_s, target.config.hidden_size);
+                trunk_src_bits = head_qp.bits;
+                const want_bits: u32 = if (!is_nax and head_qp.bits >= 6) 2 else if (head_qp.bits > 4) 4 else 0;
+                if (dt_ok and head_qp.mode == .affine and want_bits > 0 and head_qp.group_size > 0 and
+                    target.config.hidden_size % head_qp.group_size == 0 and
+                    (target.config.hidden_size * head_qp.bits) % 32 == 0)
+                {
+                    self.rerank_coarse = mtp_mod.buildRerankCoarse(self.s, target, want_bits);
+                    if (self.rerank_coarse) |rc| log.info("[dflash] coarse {d}-bit rerank head built for exact top-{d} selector rescoring\n", .{ rc.bits, RERANK_SHORTLIST_K });
+                }
             }
         }
         if (strict_head) {
             try self.buildDraftHead(target, draft_head_bits);
-        } else if (self.rerank_coarse != null) {
-            // `draftLogits` reuses the 4-bit `rerank_coarse` for sampled/fallback drafts.
-            if (self.draft_head) |*old| {
-                old.deinit();
-                self.draft_head = null;
-                self.draft_head_bits = 0;
-                self.draft_head_group = 0;
+        } else if (self.rerank_coarse) |rc| {
+            // Reuse 4-bit `rerank_coarse` for sampled/fallback drafts; when `rerank_coarse` is 2-bit on an
+            // 8-bit+ trunk head, also build a 4-bit `draft_head` so sampled requests never fall back to 8-bit.
+            if (rc.bits >= 4 or trunk_src_bits < 8 or draft_head_bits == 0) {
+                if (self.draft_head) |*old| {
+                    old.deinit();
+                    self.draft_head = null;
+                    self.draft_head_bits = 0;
+                    self.draft_head_group = 0;
+                }
+            } else {
+                self.buildDraftHead(target, draft_head_bits) catch |err| {
+                    log.warn("[dflash] sampled draft lm_head build failed ({s}) — sampled drafts use trunk head\n", .{@errorName(err)});
+                };
             }
         } else {
             self.buildDraftHead(target, draft_head_bits) catch |err| {
@@ -1911,6 +1943,8 @@ pub const DflashCtx = struct {
     /// Last encoded context row. LiLiCorr scores slot 0 against this feature,
     /// which is the token before the next draft anchor.
     anchor: mlx.mlx_array = .{ .ctx = null },
+    /// Per-request dynamic context ring for 41K draft-vocab subsetting.
+    ctx_ring: draft_vocab_mod.DraftCtxRing = .{},
 
     pub fn init(allocator: std.mem.Allocator, model: *const DflashModel, base_pos: usize) !DflashCtx {
         return .{
@@ -1920,6 +1954,7 @@ pub const DflashCtx = struct {
     }
 
     pub fn deinit(self: *DflashCtx) void {
+        self.ctx_ring.deinit();
         self.cache.deinit();
         if (self.anchor.ctx != null) _ = mlx.mlx_array_free(self.anchor);
     }
@@ -2988,14 +3023,16 @@ pub fn rerankSelectApply(
     return out_ids;
 }
 
-/// Zero-sync GPU greedy selector: 4-bit coarse lm_head -> top-32 shortlist ->
-/// fused 1-launch exact trunk rescore + top-K + codebook edge dot + greedy path trace.
+/// Zero-sync GPU greedy selector: coarse lm_head (41K subset + dynamic context ring when active,
+/// else full vocab) -> top-32 shortlist -> exact trunk rescore (+ monotone logit transforms when
+/// declared) + top-K + codebook edge dot + greedy path trace.
 pub fn selectPathLazyRerank(
     model: *const DflashModel,
     target: *const Transformer,
     blk_hidden: mlx.mlx_array,
     m_plan: u32,
     anchor_id: u32,
+    ctx_ring: ?*draft_vocab_mod.DraftCtxRing,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
     const sel = &model.selector.?;
@@ -3009,29 +3046,172 @@ pub fn selectPathLazyRerank(
     defer _ = mlx.mlx_array_free(hidden_rows);
     try mlx.check(mlx.mlx_slice(&hidden_rows, blk_hidden, &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ 1, 1 + @as(c_int, @intCast(m)), hidden }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
 
-    const x_cast = try toDrafterDtype(hidden_rows, target.lm_head_s, s);
+    // Cast against selector codebook dtype (never null `target.lm_head_s` on dense BF16 heads).
+    const x_cast = try toDrafterDtype(hidden_rows, sel.pred_codebook, s);
     defer _ = mlx.mlx_array_free(x_cast);
 
-    const coarse_logits = try qmatmulBits(x_cast, rc.q.w, rc.q.s, rc.q.b, rc.bits, rc.group_size, .affine, s);
-    defer _ = mlx.mlx_array_free(coarse_logits);
-
-    const topk = (try topKRows(coarse_logits, RERANK_SHORTLIST_K, s)) orelse return error.TopKUnavailable;
-    const cands = topk[0];
+    var cands = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(cands);
-    defer _ = mlx.mlx_array_free(topk[1]);
+    const use_subset = if (model.draft_vocab) |*dv|
+        (ctx_ring == null or !ctx_ring.?.bypass) and dv.base_rows >= @as(u32, @intCast(256 * RERANK_SHORTLIST_K))
+    else
+        false;
+    if (use_subset) {
+        const dv = &model.draft_vocab.?;
+        const base_logits = try qmatmulBits(x_cast, dv.base_q.w, dv.base_q.s, dv.base_q.b, dv.bits, dv.group_size, .affine, s);
+        defer _ = mlx.mlx_array_free(base_logits);
+        const topk = (try topKRows(base_logits, RERANK_SHORTLIST_K, s)) orelse return error.TopKUnavailable;
+        defer _ = mlx.mlx_array_free(topk[0]);
+        defer _ = mlx.mlx_array_free(topk[1]);
+
+        const has_ctx = if (ctx_ring) |ring|
+            try ring.ensureGpu(s, rc.q.w, rc.q.s, rc.q.b, .{})
+        else
+            false;
+        if (has_ctx) {
+            const ring = ctx_ring.?;
+            const cq = &ring.ctx_q.?;
+            const ctx_logits_3d = try qmatmulBits(x_cast, cq.w, cq.s, cq.b, rc.bits, rc.group_size, .affine, s);
+            defer _ = mlx.mlx_array_free(ctx_logits_3d);
+            var ctx_logits_2d = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ctx_logits_2d);
+            try mlx.check(mlx.mlx_reshape(&ctx_logits_2d, ctx_logits_3d, &[_]c_int{ @intCast(m), @intCast(ring.len) }, 2, s));
+            var base_idx_2d = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(base_idx_2d);
+            try mlx.check(mlx.mlx_reshape(&base_idx_2d, topk[0], &[_]c_int{ @intCast(m), @intCast(RERANK_SHORTLIST_K) }, 2, s));
+            var base_val_2d = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(base_val_2d);
+            try mlx.check(mlx.mlx_reshape(&base_val_2d, topk[1], &[_]c_int{ @intCast(m), @intCast(RERANK_SHORTLIST_K) }, 2, s));
+            const merged = try draft_vocab_mod.mergeApply(base_idx_2d, base_val_2d, dv.base_id_map, ctx_logits_2d, ring.ctx_ids_gpu, ring.ctx_suppress_gpu, m, s);
+            defer _ = mlx.mlx_array_free(merged);
+            try mlx.check(mlx.mlx_reshape(&cands, merged, &[_]c_int{ 1, @intCast(m), @intCast(RERANK_SHORTLIST_K) }, 3, s));
+        } else {
+            var flat_idx = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(flat_idx);
+            try mlx.check(mlx.mlx_reshape(&flat_idx, topk[0], &[_]c_int{@intCast(m * RERANK_SHORTLIST_K)}, 1, s));
+            var mapped_flat = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(mapped_flat);
+            try mlx.check(mlx.mlx_take_axis(&mapped_flat, dv.base_id_map, flat_idx, 0, s));
+            try mlx.check(mlx.mlx_reshape(&cands, mapped_flat, &[_]c_int{ 1, @intCast(m), @intCast(RERANK_SHORTLIST_K) }, 3, s));
+        }
+    } else {
+        const coarse_logits = try qmatmulBits(x_cast, rc.q.w, rc.q.s, rc.q.b, rc.bits, rc.group_size, .affine, s);
+        defer _ = mlx.mlx_array_free(coarse_logits);
+        const topk = (try topKRows(coarse_logits, RERANK_SHORTLIST_K, s)) orelse return error.TopKUnavailable;
+        defer _ = mlx.mlx_array_free(topk[1]);
+        _ = mlx.mlx_array_free(cands);
+        cands = topk[0];
+    }
 
     const hp_raw = try sel.hidden_projection.apply(hidden_rows, s);
     defer _ = mlx.mlx_array_free(hp_raw);
-    const hp = try toDrafterDtype(hp_raw, target.lm_head_s, s);
+    const hp = try toDrafterDtype(hp_raw, sel.pred_codebook, s);
     defer _ = mlx.mlx_array_free(hp);
     const rank: c_int = mlx.getShape(hp)[2];
 
-    const head_qp = transformer_mod.computeQuantParams(.of(&target.config), target.lm_head_w, target.lm_head_s, target.config.hidden_size);
     const aid: i32 = @intCast(anchor_id);
     const aid_arr = mlx.mlx_array_new_data(&aid, &[_]c_int{1}, 1, .int32);
     defer _ = mlx.mlx_array_free(aid_arr);
 
-    return rerankSelectApply(x_cast, hp, cands, target.lm_head_w, target.lm_head_s, target.lm_head_b, sel.pred_codebook, sel.succ_codebook, aid_arr, m, k, RERANK_SHORTLIST_K, hidden, rank, head_qp.bits, head_qp.group_size, s);
+    const dense_head = target.lm_head_s.ctx == null;
+    const has_transforms = model.config.output_multiplier != 1.0 or model.config.logit_softcap > 0;
+    if (!dense_head and !has_transforms) {
+        const head_qp = transformer_mod.computeQuantParams(.of(&target.config), target.lm_head_w, target.lm_head_s, target.config.hidden_size);
+        return rerankSelectApply(x_cast, hp, cands, target.lm_head_w, target.lm_head_s, target.lm_head_b, sel.pred_codebook, sel.succ_codebook, aid_arr, m, k, RERANK_SHORTLIST_K, hidden, rank, head_qp.bits, head_qp.group_size, s);
+    }
+
+    // Arm B (dense BF16 trunk head OR monotone output_multiplier/logit_softcap): exact rescore on the
+    // 32 shortlisted rows -> applyLogitTransforms -> exact top-K -> fused selectorTraceApply.
+    var flat_cands = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(flat_cands);
+    try mlx.check(mlx.mlx_reshape(&flat_cands, cands, &[_]c_int{@intCast(m * RERANK_SHORTLIST_K)}, 1, s));
+    var exact_32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(exact_32);
+    if (dense_head) {
+        var w_sel = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w_sel);
+        try mlx.check(mlx.mlx_take_axis(&w_sel, target.lm_head_w, flat_cands, 0, s));
+        var w_3d = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w_3d);
+        try mlx.check(mlx.mlx_reshape(&w_3d, w_sel, &[_]c_int{ @intCast(m), @intCast(RERANK_SHORTLIST_K), hidden }, 3, s));
+        var w_t = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w_t);
+        try mlx.check(mlx.mlx_transpose_axes(&w_t, w_3d, &[_]c_int{ 0, 2, 1 }, 3, s));
+        const x_w = try toDrafterDtype(hidden_rows, target.lm_head_w, s);
+        defer _ = mlx.mlx_array_free(x_w);
+        var x_3d = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_3d);
+        try mlx.check(mlx.mlx_reshape(&x_3d, x_w, &[_]c_int{ @intCast(m), 1, hidden }, 3, s));
+        var mm = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(mm);
+        try mlx.check(mlx.mlx_matmul(&mm, x_3d, w_t, s));
+        try mlx.check(mlx.mlx_reshape(&exact_32, mm, &[_]c_int{ 1, @intCast(m), @intCast(RERANK_SHORTLIST_K) }, 3, s));
+    } else {
+        const head_qp = transformer_mod.computeQuantParams(.of(&target.config), target.lm_head_w, target.lm_head_s, target.config.hidden_size);
+        var w_sel = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w_sel);
+        var s_sel = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(s_sel);
+        var b_sel = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(b_sel);
+        try mlx.check(mlx.mlx_take_axis(&w_sel, target.lm_head_w, flat_cands, 0, s));
+        try mlx.check(mlx.mlx_take_axis(&s_sel, target.lm_head_s, flat_cands, 0, s));
+        try mlx.check(mlx.mlx_take_axis(&b_sel, target.lm_head_b, flat_cands, 0, s));
+        var w_deq = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w_deq);
+        try mlx.check(mlx.mlx_dequantize(&w_deq, w_sel, s_sel, b_sel, mlx.mlx_optional_int{ .value = @intCast(head_qp.group_size), .has_value = true }, mlx.mlx_optional_int{ .value = @intCast(head_qp.bits), .has_value = true }, head_qp.mode.cstr(), .{ .ctx = null }, mlx.mlx_optional_dtype{ .value = mlx.mlx_array_dtype(target.lm_head_s), .has_value = true }, s));
+        var w_3d = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w_3d);
+        try mlx.check(mlx.mlx_reshape(&w_3d, w_deq, &[_]c_int{ @intCast(m), @intCast(RERANK_SHORTLIST_K), hidden }, 3, s));
+        var w_t = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w_t);
+        try mlx.check(mlx.mlx_transpose_axes(&w_t, w_3d, &[_]c_int{ 0, 2, 1 }, 3, s));
+        const x_w = try toDrafterDtype(hidden_rows, target.lm_head_s, s);
+        defer _ = mlx.mlx_array_free(x_w);
+        var x_3d = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_3d);
+        try mlx.check(mlx.mlx_reshape(&x_3d, x_w, &[_]c_int{ @intCast(m), 1, hidden }, 3, s));
+        var mm = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(mm);
+        try mlx.check(mlx.mlx_matmul(&mm, x_3d, w_t, s));
+        try mlx.check(mlx.mlx_reshape(&exact_32, mm, &[_]c_int{ 1, @intCast(m), @intCast(RERANK_SHORTLIST_K) }, 3, s));
+    }
+
+    var transformed = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(transformed);
+    if (has_transforms) {
+        const tf = try applyLogitTransforms(exact_32, model.config.output_multiplier, model.config.logit_softcap, s);
+        defer _ = mlx.mlx_array_free(tf);
+        try mlx.check(mlx.mlx_astype(&transformed, tf, .float32, s));
+    } else {
+        try mlx.check(mlx.mlx_astype(&transformed, exact_32, .float32, s));
+    }
+
+    // Exact top-K out of the 32 rescored candidates (still on GPU, zero sync).
+    var k_cands = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k_cands);
+    var k_vals = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k_vals);
+    if (k == RERANK_SHORTLIST_K) {
+        try mlx.check(mlx.mlx_array_set(&k_cands, cands));
+        try mlx.check(mlx.mlx_array_set(&k_vals, transformed));
+    } else {
+        var neg = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(neg);
+        try mlx.check(mlx.mlx_negative(&neg, transformed, s));
+        var ord = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ord);
+        try mlx.check(mlx.mlx_argsort_axis(&ord, neg, 2, s));
+        var top_ord = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(top_ord);
+        try mlx.check(mlx.mlx_slice(&top_ord, ord, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, @intCast(m), @intCast(k) }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        var top_ord_i32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(top_ord_i32);
+        try mlx.check(mlx.mlx_astype(&top_ord_i32, top_ord, .int32, s));
+        try mlx.check(mlx.mlx_take_along_axis(&k_cands, cands, top_ord_i32, 2, s));
+        try mlx.check(mlx.mlx_take_along_axis(&k_vals, transformed, top_ord_i32, 2, s));
+    }
+    return selectorTraceApply(hp, k_cands, k_vals, sel.pred_codebook, sel.succ_codebook, aid_arr, m, k, rank, s);
 }
 
 pub const SELECTOR_TRACE_SOURCE = kernelSource("kernels/spec/dflash_selector_trace.metal");

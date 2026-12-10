@@ -18,6 +18,7 @@ const kvq = @import("kv_quant_attn.zig");
 const kv_mpp = @import("kv_mpp.zig");
 const nax = @import("nax_attention.zig");
 const batched = @import("batched.zig");
+const cascade = @import("cascade_prefix.zig");
 const verify_projection = @import("../linear/verify_projection.zig");
 const int8_attn = @import("../dit/int8_attn.zig");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
@@ -3689,6 +3690,474 @@ const group_attn_registrations = .{
     .{ "msv_batched_group_attn bf16 (GQA 4, D 128)", GroupAttnCfg{ .hq = 8, .hkv = 2, .d = 128 }, qk(&.{ .{ 4, 3, 20 } }), &group_attn_launch_128 },
 };
 
+const cascade_prefix_launch = metal.Launch{
+    .name = "msv_cascade_prefix_attn",
+    .inputs = &.{ "q", "k_p", "v_p", "k_s", "k_b", "v_s", "v_b", "params", "scale_arr" },
+    .outputs = &.{ "part_m", "part_l", "part_o" },
+    .source = cascade.PREFIX_SOURCE,
+    .tg_bytes = 32 * 64 * 4 * 2,
+    .m1 = 1024,
+    .m2 = 1024,
+    .contiguous = false,
+};
+
+const cascade_merge_launch = metal.Launch{
+    .name = "msv_cascade_merge",
+    .inputs = &.{ "q", "part_m", "part_l", "part_o", "k_suf", "v_suf", "suf_lens", "params", "scale_arr" },
+    .outputs = &.{"out"},
+    .source = cascade.MERGE_SOURCE,
+    .tg_bytes = 0,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const CascadePrefix = struct {
+    const D: usize = 64;
+    const HK: usize = 2;
+    const GQA: usize = 4;
+    const HQ: usize = HK * GQA;
+    const NSPLIT: usize = 4;
+
+    rig: metal.Rig,
+    launch: *const metal.Launch = &cascade_prefix_launch,
+    kv_bits: u32,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    q: []f64 = &.{},
+    k: []f64 = &.{},
+    v: []f64 = &.{},
+    k_aff: host.Affine,
+    v_aff: host.Affine,
+    params: [5]u32 = .{ 0, 0, 0, NSPLIT, HK },
+    scale_arr: [1]f32 = .{0.125},
+    args: [9]mlx.mlx_array = undefined,
+    owned: [6]mlx.mlx_array = @splat(.{ .ctx = null }),
+    msg: [192]u8 = undefined,
+
+    fn init(a: std.mem.Allocator, kv_bits: u32) CascadePrefix {
+        const b = if (kv_bits == 0) 8 else kv_bits;
+        return .{ .rig = metal.Rig.init(a), .kv_bits = kv_bits, .arena = .init(a), .k_aff = .{ .bits = b, .gs = 64, .n = 0, .k = 0 }, .v_aff = .{ .bits = b, .gs = 64, .n = 0, .k = 0 } };
+    }
+
+    fn freeOwned(self: *CascadePrefix) void {
+        for (&self.owned) |*a| {
+            if (a.ctx != null) _ = mlx.mlx_array_free(a.*);
+            a.* = .{ .ctx = null };
+        }
+    }
+
+    pub fn deinit(self: *CascadePrefix) void {
+        self.freeOwned();
+        self.rig.deinit();
+        self.k_aff.deinit(self.rig.a);
+        self.v_aff.deinit(self.rig.a);
+        self.arena.deinit();
+    }
+
+    pub fn geometry(self: *const CascadePrefix, shape: Shape) ?metal.Geometry {
+        if (shape.rows == 0 or shape.n == 0 or shape.k == 0) return null;
+        const q_per_hk: c_int = @intCast(shape.rows * GQA * shape.n);
+        const num_q_tiles: c_int = @divTrunc(q_per_hk + 31, 32);
+        var g = metal.Geometry{ .grid = .{ num_q_tiles * 256, HK, NSPLIT }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{ HK, q_per_hk, NSPLIT }, .float32);
+        g.out(&.{ HK, q_per_hk, NSPLIT }, .float32);
+        g.out(&.{ HK, q_per_hk, NSPLIT, D }, .float32);
+        g.dtype("T", .bfloat16);
+        g.int("KV_BITS", self.kv_bits);
+        g.int("D", D);
+        g.int("GQA", GQA);
+        return g;
+    }
+
+    pub fn prepare(self: *CascadePrefix, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        self.freeOwned();
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const n = shape.rows;
+        const seq = shape.n;
+        const p = shape.k;
+        const cap = p + 16; // strided > p
+        self.q = try host.uniform(a, rng, n * HQ * seq * D, -1.0, 1.0, .bfloat16);
+        if (fill == .nonfinite) {
+            self.q[0] = std.math.nan(f64);
+            if (n > 1) self.q[HQ * seq * D] = std.math.inf(f64);
+            if (n > 2) self.q[2 * HQ * seq * D] = -std.math.inf(f64);
+        }
+        self.params = .{ @intCast(p), @intCast(n), @intCast(seq), NSPLIT, HK };
+        self.scale_arr = .{0.125};
+        self.rig.reset();
+        const st = self.rig.stream();
+
+        const q_arr = try self.rig.input(.bfloat16, &.{ @intCast(n), HQ, @intCast(seq), D }, self.q);
+        const dummy = try self.rig.input(.bfloat16, &.{1}, &.{0});
+        if (self.kv_bits == 0) {
+            self.k = try host.uniform(a, rng, HK * p * D, -1.0, 1.0, .bfloat16);
+            self.v = try host.uniform(a, rng, HK * p * D, -1.0, 1.0, .bfloat16);
+            const kb = try a.alloc(f64, HK * cap * D);
+            const vb = try a.alloc(f64, HK * cap * D);
+            @memset(kb, 0);
+            @memset(vb, 0);
+            for (0..HK) |h| {
+                @memcpy(kb[h * cap * D ..][0 .. p * D], self.k[h * p * D ..][0 .. p * D]);
+                @memcpy(vb[h * cap * D ..][0 .. p * D], self.v[h * p * D ..][0 .. p * D]);
+            }
+            const kf = try self.rig.input(.bfloat16, &.{ 1, HK, @intCast(cap), D }, kb);
+            const vf = try self.rig.input(.bfloat16, &.{ 1, HK, @intCast(cap), D }, vb);
+            self.owned[0] = mlx.mlx_array_new();
+            self.owned[1] = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&self.owned[0], kf, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, HK, @intCast(p), D }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, st));
+            try mlx.check(mlx.mlx_slice(&self.owned[1], vf, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, HK, @intCast(p), D }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, st));
+            self.args = .{ q_arr, self.owned[0], self.owned[1], dummy, dummy, dummy, dummy, try self.rig.inputRaw(.uint32, &.{5}, std.mem.sliceAsBytes(&self.params)), try self.rig.inputRaw(.float32, &.{1}, std.mem.sliceAsBytes(&self.scale_arr)) };
+        } else {
+            try self.k_aff.fill(self.rig.a, rng, HK * cap, D, .bfloat16, fill == .stress);
+            try self.v_aff.fill(self.rig.a, rng, HK * cap, D, .bfloat16, fill == .stress);
+            const kq = try self.rig.input(.uint32, &.{ 1, HK, @intCast(cap), D / 4 }, self.k_aff.words);
+            const ks = try self.rig.input(.bfloat16, &.{ 1, HK, @intCast(cap), 1 }, self.k_aff.scales);
+            const kb = try self.rig.input(.bfloat16, &.{ 1, HK, @intCast(cap), 1 }, self.k_aff.biases);
+            const vq = try self.rig.input(.uint32, &.{ 1, HK, @intCast(cap), D / 4 }, self.v_aff.words);
+            const vs = try self.rig.input(.bfloat16, &.{ 1, HK, @intCast(cap), 1 }, self.v_aff.scales);
+            const vb = try self.rig.input(.bfloat16, &.{ 1, HK, @intCast(cap), 1 }, self.v_aff.biases);
+            const srcs = [_]mlx.mlx_array{ kq, vq, ks, kb, vs, vb };
+            const ds = [_]c_int{ D / 4, D / 4, 1, 1, 1, 1 };
+            for (0..6) |idx| {
+                self.owned[idx] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_slice(&self.owned[idx], srcs[idx], &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, HK, @intCast(p), ds[idx] }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, st));
+            }
+            self.args = .{ q_arr, self.owned[0], self.owned[1], self.owned[2], self.owned[3], self.owned[4], self.owned[5], try self.rig.inputRaw(.uint32, &.{5}, std.mem.sliceAsBytes(&self.params)), try self.rig.inputRaw(.float32, &.{1}, std.mem.sliceAsBytes(&self.scale_arr)) };
+        }
+        return true;
+    }
+
+    pub fn run(self: *CascadePrefix) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn wrapper(self: *CascadePrefix) ![]const u8 {
+        const q_per_hk: c_int = @intCast(self.shape.rows * GQA * self.shape.n);
+        const r = try cascade.prefixApply(self.args[0], self.args[1], self.args[2], self.args[3], self.args[4], self.args[5], self.args[6], self.args[7], self.args[8], HK, q_per_hk, NSPLIT, D, GQA, self.kv_bits, self.rig.stream());
+        defer for (r) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        return self.rig.bytesOf(&r);
+    }
+
+    pub fn count(self: *const CascadePrefix) usize {
+        return HK * self.shape.rows * GQA * self.shape.n * NSPLIT;
+    }
+
+    pub fn reference(_: *const CascadePrefix, want: []f64, mag: []f64) !void {
+        @memset(want, 0);
+        @memset(mag, 0);
+    }
+
+    pub fn check(self: *CascadePrefix, _: spec.Gate) !?[]const u8 {
+        const n = self.shape.rows;
+        const seq = self.shape.n;
+        const p = self.shape.k;
+        const cap = p + 16;
+        const q_per_hk = n * GQA * seq;
+        const ml_n = HK * q_per_hk * NSPLIT;
+        const out_b = self.rig.outputBytes();
+        const pm = std.mem.bytesAsSlice(f32, out_b[0 .. ml_n * 4]);
+        const pl = std.mem.bytesAsSlice(f32, out_b[ml_n * 4 .. 2 * ml_n * 4]);
+        const po = std.mem.bytesAsSlice(f32, out_b[2 * ml_n * 4 .. (2 + D) * ml_n * 4]);
+
+        const blocks_total = (p + 31) / 32;
+        const bps = (blocks_total + NSPLIT - 1) / NSPLIT;
+
+        for (0..HK) |hk| {
+            for (0..q_per_hk) |qi| {
+                const slot = qi / (GQA * seq);
+                const rem = qi % (GQA * seq);
+                const gh = rem / seq;
+                const si = rem % seq;
+                const hq = hk * GQA + gh;
+                const q_row = self.q[((slot * HQ + hq) * seq + si) * D ..][0..D];
+                var q_has_nan = false;
+                var q_has_inf = false;
+                for (q_row) |qv| {
+                    if (std.math.isNan(qv)) q_has_nan = true else if (std.math.isInf(qv)) q_has_inf = true;
+                }
+                for (0..NSPLIT) |sp| {
+                    const ks = sp * bps * 32;
+                    const ke = @min(p, (sp + 1) * bps * 32);
+                    const idx = (hk * q_per_hk + qi) * NSPLIT + sp;
+                    if (ks >= ke) {
+                        if (pl[idx] != 0.0) return "empty split must emit l=0";
+                        continue;
+                    }
+                    if (q_has_nan) {
+                        if (!std.math.isNan(pm[idx]) or !std.math.isNan(pl[idx])) {
+                            return "NaN q must propagate NaN to part_m and part_l";
+                        }
+                        for (0..D) |d| {
+                            if (!std.math.isNan(po[idx * D + d])) return "NaN q must propagate NaN to part_o";
+                        }
+                        continue;
+                    }
+                    if (q_has_inf) {
+                        if (std.math.isFinite(pm[idx]) and std.math.isFinite(pl[idx])) {
+                            return "Inf q must not produce finite part_m and part_l";
+                        }
+                        continue;
+                    }
+                    var m_ref: f64 = -std.math.inf(f64);
+                    var l_ref: f64 = 0;
+                    var o_ref: [D]f64 = @splat(0);
+                    for (ks..ke) |pos| {
+                        var dot_v: f64 = 0;
+                        var v_row: [D]f64 = undefined;
+                        if (self.kv_bits == 0) {
+                            const kr = self.k[(hk * p + pos) * D ..][0..D];
+                            const vr = self.v[(hk * p + pos) * D ..][0..D];
+                            for (0..D) |d| {
+                                dot_v += q_row[d] * kr[d];
+                                v_row[d] = vr[d];
+                            }
+                        } else {
+                            const row_idx = hk * cap + pos;
+                            const ksc = self.k_aff.scales[row_idx];
+                            const kbi = self.k_aff.biases[row_idx];
+                            const vsc = self.v_aff.scales[row_idx];
+                            const vbi = self.v_aff.biases[row_idx];
+                            for (0..D / 4) |wi| {
+                                const kw: u32 = @intFromFloat(self.k_aff.words[row_idx * (D / 4) + wi]);
+                                const vw: u32 = @intFromFloat(self.v_aff.words[row_idx * (D / 4) + wi]);
+                                for (0..4) |bi| {
+                                    const d = wi * 4 + bi;
+                                    const kq_u: f64 = @floatFromInt((kw >> @intCast(bi * 8)) & 255);
+                                    const vq_u: f64 = @floatFromInt((vw >> @intCast(bi * 8)) & 255);
+                                    dot_v += q_row[d] * (ksc * kq_u + kbi);
+                                    v_row[d] = vsc * vq_u + vbi;
+                                }
+                            }
+                        }
+                        const sc = dot_v * 0.125;
+                        const mn = @max(m_ref, sc);
+                        const al = if (l_ref > 0) @exp(m_ref - mn) else 0.0;
+                        const pr = @exp(sc - mn);
+                        l_ref = l_ref * al + pr;
+                        for (0..D) |d| o_ref[d] = o_ref[d] * al + pr * v_row[d];
+                        m_ref = mn;
+                    }
+                    if (@abs(@as(f64, pm[idx]) - m_ref) > 1e-2 * (@abs(m_ref) + 1.0)) {
+                        return std.fmt.bufPrint(&self.msg, "part_m mismatch got={d} want={d}", .{ pm[idx], m_ref }) catch "fail";
+                    }
+                    if (@abs(@as(f64, pl[idx]) - l_ref) > 2e-2 * (@abs(l_ref) + 1.0)) {
+                        return std.fmt.bufPrint(&self.msg, "part_l mismatch got={d} want={d}", .{ pl[idx], l_ref }) catch "fail";
+                    }
+                    for (0..D) |d| {
+                        const go: f64 = po[idx * D + d];
+                        const wo = o_ref[d];
+                        if (@abs(go - wo) > 3e-2 * (@abs(wo) + @abs(l_ref) + 1.0)) {
+                            return std.fmt.bufPrint(&self.msg, "part_o[{d}] got={d} want={d}", .{ d, go, wo }) catch "fail";
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+};
+
+const CascadeMerge = struct {
+    const D: usize = 64;
+    const HK: usize = 2;
+    const GQA: usize = 4;
+    const HQ: usize = HK * GQA;
+    const NSPLIT: usize = 4;
+
+    rig: metal.Rig,
+    launch: *const metal.Launch = &cascade_merge_launch,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    q: []f64 = &.{},
+    pm: []f32 = &.{},
+    pl: []f32 = &.{},
+    po: []f32 = &.{},
+    ks: []f64 = &.{},
+    vs: []f64 = &.{},
+    slens: []u32 = &.{},
+    params: [5]u32 = .{ 0, 0, 0, NSPLIT, HK },
+    scale_arr: [1]f32 = .{0.125},
+    args: [9]mlx.mlx_array = undefined,
+    msg: [192]u8 = undefined,
+
+    fn init(a: std.mem.Allocator) CascadeMerge {
+        return .{ .rig = metal.Rig.init(a), .arena = .init(a) };
+    }
+
+    pub fn deinit(self: *CascadeMerge) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    pub fn geometry(_: *const CascadeMerge, shape: Shape) ?metal.Geometry {
+        if (shape.rows == 0 or shape.n == 0 or shape.k < shape.n) return null;
+        const n: c_int = @intCast(shape.rows);
+        const seq: c_int = @intCast(shape.n);
+        const total_q: c_int = n * @as(c_int, @intCast(HQ)) * seq;
+        const num_tgs: c_int = @divTrunc(total_q + 3, 4);
+        var g = metal.Geometry{ .grid = .{ num_tgs * 128, 1, 1 }, .tg = .{ 128, 1, 1 } };
+        g.out(&.{ n, HQ, seq, D }, .bfloat16);
+        g.dtype("T", .bfloat16);
+        g.int("D", D);
+        g.int("GQA", GQA);
+        return g;
+    }
+
+    pub fn prepare(self: *CascadeMerge, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const n = shape.rows;
+        const seq = shape.n;
+        const max_suf = shape.k;
+        const q_per_hk = n * GQA * seq;
+        self.q = try host.uniform(a, rng, n * HQ * seq * D, -1.0, 1.0, .bfloat16);
+        self.pm = try a.alloc(f32, HK * q_per_hk * NSPLIT);
+        self.pl = try a.alloc(f32, HK * q_per_hk * NSPLIT);
+        self.po = try a.alloc(f32, HK * q_per_hk * NSPLIT * D);
+        for (0..HK * q_per_hk * NSPLIT) |i| {
+            self.pm[i] = -1.0 + rng.float(f32) * 2.0;
+            self.pl[i] = if (i % NSPLIT == NSPLIT - 1) 0.0 else 0.5 + rng.float(f32) * 4.0;
+            for (0..D) |d| self.po[i * D + d] = (-1.0 + rng.float(f32) * 2.0) * self.pl[i];
+        }
+        self.ks = try host.uniform(a, rng, n * HK * max_suf * D, -1.0, 1.0, .bfloat16);
+        self.vs = try host.uniform(a, rng, n * HK * max_suf * D, -1.0, 1.0, .bfloat16);
+        self.slens = try a.alloc(u32, n);
+        for (0..n) |i| self.slens[i] = @intCast(@max(seq, max_suf - (i % @max(@as(usize, 1), max_suf - seq + 1))));
+        if (fill == .nonfinite) {
+            self.q[0] = std.math.nan(f64);
+            if (n > 1) self.q[HQ * seq * D] = std.math.inf(f64);
+            if (n > 2) self.q[2 * HQ * seq * D] = -std.math.inf(f64);
+        }
+        self.params = .{ @intCast(n), @intCast(seq), @intCast(max_suf), NSPLIT, HK };
+        self.scale_arr = .{0.125};
+        self.rig.reset();
+        self.args = .{
+            try self.rig.input(.bfloat16, &.{ @intCast(n), HQ, @intCast(seq), D }, self.q),
+            try self.rig.inputRaw(.float32, &.{ HK, @intCast(q_per_hk), NSPLIT }, std.mem.sliceAsBytes(self.pm)),
+            try self.rig.inputRaw(.float32, &.{ HK, @intCast(q_per_hk), NSPLIT }, std.mem.sliceAsBytes(self.pl)),
+            try self.rig.inputRaw(.float32, &.{ HK, @intCast(q_per_hk), NSPLIT, D }, std.mem.sliceAsBytes(self.po)),
+            try self.rig.input(.bfloat16, &.{ @intCast(n), HK, @intCast(max_suf), D }, self.ks),
+            try self.rig.input(.bfloat16, &.{ @intCast(n), HK, @intCast(max_suf), D }, self.vs),
+            try self.rig.inputRaw(.uint32, &.{@intCast(n)}, std.mem.sliceAsBytes(self.slens)),
+            try self.rig.inputRaw(.uint32, &.{5}, std.mem.sliceAsBytes(&self.params)),
+            try self.rig.inputRaw(.float32, &.{1}, std.mem.sliceAsBytes(&self.scale_arr)),
+        };
+        return true;
+    }
+
+    pub fn run(self: *CascadeMerge) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn wrapper(self: *CascadeMerge) ![]const u8 {
+        const y = try cascade.mergeApply(self.args[0], self.args[1], self.args[2], self.args[3], self.args[4], self.args[5], self.args[6], self.args[7], self.args[8], @intCast(self.shape.rows), HQ, @intCast(self.shape.n), D, GQA, self.rig.stream());
+        defer _ = mlx.mlx_array_free(y);
+        return self.rig.bytesOf(&.{y});
+    }
+
+    pub fn count(self: *const CascadeMerge) usize {
+        return self.shape.rows * HQ * self.shape.n * D;
+    }
+
+    pub fn reference(_: *const CascadeMerge, want: []f64, mag: []f64) !void {
+        @memset(want, 0);
+        @memset(mag, 0);
+    }
+
+    pub fn check(self: *CascadeMerge, _: spec.Gate) !?[]const u8 {
+        const n = self.shape.rows;
+        const seq = self.shape.n;
+        const max_suf = self.shape.k;
+        const q_per_hk = n * GQA * seq;
+        const got_u16 = std.mem.bytesAsSlice(u16, self.rig.outputBytes());
+
+        for (0..n) |slot| {
+            for (0..HQ) |hq| {
+                const hk = hq / GQA;
+                const gh = hq % GQA;
+                for (0..seq) |si| {
+                    const qi = (slot * GQA + gh) * seq + si;
+                    const q_row = self.q[((slot * HQ + hq) * seq + si) * D ..][0..D];
+                    var q_nan = false;
+                    var q_inf = false;
+                    for (q_row) |qv| {
+                        if (std.math.isNan(qv)) q_nan = true else if (std.math.isInf(qv)) q_inf = true;
+                    }
+                    const base = ((slot * HQ + hq) * seq + si) * D;
+                    if (q_nan) {
+                        for (0..D) |d| {
+                            const bits32: u32 = @as(u32, got_u16[base + d]) << 16;
+                            const gv: f32 = @bitCast(bits32);
+                            if (!std.math.isNan(gv)) return "NaN q must propagate NaN to cascade_merge output";
+                        }
+                        continue;
+                    }
+
+                    var m_acc: f64 = -std.math.inf(f64);
+                    var l_acc: f64 = 0;
+                    var o_acc: [D]f64 = @splat(0);
+                    const ml_base = (hk * q_per_hk + qi) * NSPLIT;
+                    for (0..NSPLIT) |sp| {
+                        const plv: f64 = self.pl[ml_base + sp];
+                        if (plv == 0) continue;
+                        const pmv: f64 = self.pm[ml_base + sp];
+                        const mn = @max(m_acc, pmv);
+                        const a0 = if (l_acc > 0) @exp(m_acc - mn) else 0.0;
+                        const a1 = @exp(pmv - mn);
+                        l_acc = l_acc * a0 + plv * a1;
+                        for (0..D) |d| o_acc[d] = o_acc[d] * a0 + @as(f64, self.po[(ml_base + sp) * D + d]) * a1;
+                        m_acc = mn;
+                    }
+                    const slen: usize = self.slens[slot];
+                    const ks_lim = @min(max_suf, if (slen >= seq) slen - seq + 1 + si else slen);
+                    for (0..ks_lim) |ks| {
+                        const kr = self.ks[((slot * HK + hk) * max_suf + ks) * D ..][0..D];
+                        const vr = self.vs[((slot * HK + hk) * max_suf + ks) * D ..][0..D];
+                        var dv: f64 = 0;
+                        for (0..D) |d| dv += q_row[d] * kr[d];
+                        const sc = dv * 0.125;
+                        const mn = if (std.math.isNan(m_acc) or std.math.isNan(sc)) std.math.nan(f64) else @max(m_acc, sc);
+                        const al = if (l_acc > 0) @exp(m_acc - mn) else 0.0;
+                        const pr = @exp(sc - mn);
+                        l_acc = l_acc * al + pr;
+                        for (0..D) |d| o_acc[d] = o_acc[d] * al + pr * vr[d];
+                        m_acc = mn;
+                    }
+                    for (0..D) |d| {
+                        const bits32: u32 = @as(u32, got_u16[base + d]) << 16;
+                        const gv: f64 = @as(f32, @bitCast(bits32));
+                        const wv: f64 = if (l_acc == 0) 0 else o_acc[d] / l_acc;
+                        if (q_inf and std.math.isNan(wv)) {
+                            if (!std.math.isNan(gv)) return "Inf q with NaN softmax must produce NaN";
+                            continue;
+                        }
+                        if (@abs(gv - wv) > 3e-2 * (@abs(wv) + 1.0)) {
+                            return std.fmt.bufPrint(&self.msg, "out[{d}] got={d} want={d}", .{ d, gv, wv }) catch "fail";
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+};
+
+const cascade_prefix_registrations = .{
+    .{ "msv_cascade_prefix_attn bf16 (dense, D 64, GQA 4)", 0 },
+    .{ "msv_cascade_prefix_attn bf16 (q8 g64, D 64, GQA 4)", 8 },
+};
+
 pub fn register(set: *kc.Set) !void {
     const a = set.a;
     inline for (gate_registrations) |r| try set.add(Gate, .init(a, r[3], r[1]), gateSpec(r[0], r[1], r[2]), null);
@@ -3705,6 +4174,24 @@ pub fn register(set: *kc.Set) !void {
     inline for (batched_split_registrations) |r| try set.add(BatchedDescSplit, .init(a, r[3], r[1]), batchedSplitSpec(r[0], r[1], r[2]), null);
     inline for (batched_merge_registrations) |r| try set.add(BatchedDescMerge, .init(a, &batched_merge_launch, r[1]), batchedMergeSpec(r[0], r[1], r[2]), null);
     inline for (group_attn_registrations) |r| try set.add(BatchedGroupAttn, .init(a, r[3], r[1]), groupAttnSpec(r[0], r[1], r[2]), null);
+    inline for (cascade_prefix_registrations) |r| {
+        try set.add(CascadePrefix, .init(a, r[1]), .{
+            .name = r[0],
+            .accum = .none,
+            .depth = host.depthOne,
+            .out = .f32,
+            .nan = .{ .stated = "empty splits emit m=-1e30f, l=0; NaN q propagates" },
+            .served = &.{ .{ .rows = 4, .n = 1, .k = 128 }, .{ .rows = 4, .n = 4, .k = 96 } },
+        }, null);
+    }
+    try set.add(CascadeMerge, .init(a), .{
+        .name = "msv_cascade_merge bf16 (D 64, GQA 4)",
+        .accum = .none,
+        .depth = host.depthOne,
+        .out = .bf16,
+        .nan = .{ .stated = "empty splits skipped; NaN q propagates" },
+        .served = &.{ .{ .rows = 4, .n = 1, .k = 16 }, .{ .rows = 4, .n = 4, .k = 20 } },
+    }, null);
 }
 
 // ── tests ──
@@ -3718,7 +4205,7 @@ test "kernel contract attention: each declared launch is the shipped wrapper's, 
     defer set.deinit();
     try register(&set);
     var at: usize = 0;
-    inline for (.{ .{ Gate, gate_registrations.len }, .{ A256, a256_registrations.len }, .{ RowPart, row_registrations.len }, .{ RowMerge, 1 }, .{ Qkv, qkv_registrations.len }, .{ NaxAttn, nax_registrations.len }, .{ Lane, lane_registrations.len }, .{ BatchedDescSplit, batched_split_registrations.len }, .{ BatchedDescMerge, batched_merge_registrations.len }, .{ BatchedGroupAttn, group_attn_registrations.len } }) |fam| {
+    inline for (.{ .{ Gate, gate_registrations.len }, .{ A256, a256_registrations.len }, .{ RowPart, row_registrations.len }, .{ RowMerge, 1 }, .{ Qkv, qkv_registrations.len }, .{ NaxAttn, nax_registrations.len }, .{ Lane, lane_registrations.len }, .{ BatchedDescSplit, batched_split_registrations.len }, .{ BatchedDescMerge, batched_merge_registrations.len }, .{ BatchedGroupAttn, group_attn_registrations.len }, .{ CascadePrefix, cascade_prefix_registrations.len }, .{ CascadeMerge, 1 } }) |fam| {
         for (set.kernels.items[at..][0..fam[1]]) |k| {
             const t: *fam[0] = @ptrCast(@alignCast(k.ctx));
             // The NAX wrappers decline on a GPU without NAX.

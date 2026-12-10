@@ -129,7 +129,7 @@ pub fn mtpChainBuild(self: *Generator, chain: *MtpPreDraft, from: u32, to: u32) 
             chain.n_qp = i + 1;
         } else if (use_rerank) {
             const rerank_x = if (step_out.rerank_x.ctx != null) step_out.rerank_x else step_out.hidden_next;
-            chain.draft_arrs[i] = try head.draftSelect(xfm, rerank_x, draft_sampling.suppress_mask);
+            chain.draft_arrs[i] = try head.draftSelectWithRing(xfm, rerank_x, draft_sampling.suppress_mask, &self.mtp_ctx_ring);
         } else if (chain.q_probs) |slots| {
             const prop = try logitsStepProposal(step_out.logits, self.mtpSamplingDraw(draft_sampling), s);
             slots[i] = prop.q;

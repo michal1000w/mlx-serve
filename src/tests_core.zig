@@ -62,6 +62,9 @@ test {
     _ = @import("sdk/util/startup_work.zig");
     _ = @import("sdk/request/request.zig");
     _ = @import("sdk/spec/dflash_contract.zig");
+    _ = @import("sdk/spec/draft_vocab.zig");
+    _ = @import("sdk/blocks/linear/vhead_bitplane.zig");
+    _ = @import("sdk/blocks/attention/cascade_prefix.zig");
     _ = @import("host/engines/prompt.zig");
     _ = @import("engines/mlx/runtime/engine_load.zig");
     _ = @import("host/chat/format_corpus_test.zig");
@@ -106,6 +109,7 @@ test {
     _ = @import("engines/mlx/spec/dflash/dflash.zig");
     _ = @import("engines/mlx/spec/dflash/lilicorr.zig");
     _ = @import("engines/mlx/spec/dflash/policy.zig");
+    _ = @import("engines/mlx/spec/dflash_group.zig");
     _ = @import("engines/mlx/spec/recall.zig");
     _ = @import("sdk/spec/mtp/mtp.zig");
     _ = @import("engines/mlx/spec/mtp_test.zig");

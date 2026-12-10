@@ -10,6 +10,7 @@ const log = @import("../../../sdk/util/log.zig");
 const KVCacheSnapshot = @import("../kv/cache.zig").KVCacheSnapshot;
 const io_util = @import("../../../sdk/util/io_util.zig");
 const mtp_mod = @import("../../../sdk/spec/mtp/mtp.zig");
+const draft_vocab_mod = @import("../../../sdk/spec/draft_vocab.zig");
 const mtp_acceptance = @import("../../../sdk/spec/mtp_acceptance.zig");
 const round_cost = @import("../spec/round_cost.zig");
 const context = @import("../admission/context.zig");
@@ -374,6 +375,9 @@ pub fn initWithOptions(
         break :blk restored;
     } else try dflash_mod.DflashCtx.init(allocator, options.dflash.?, ssm_cp_offset);
     errdefer if (dflash_ctx) |*dc| dc.deinit();
+    if (dflash_ctx) |*dc| {
+        if (options.dflash.?.draft_vocab) |*dv| dc.ctx_ring.seedPrompt(prompt_ids, dv);
+    }
     var dfl_out_buf: []mlx.mlx_array = &.{};
     defer if (dfl_out_buf.len > 0) allocator.free(dfl_out_buf);
     var dfl_cl: transformer_mod.CaptureLayers = undefined;
@@ -1167,6 +1171,13 @@ pub fn initWithOptions(
             .drafter_block_size = options.drafter_block_size,
             .dflash = if (dflash_active) options.dflash else null,
             .dflash_ctx = dflash_ctx,
+            .mtp_ctx_ring = blk_ring: {
+                var r: draft_vocab_mod.DraftCtxRing = .{};
+                if (mtp_active) {
+                    if (options.mtp.?.draftVocab()) |dv| r.seedPrompt(prompt_ids, dv);
+                }
+                break :blk_ring r;
+            },
             .dflash_block_size = dflash_bs,
             .dflash_pol = if (dflash_active and options.dflash_policy) .{ .plain = xfm.dflash_plain } else null,
             .dflash_min_accepted_per_round = options.dflash_min_accepted_per_round,

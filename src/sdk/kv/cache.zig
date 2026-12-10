@@ -54,6 +54,9 @@ pub const KVCacheEntry = struct {
     shared_view: bool = false,
     /// Rows the restored snapshot had written; only read while `shared_view`.
     shared_rows: usize = 0,
+    /// Monotonic shared-prefix identity (`0` = unshared) and guaranteed identical prefix length.
+    prefix_id: u64 = 0,
+    prefix_len: u32 = 0,
 };
 
 pub fn newEmptyKVEntry() KVCacheEntry {
@@ -995,6 +998,23 @@ pub const KVCache = struct {
             }
             // The rows now live in this cache's own buffer, not a restored share.
             entry.shared_view = false;
+            if (base < entry.prefix_len) {
+                entry.prefix_id = 0;
+                entry.prefix_len = 0;
+            }
+        }
+    }
+
+    /// Tag all initialized full-KV entries (`base == 0`) with a shared prefix identity and length.
+    pub fn setPrefixInfo(self: *KVCache, id: u64, len: u32) void {
+        for (self.entries) |*entry| {
+            if (!entry.initialized or entry.base != 0) {
+                entry.prefix_id = 0;
+                entry.prefix_len = 0;
+                continue;
+            }
+            entry.prefix_id = id;
+            entry.prefix_len = @min(len, @as(u32, @intCast(entry.offset)));
         }
     }
 
@@ -1042,12 +1062,18 @@ pub const KVCache = struct {
                 entry.initialized = false;
                 entry.offset = 0;
                 entry.base = 0;
+                entry.prefix_id = 0;
+                entry.prefix_len = 0;
                 continue;
             }
 
             // Just update offset — the buffer still holds data but views will
             // only expose [0:len]. No need to shrink the pre-allocated buffer.
             entry.offset = len;
+            if (len < entry.prefix_len) {
+                entry.prefix_id = 0;
+                entry.prefix_len = 0;
+            }
             try self.rebuildViews(entry, s);
         }
     }

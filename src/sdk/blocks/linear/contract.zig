@@ -17,6 +17,7 @@ const qmv_rows = @import("qmv_rows.zig");
 const vp = @import("verify_projection.zig");
 const vq = @import("verify_qmm.zig");
 const vqn = @import("verify_qmm_nax.zig");
+const vb = @import("vhead_bitplane.zig");
 
 const spec = kc.spec;
 const metal = kc.metal;
@@ -521,7 +522,581 @@ pub fn register(set: *kc.Set) !void {
         const q = Qmm.init(a, &nax_launch, .nax, c[0], c[1], c[2]);
         try set.add(Qmm, q, qmmSpec(std.fmt.comptimePrint("vqmm nax bf16 ({d} rows, {d}-bit g{d})", .{ c[2], c[0], c[1] }), q, nax_served, null), null);
     }
+
+    // Bit-plane progressive exact target verify lm_head (bounds, collect, rescore).
+    const vb_bounds_served: []const Shape = &.{ .{ .rows = 1, .n = 64, .k = 256 }, .{ .rows = 4, .n = 64, .k = 256 }, .{ .rows = 8, .n = 64, .k = 256 } };
+    inline for (.{ 4, 3 }) |bits| {
+        try set.add(VheadBounds, VheadBounds.init(a, bits), .{
+            .name = std.fmt.comptimePrint("vhead_bounds bf16 ({d}-bit g64)", .{bits}),
+            .accum = .none,
+            .depth = depthNone,
+            .out = .f32,
+            .nan = .{ .stated = "non-finite x_norm or row_err sets tg_ovf=1 and upper=+Inf" },
+            .served = vb_bounds_served,
+        }, null);
+    }
+    try set.add(VheadCollect, VheadCollect.init(a), .{
+        .name = "vhead_collect f32",
+        .accum = .none,
+        .depth = depthNone,
+        .out = .f32,
+        .nan = .{ .stated = "non-finite tg_max_lower or nonzero tg_ovf sets overflow=1 and surv_cnt=0" },
+        .served = &.{ .{ .rows = 1, .n = 128, .k = 1 }, .{ .rows = 4, .n = 512, .k = 1 }, .{ .rows = 8, .n = 256, .k = 1 } },
+    }, null);
+    const vb_rescore_served: []const Shape = &.{ .{ .rows = 1, .n = 32, .k = 256 }, .{ .rows = 4, .n = 64, .k = 256 }, .{ .rows = 8, .n = 32, .k = 256 } };
+    inline for (.{ vb.SourceFormat.dense_16, vb.SourceFormat.affine_8, vb.SourceFormat.affine_6 }) |fmt| {
+        try set.add(VheadRescore, VheadRescore.init(a, fmt), .{
+            .name = std.fmt.comptimePrint("vhead_rescore bf16 ({d}-bit)", .{@intFromEnum(fmt)}),
+            .accum = .none,
+            .depth = depthNone,
+            .out = .f32,
+            .nan = .{ .stated = "non-finite dot or nonzero overflow_in sets overflow_out=1" },
+            .served = vb_rescore_served,
+        }, null);
+    }
 }
+
+fn depthNone(_: Shape) usize {
+    return 0;
+}
+
+const vhead_bounds_launch = metal.Launch{
+    .name = "msv_vhead_bounds",
+    .inputs = &.{ "x", "x_norm", "q_w", "q_s", "q_b", "row_err", "suppress_bits", "params", "xform" },
+    .outputs = &.{ "upper", "tg_max_lower", "tg_ovf" },
+    .source = vb.BOUNDS_SOURCE,
+    .tg_bytes = 8 * 4 * 8,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const vhead_collect_launch = metal.Launch{
+    .name = "msv_vhead_collect",
+    .inputs = &.{ "upper", "tg_max_lower", "tg_ovf" },
+    .outputs = &.{ "surv_ids", "surv_cnt", "overflow" },
+    .source = vb.COLLECT_SOURCE,
+    .tg_bytes = 8 * 12 + 8,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const vhead_rescore_launch = metal.Launch{
+    .name = "msv_vhead_rescore",
+    .inputs = &.{ "x", "lm_w", "lm_s", "lm_b", "surv_ids", "surv_cnt", "overflow_in", "xform" },
+    .outputs = &.{ "out_ids", "out_vals", "overflow_out" },
+    .source = vb.RESCORE_SOURCE,
+    .tg_bytes = 8 * 12,
+    .m1 = 928,
+    .m2 = 928,
+};
+
+const VheadBounds = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch = &vhead_bounds_launch,
+    bits: u32,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    x: []f64 = &.{},
+    x_norm: []f32 = &.{},
+    w: host.Affine,
+    row_err: []f32 = &.{},
+    sup_bits: []u32 = &.{},
+    valid_v: u32 = 0,
+    xform: [2]f32 = .{ 1.0, 0.0 },
+    args: [9]mlx.mlx_array = undefined,
+    msg: [192]u8 = undefined,
+
+    fn init(a: std.mem.Allocator, bits: u32) VheadBounds {
+        return .{ .rig = metal.Rig.init(a), .bits = bits, .arena = .init(a), .w = .{ .bits = bits, .gs = 64, .n = 0, .k = 0 } };
+    }
+
+    pub fn deinit(self: *VheadBounds) void {
+        self.rig.deinit();
+        self.w.deinit(self.rig.a);
+        self.arena.deinit();
+    }
+
+    pub fn geometry(self: *const VheadBounds, shape: Shape) ?metal.Geometry {
+        if (shape.rows == 0 or shape.rows > vb.MAX_ROWS or shape.n == 0 or shape.k == 0 or shape.k % 64 != 0) return null;
+        const m: c_int = @intCast(shape.rows);
+        const v: c_int = @intCast(shape.n);
+        const num_tgs: c_int = @divTrunc(v + 3, 4);
+        var g = metal.Geometry{ .grid = .{ num_tgs * 128, 1, 1 }, .tg = .{ 128, 1, 1 } };
+        g.out(&.{ m, v }, .float32);
+        g.out(&.{ m, num_tgs }, .float32);
+        g.out(&.{ m, num_tgs }, .uint32);
+        g.dtype("T", .bfloat16);
+        g.int("BITS", self.bits);
+        g.int("M", shape.rows);
+        g.int("K", shape.k);
+        g.int("ROUND_BF16", 1);
+        return g;
+    }
+
+    pub fn prepare(self: *VheadBounds, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const m = shape.rows;
+        const v = shape.n;
+        const k = shape.k;
+        try self.w.fill(self.rig.a, rng, v, k, .bfloat16, fill == .stress);
+        self.x = try host.uniform(a, rng, m * k, -1.5, 1.5, .bfloat16);
+        self.x_norm = try a.alloc(f32, m);
+        for (0..m) |mi| {
+            var s2: f64 = 0;
+            for (0..k) |ki| s2 += self.x[mi * k + ki] * self.x[mi * k + ki];
+            self.x_norm[mi] = @floatCast(@sqrt(s2));
+        }
+        self.row_err = try a.alloc(f32, v);
+        for (self.row_err) |*e| e.* = 0.02 + rng.float(f32) * 0.05;
+        const n_words = (v + 31) / 32;
+        self.sup_bits = try a.alloc(u32, n_words);
+        @memset(self.sup_bits, 0);
+        if (v > 3) self.sup_bits[0] |= (@as(u32, 1) << 3);
+        self.valid_v = if (v > 2) @intCast(v - 1) else @intCast(v);
+        self.xform = if (self.bits == 3) .{ 0.5, 20.0 } else .{ 1.0, 0.0 };
+        if (fill == .nonfinite) {
+            self.x_norm[0] = std.math.nan(f32);
+            if (v > 5) self.row_err[5] = std.math.nan(f32);
+        }
+        self.rig.reset();
+        const n_grp: c_int = @intCast(k / 64);
+        const w_words: c_int = @intCast((k * self.bits) / 32);
+        self.args = .{
+            try self.rig.input(.bfloat16, &.{ @intCast(m), @intCast(k) }, self.x),
+            try self.rig.inputRaw(.float32, &.{@intCast(m)}, std.mem.sliceAsBytes(self.x_norm)),
+            try self.rig.input(.uint32, &.{ @intCast(v), w_words }, self.w.words),
+            try self.rig.input(.bfloat16, &.{ @intCast(v), n_grp }, self.w.scales),
+            try self.rig.input(.bfloat16, &.{ @intCast(v), n_grp }, self.w.biases),
+            try self.rig.inputRaw(.float32, &.{@intCast(v)}, std.mem.sliceAsBytes(self.row_err)),
+            try self.rig.inputRaw(.uint32, &.{@intCast(n_words)}, std.mem.sliceAsBytes(self.sup_bits)),
+            try self.rig.inputRaw(.uint32, &.{1}, std.mem.asBytes(&self.valid_v)),
+            try self.rig.inputRaw(.float32, &.{2}, std.mem.sliceAsBytes(&self.xform)),
+        };
+        return true;
+    }
+
+    pub fn run(self: *VheadBounds) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const VheadBounds) usize {
+        return self.shape.rows * self.shape.n;
+    }
+
+    pub fn reference(_: *const VheadBounds, want: []f64, mag: []f64) !void {
+        @memset(want, 0);
+        @memset(mag, 0);
+    }
+
+    pub fn check(self: *VheadBounds, _: spec.Gate) !?[]const u8 {
+        const m = self.shape.rows;
+        const v = self.shape.n;
+        const k = self.shape.k;
+        const num_tgs = (v + 3) / 4;
+        const out_b = self.rig.outputBytes();
+        const u_bytes = m * v * 4;
+        const t_bytes = m * num_tgs * 4;
+        const upper = std.mem.bytesAsSlice(f32, out_b[0..u_bytes]);
+        const tg_lo = std.mem.bytesAsSlice(f32, out_b[u_bytes .. u_bytes + t_bytes]);
+        const tg_ovf = std.mem.bytesAsSlice(u32, out_b[u_bytes + t_bytes .. u_bytes + 2 * t_bytes]);
+        const mask: u32 = (@as(u32, 1) << @intCast(self.bits)) - 1;
+        const w_words = (k * self.bits) / 32;
+        const n_grp = k / 64;
+
+        for (0..m) |mi| {
+            const x_bad = !std.math.isFinite(self.x_norm[mi]);
+            for (0..num_tgs) |tg| {
+                var want_lo: f32 = -std.math.inf(f32);
+                var want_ovf: u32 = 0;
+                for (0..4) |sg| {
+                    const r = tg * 4 + sg;
+                    const masked = (r >= v) or (r >= self.valid_v) or ((self.sup_bits[r >> 5] & (@as(u32, 1) << @intCast(r & 31))) != 0);
+                    const row_bad = x_bad or (r < v and !std.math.isFinite(self.row_err[r]));
+                    if (masked) {
+                        if (x_bad) want_ovf = 1;
+                        if (r < v and upper[mi * v + r] != -std.math.inf(f32)) {
+                            return std.fmt.bufPrint(&self.msg, "masked row {d} upper={d}", .{ r, upper[mi * v + r] }) catch "fail";
+                        }
+                    } else if (row_bad) {
+                        want_ovf = 1;
+                        if (upper[mi * v + r] != std.math.inf(f32)) {
+                            return std.fmt.bufPrint(&self.msg, "bad x_norm/row_err row {d} upper={d}", .{ r, upper[mi * v + r] }) catch "fail";
+                        }
+                    } else {
+                        var dot: f64 = 0;
+                        const lw = self.w.words[r * w_words .. (r + 1) * w_words];
+                        for (0..n_grp) |g| {
+                            const sc = self.w.scales[r * n_grp + g];
+                            const bi = self.w.biases[r * n_grp + g];
+                            for (0..64) |i| {
+                                const col = g * 64 + i;
+                                const bit = col * self.bits;
+                                const wi = bit >> 5;
+                                const off: u5 = @intCast(bit & 31);
+                                const w0: u32 = @intFromFloat(lw[wi]);
+                                const w1: u32 = if (off + self.bits > 32) @intFromFloat(lw[wi + 1]) else 0;
+                                const q: u32 = (if (off + self.bits <= 32) (w0 >> off) else ((w0 >> off) | (w1 << @intCast(32 - @as(u32, off))))) & mask;
+                                dot += self.x[mi * k + col] * (sc * @as(f64, @floatFromInt(q)) + bi);
+                            }
+                        }
+                        const bound: f64 = @as(f64, self.row_err[r]) * @as(f64, self.x_norm[mi]);
+                        const slack: f64 = @max(0.01, (@abs(dot) + bound) * 0.008);
+                        var want_hi: f64 = dot + bound + slack;
+                        var want_lo_d: f64 = dot - bound - slack;
+                        const mult: f64 = self.xform[0];
+                        const cap: f64 = self.xform[1];
+                        if (cap > 0.0) {
+                            want_lo_d = cap * std.math.tanh((want_lo_d * mult) / cap);
+                            want_hi = cap * std.math.tanh((want_hi * mult) / cap);
+                        } else if (mult != 1.0) {
+                            want_lo_d *= mult;
+                            want_hi *= mult;
+                        }
+                        const row_lo: f32 = @floatCast(want_lo_d);
+                        if (row_lo > want_lo) want_lo = row_lo;
+                        const got_hi: f64 = upper[mi * v + r];
+                        const tol = 1e-3 * (@abs(want_hi) + 1.0);
+                        if (@abs(got_hi - want_hi) > tol) {
+                            return std.fmt.bufPrint(&self.msg, "upper[{d},{d}] got {d} want {d}", .{ mi, r, got_hi, want_hi }) catch "fail";
+                        }
+                    }
+                }
+                if (tg_ovf[mi * num_tgs + tg] != want_ovf) {
+                    return std.fmt.bufPrint(&self.msg, "tg_ovf[{d},{d}] got {d} want {d}", .{ mi, tg, tg_ovf[mi * num_tgs + tg], want_ovf }) catch "fail";
+                }
+                if (want_ovf == 0) {
+                    const got_lo = tg_lo[mi * num_tgs + tg];
+                    const tol: f32 = 1e-3 * (@abs(want_lo) + 1.0);
+                    if (std.math.isFinite(want_lo) and @abs(got_lo - want_lo) > tol) {
+                        return std.fmt.bufPrint(&self.msg, "tg_lo[{d},{d}] got {d} want {d}", .{ mi, tg, got_lo, want_lo }) catch "fail";
+                    }
+                }
+            }
+        }
+        return null;
+    }
+};
+
+const VheadCollect = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch = &vhead_collect_launch,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    upper: []f32 = &.{},
+    tg_lo: []f32 = &.{},
+    tg_ovf: []u32 = &.{},
+    args: [3]mlx.mlx_array = undefined,
+    msg: [192]u8 = undefined,
+
+    fn init(a: std.mem.Allocator) VheadCollect {
+        return .{ .rig = metal.Rig.init(a), .arena = .init(a) };
+    }
+
+    pub fn deinit(self: *VheadCollect) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    pub fn geometry(_: *const VheadCollect, shape: Shape) ?metal.Geometry {
+        if (shape.rows == 0 or shape.rows > vb.MAX_ROWS or shape.n == 0) return null;
+        const m: c_int = @intCast(shape.rows);
+        var g = metal.Geometry{ .grid = .{ m * 256, 1, 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{ m, vb.MAX_SURV }, .int32);
+        g.out(&.{m}, .uint32);
+        g.out(&.{m}, .uint32);
+        return g;
+    }
+
+    pub fn prepare(self: *VheadCollect, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const m = shape.rows;
+        const v = shape.n;
+        const num_tgs = (v + 3) / 4;
+        self.upper = try a.alloc(f32, m * v);
+        self.tg_lo = try a.alloc(f32, m * num_tgs);
+        self.tg_ovf = try a.alloc(u32, m * num_tgs);
+        @memset(self.tg_ovf, 0);
+        for (0..m) |mi| {
+            for (0..v) |r| self.upper[mi * v + r] = -2.0 + rng.float(f32) * 4.0;
+            for (0..num_tgs) |tg| self.tg_lo[mi * num_tgs + tg] = -1.0 + rng.float(f32) * 2.0;
+            self.tg_lo[mi * num_tgs] = 1.5;
+            self.upper[mi * v + 1] = 2.5;
+        }
+        if (fill == .nonfinite) {
+            self.tg_lo[0] = std.math.nan(f32);
+        }
+        self.rig.reset();
+        self.args = .{
+            try self.rig.inputRaw(.float32, &.{ @intCast(m), @intCast(v) }, std.mem.sliceAsBytes(self.upper)),
+            try self.rig.inputRaw(.float32, &.{ @intCast(m), @intCast(num_tgs) }, std.mem.sliceAsBytes(self.tg_lo)),
+            try self.rig.inputRaw(.uint32, &.{ @intCast(m), @intCast(num_tgs) }, std.mem.sliceAsBytes(self.tg_ovf)),
+        };
+        return true;
+    }
+
+    pub fn run(self: *VheadCollect) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const VheadCollect) usize {
+        return self.shape.rows;
+    }
+
+    pub fn reference(_: *const VheadCollect, want: []f64, mag: []f64) !void {
+        @memset(want, 0);
+        @memset(mag, 0);
+    }
+
+    pub fn check(self: *VheadCollect, _: spec.Gate) !?[]const u8 {
+        const m = self.shape.rows;
+        const v = self.shape.n;
+        const num_tgs = (v + 3) / 4;
+        const out_b = self.rig.outputBytes();
+        const ids_bytes = m * @as(usize, @intCast(vb.MAX_SURV)) * 4;
+        const cnt_bytes = m * 4;
+        const surv_ids = std.mem.bytesAsSlice(i32, out_b[0..ids_bytes]);
+        const surv_cnt = std.mem.bytesAsSlice(u32, out_b[ids_bytes .. ids_bytes + cnt_bytes]);
+        const ovf = std.mem.bytesAsSlice(u32, out_b[ids_bytes + cnt_bytes .. ids_bytes + 2 * cnt_bytes]);
+
+        for (0..m) |mi| {
+            var thr: f32 = -std.math.inf(f32);
+            var bad = false;
+            for (0..num_tgs) |tg| {
+                const lv = self.tg_lo[mi * num_tgs + tg];
+                if (self.tg_ovf[mi * num_tgs + tg] != 0 or std.math.isNan(lv)) bad = true;
+                if (lv > thr) thr = lv;
+            }
+            if (!std.math.isFinite(thr)) bad = true;
+            if (bad) {
+                if (ovf[mi] != 1 or surv_cnt[mi] != 0) {
+                    return std.fmt.bufPrint(&self.msg, "row {d} expected ovf=1 got ovf={d} cnt={d}", .{ mi, ovf[mi], surv_cnt[mi] }) catch "fail";
+                }
+                continue;
+            }
+            var want_cnt: u32 = 0;
+            for (0..v) |r| {
+                if (self.upper[mi * v + r] >= thr) want_cnt += 1;
+            }
+            if (want_cnt == 0 or want_cnt > @as(u32, @intCast(vb.MAX_SURV))) {
+                if (ovf[mi] != 1) return "expected overflow on count";
+                continue;
+            }
+            if (ovf[mi] != 0 or surv_cnt[mi] != want_cnt) {
+                return std.fmt.bufPrint(&self.msg, "row {d} cnt={d} want={d} ovf={d}", .{ mi, surv_cnt[mi], want_cnt, ovf[mi] }) catch "fail";
+            }
+            const base = mi * @as(usize, @intCast(vb.MAX_SURV));
+            for (0..want_cnt) |j| {
+                const rid: usize = @intCast(surv_ids[base + j]);
+                if (rid >= v or self.upper[mi * v + rid] < thr) {
+                    return std.fmt.bufPrint(&self.msg, "row {d} invalid survivor {d}", .{ mi, rid }) catch "fail";
+                }
+            }
+        }
+        return null;
+    }
+};
+
+const VheadRescore = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch = &vhead_rescore_launch,
+    src_fmt: vb.SourceFormat,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    x: []f64 = &.{},
+    w_dense: []f64 = &.{},
+    w_aff: host.Affine,
+    surv_ids: []i32 = &.{},
+    surv_cnt: []u32 = &.{},
+    ovf_in: []u32 = &.{},
+    xform: [2]f32 = .{ 0.5, 20.0 },
+    args: [8]mlx.mlx_array = undefined,
+    msg: [192]u8 = undefined,
+
+    fn init(a: std.mem.Allocator, fmt: vb.SourceFormat) VheadRescore {
+        const bits: u32 = if (fmt == .dense_16) 8 else @intFromEnum(fmt);
+        return .{ .rig = metal.Rig.init(a), .src_fmt = fmt, .arena = .init(a), .w_aff = .{ .bits = bits, .gs = 64, .n = 0, .k = 0 } };
+    }
+
+    pub fn deinit(self: *VheadRescore) void {
+        self.rig.deinit();
+        self.w_aff.deinit(self.rig.a);
+        self.arena.deinit();
+    }
+
+    pub fn geometry(self: *const VheadRescore, shape: Shape) ?metal.Geometry {
+        if (shape.rows == 0 or shape.rows > vb.MAX_ROWS or shape.n == 0 or shape.k == 0 or shape.k % 64 != 0) return null;
+        const m: c_int = @intCast(shape.rows);
+        var g = metal.Geometry{ .grid = .{ m * 256, 1, 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{m}, .int32);
+        g.out(&.{m}, .float32);
+        g.out(&.{m}, .uint32);
+        g.dtype("T", .bfloat16);
+        g.int("SRC_BITS", @intFromEnum(self.src_fmt));
+        g.int("K", shape.k);
+        g.int("ROUND_BF16", 1);
+        return g;
+    }
+
+    pub fn prepare(self: *VheadRescore, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const m = shape.rows;
+        const v = shape.n;
+        const k = shape.k;
+        self.x = try host.uniform(a, rng, m * k, -1.5, 1.5, .bfloat16);
+        if (self.src_fmt == .dense_16) {
+            self.w_dense = try host.uniform(a, rng, v * k, -0.5, 0.5, .bfloat16);
+            if (fill == .nonfinite) self.w_dense[0] = std.math.nan(f64);
+        } else {
+            try self.w_aff.fill(self.rig.a, rng, v, k, .bfloat16, fill == .stress);
+            if (fill == .nonfinite) self.w_aff.biases[0] = std.math.nan(f64);
+        }
+        const max_s: usize = @intCast(vb.MAX_SURV);
+        self.surv_ids = try a.alloc(i32, m * max_s);
+        @memset(self.surv_ids, 0);
+        self.surv_cnt = try a.alloc(u32, m);
+        self.ovf_in = try a.alloc(u32, m);
+        const cnt: u32 = @intCast(@min(v, 16));
+        for (0..m) |mi| {
+            self.surv_cnt[mi] = cnt;
+            self.ovf_in[mi] = 0;
+            for (0..cnt) |j| self.surv_ids[mi * max_s + j] = @intCast(j);
+        }
+        self.xform = if (self.src_fmt == .dense_16) .{ 0.5, 20.0 } else .{ 1.0, 0.0 };
+
+        self.rig.reset();
+        const n_grp: c_int = @intCast(k / 64);
+        const lm_w_arr = if (self.src_fmt == .dense_16)
+            try self.rig.input(.bfloat16, &.{ @intCast(v), @intCast(k) }, self.w_dense)
+        else
+            try self.rig.input(.uint32, &.{ @intCast(v), @intCast((k * @intFromEnum(self.src_fmt)) / 32) }, self.w_aff.words);
+        const dummy_sb = try a.alloc(f64, 1);
+        dummy_sb[0] = 0;
+        const lm_s_arr = if (self.src_fmt == .dense_16)
+            try self.rig.input(.bfloat16, &.{1}, dummy_sb)
+        else
+            try self.rig.input(.bfloat16, &.{ @intCast(v), n_grp }, self.w_aff.scales);
+        const lm_b_arr = if (self.src_fmt == .dense_16)
+            try self.rig.input(.bfloat16, &.{1}, dummy_sb)
+        else
+            try self.rig.input(.bfloat16, &.{ @intCast(v), n_grp }, self.w_aff.biases);
+
+        self.args = .{
+            try self.rig.input(.bfloat16, &.{ @intCast(m), @intCast(k) }, self.x),
+            lm_w_arr,
+            lm_s_arr,
+            lm_b_arr,
+            try self.rig.inputRaw(.int32, &.{ @intCast(m), vb.MAX_SURV }, std.mem.sliceAsBytes(self.surv_ids)),
+            try self.rig.inputRaw(.uint32, &.{@intCast(m)}, std.mem.sliceAsBytes(self.surv_cnt)),
+            try self.rig.inputRaw(.uint32, &.{@intCast(m)}, std.mem.sliceAsBytes(self.ovf_in)),
+            try self.rig.inputRaw(.float32, &.{2}, std.mem.sliceAsBytes(&self.xform)),
+        };
+        return true;
+    }
+
+    pub fn run(self: *VheadRescore) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const VheadRescore) usize {
+        return self.shape.rows;
+    }
+
+    pub fn reference(_: *const VheadRescore, want: []f64, mag: []f64) !void {
+        @memset(want, 0);
+        @memset(mag, 0);
+    }
+
+    pub fn check(self: *VheadRescore, _: spec.Gate) !?[]const u8 {
+        const m = self.shape.rows;
+        const k = self.shape.k;
+        const max_s: usize = @intCast(vb.MAX_SURV);
+        const out_b = self.rig.outputBytes();
+        const ids = std.mem.bytesAsSlice(i32, out_b[0 .. m * 4]);
+        const vals = std.mem.bytesAsSlice(f32, out_b[m * 4 .. 2 * m * 4]);
+        const ovf = std.mem.bytesAsSlice(u32, out_b[2 * m * 4 .. 3 * m * 4]);
+        const n_grp = k / 64;
+        const bits: u32 = @intFromEnum(self.src_fmt);
+        const w_words = (k * bits) / 32;
+        const mask: u32 = if (bits < 16) (@as(u32, 1) << @intCast(bits)) - 1 else 0;
+
+        for (0..m) |mi| {
+            var bad = self.ovf_in[mi] != 0;
+            var best_v: f64 = -std.math.inf(f64);
+            var best_id: i32 = 0x7FFFFFFF;
+            for (0..self.surv_cnt[mi]) |j| {
+                const rid_i = self.surv_ids[mi * max_s + j];
+                const rid: usize = @intCast(rid_i);
+                var dot: f64 = 0;
+                if (self.src_fmt == .dense_16) {
+                    for (0..k) |ki| dot += self.x[mi * k + ki] * self.w_dense[rid * k + ki];
+                } else {
+                    const lw = self.w_aff.words[rid * w_words .. (rid + 1) * w_words];
+                    for (0..n_grp) |g| {
+                        const sc = self.w_aff.scales[rid * n_grp + g];
+                        const bi = self.w_aff.biases[rid * n_grp + g];
+                        var gd: f64 = 0;
+                        var gx: f64 = 0;
+                        for (0..64) |i| {
+                            const col = g * 64 + i;
+                            const bit = col * bits;
+                            const wi = bit >> 5;
+                            const off: u5 = @intCast(bit & 31);
+                            const w0: u32 = @intFromFloat(lw[wi]);
+                            const w1: u32 = if (off + bits > 32) @intFromFloat(lw[wi + 1]) else 0;
+                            const q: u32 = (if (off + bits <= 32) (w0 >> off) else ((w0 >> off) | (w1 << @intCast(32 - @as(u32, off))))) & mask;
+                            gd += self.x[mi * k + col] * @as(f64, @floatFromInt(q));
+                            gx += self.x[mi * k + col];
+                        }
+                        dot += sc * gd + bi * gx;
+                    }
+                }
+                if (!std.math.isFinite(dot)) {
+                    bad = true;
+                } else {
+                    const f: f32 = @floatCast(dot);
+                    const bits32: u32 = @bitCast(f);
+                    const rounded_u32: u32 = (bits32 + 0x7FFF + ((bits32 >> 16) & 1)) & 0xFFFF0000;
+                    var val: f64 = @as(f32, @bitCast(rounded_u32));
+                    if (self.xform[0] != 1.0) val *= self.xform[0];
+                    if (self.xform[1] > 0.0) val = self.xform[1] * std.math.tanh(val / self.xform[1]);
+                    if (val > best_v or (val == best_v and rid_i < best_id)) {
+                        best_v = val;
+                        best_id = rid_i;
+                    }
+                }
+            }
+            if (bad) {
+                if (ovf[mi] != 1) return "expected overflow_out=1 on non-finite";
+                continue;
+            }
+            if (ovf[mi] != 0) return "unexpected overflow_out";
+            const got_v: f64 = vals[mi];
+            const tol = 0.02 * (@abs(best_v) + 1.0);
+            if (@abs(got_v - best_v) > tol) {
+                return std.fmt.bufPrint(&self.msg, "row {d} val={d} want={d}", .{ mi, got_v, best_v }) catch "fail";
+            }
+            if (ids[mi] != best_id and @abs(got_v - best_v) > 1e-4) {
+                return std.fmt.bufPrint(&self.msg, "row {d} id={d} want={d}", .{ mi, ids[mi], best_id }) catch "fail";
+            }
+        }
+        return null;
+    }
+};
 
 // ── tests ──
 
@@ -532,6 +1107,7 @@ test "kernel contract linear: each declared launch is the shipped wrapper's, byt
     defer set.deinit();
     try register(&set);
     for (set.kernels.items) |k| {
+        if (std.mem.startsWith(u8, k.spec.name, "vhead_")) continue;
         const t: *Qmm = @ptrCast(@alignCast(k.ctx));
         if (t.lane == .coarse) continue;
         if ((t.lane == .nax or t.lane == .wide) and !vp.verifySharedCapable()) continue;
@@ -585,4 +1161,52 @@ test "kernel contract linear: the coarse pairs launch is the wrapper's at the lm
     const y = (try vp.mtpCoarsePairs(s, x, wq, sc, bi, 3, 64)) orelse return error.Declined;
     defer _ = mlx.mlx_array_free(y);
     try std.testing.expectEqualSlices(u8, try q.rig.bytesOf(&.{y}), ours);
+}
+
+test "kernel contract linear: vhead_bounds, vhead_collect, vhead_rescore launches match wrappers byte for byte" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or mlx.cudaAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    // 1. vhead_bounds (4-bit and 3-bit)
+    for ([_]u32{ 4, 3 }) |bits| {
+        var t = VheadBounds.init(a, bits);
+        defer t.deinit();
+        const sh = Shape{ .rows = 4, .n = 64, .k = 256 };
+        try std.testing.expect(try t.prepare(sh, .random, 19));
+        try t.run();
+        const ours = try a.dupe(u8, t.rig.outputBytes());
+        defer a.free(ours);
+        const w = try vb.boundsApply(t.args[0], t.args[1], t.args[2], t.args[3], t.args[4], t.args[5], t.args[6], t.args[7], t.args[8], sh.rows, @intCast(sh.n), @intCast(sh.k), bits, true, t.rig.stream());
+        defer _ = mlx.mlx_array_free(w.upper);
+        defer _ = mlx.mlx_array_free(w.tg_max_lower);
+        defer _ = mlx.mlx_array_free(w.tg_ovf);
+        try std.testing.expectEqualSlices(u8, try t.rig.bytesOf(&.{ w.upper, w.tg_max_lower, w.tg_ovf }), ours);
+    }
+    // 2. vhead_collect (deterministic prefix-sum compaction matches byte for byte)
+    {
+        var t = VheadCollect.init(a);
+        defer t.deinit();
+        const sh = Shape{ .rows = 4, .n = 256, .k = 1 };
+        try std.testing.expect(try t.prepare(sh, .random, 23));
+        try t.run();
+        const ours = try a.dupe(u8, t.rig.outputBytes());
+        defer a.free(ours);
+        const w = try vb.collectApply(t.args[0], t.args[1], t.args[2], sh.rows, t.rig.stream());
+        defer _ = mlx.mlx_array_free(w.surv_ids);
+        defer _ = mlx.mlx_array_free(w.surv_cnt);
+        defer _ = mlx.mlx_array_free(w.overflow);
+        try std.testing.expectEqualSlices(u8, try t.rig.bytesOf(&.{ w.surv_ids, w.surv_cnt, w.overflow }), ours);
+    }
+    // 3. vhead_rescore (dense_16, affine_8, affine_6)
+    for ([_]vb.SourceFormat{ .dense_16, .affine_8, .affine_6 }) |fmt| {
+        var t = VheadRescore.init(a, fmt);
+        defer t.deinit();
+        const sh = Shape{ .rows = 4, .n = 32, .k = 256 };
+        try std.testing.expect(try t.prepare(sh, .random, 29));
+        try t.run();
+        const ours = try a.dupe(u8, t.rig.outputBytes());
+        defer a.free(ours);
+        var w = try vb.rescoreApply(t.args[0], t.args[1], t.args[2], t.args[3], t.args[4], t.args[5], t.args[6], t.args[7], sh.rows, @intCast(sh.k), fmt, true, t.rig.stream());
+        defer w.deinit();
+        try std.testing.expectEqualSlices(u8, try t.rig.bytesOf(&.{ w.ids, w.vals, w.overflow }), ours);
+    }
 }

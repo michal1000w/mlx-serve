@@ -259,6 +259,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // runUnloadRequest so `fit` capacity tracks the live set across
     // load/unload churn (this early call covers warmup's forwards).
     logWiredPolicy(mlx.applyWiredPolicy());
+    xfm_ptr.initVheadBitplane();
 
     // JIT-compile activation kernels. These are bound to THIS thread's mlx
     // stream — that's exactly the point of doing them here. Skipped entirely

@@ -62,6 +62,7 @@ pub fn For(comptime E: type) type {
             .set_state_rows = setStateRows,
             .sdk_slots = true,
             .checkpoint = checkpoint,
+            .prefix_info = prefixInfo,
         };
 
         const Rows = @import("../util/state_rows.zig").Rows(state, setState);
@@ -102,6 +103,23 @@ pub fn For(comptime E: type) type {
 
         fn len(h: abi.Handle, layer: u32) callconv(.c) u64 {
             return slotOf(h).kv.seqLen(layer);
+        }
+
+        fn prefixInfo(h: abi.Handle, layer: u32, out_id: *u64, out_len: *u32) callconv(.c) void {
+            const kv = slotOf(h).kv;
+            if (layer >= kv.entries.len) {
+                out_id.* = 0;
+                out_len.* = 0;
+                return;
+            }
+            const e = &kv.entries[layer];
+            if (!e.initialized or e.base != 0) {
+                out_id.* = 0;
+                out_len.* = 0;
+                return;
+            }
+            out_id.* = e.prefix_id;
+            out_len.* = e.prefix_len;
         }
 
         fn append(h: abi.Handle, layer: u32, k: abi.Array, v: abi.Array, keep: u32, s: abi.Stream, out: *abi.KvView) callconv(.c) abi.Verdict {

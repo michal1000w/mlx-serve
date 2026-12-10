@@ -13,6 +13,7 @@ const run_mod = @import("../../sdk/bases/run.zig");
 const sliding = @import("../../sdk/bases/blocks/sliding.zig");
 const head_blk = @import("../../sdk/bases/blocks/head.zig");
 const batched_attn = @import("../../sdk/blocks/attention/batched.zig");
+const cascade_attn = @import("../../sdk/blocks/attention/cascade_prefix.zig");
 const kvq = @import("../../sdk/blocks/attention/kv_quant_attn.zig");
 const sdpa = @import("../../sdk/blocks/attention/sdpa.zig");
 const DenseKVView = @import("../../sdk/blocks/attention/kv_view.zig").DenseKVView;
@@ -58,8 +59,6 @@ pub const Model = struct {
 pub fn tableForward(m: *const Model, f: *const abi.Forward, out: *abi.ForwardOut) abi.Verdict {
     if (!abi.declaresMode(.{ .batches_decode = true }, f.mode))
         return abi.Verdict.refuse(.unsupported, "muse_spark: forward mode not declared");
-    if (f.mode == .batched_rows and f.rows > 1)
-        return abi.Verdict.refuse(.unsupported, "muse_spark: batched_rows with rows > 1 not supported");
     if (f.tree.table.ctx != null)
         return abi.Verdict.refuse(.unsupported, "muse_spark: draft tree verify not supported");
 
@@ -484,7 +483,8 @@ fn attendBatched(_: *const Model, L: *const Layer, c: *Ctx, q: Array, k: Array, 
     const g = c.g;
     const n: usize = @intCast(c.slots);
     const s = c.rows;
-    try kv.appendRows(c, k, v, L.window);
+    const keep: u32 = if (L.window > 0) sliding.slidingTailSpan(L.window, @intCast(s), sliding.SLIDING_TRIM_UNBOUNDED) else 0;
+    try kv.appendRows(c, k, v, keep);
 
     var views: [MAX_BATCH_ROWS]abi.KvView = undefined;
     var dense: [MAX_BATCH_ROWS]DenseKVView = undefined;
@@ -496,40 +496,73 @@ fn attendBatched(_: *const Model, L: *const Layer, c: *Ctx, q: Array, k: Array, 
     var any_packed = false;
     var max_kv: c_int = 0;
     var sum_kv: i64 = 0;
-    const w_c: c_int = @intCast(L.window);
+    const keep_c: c_int = @intCast(keep);
     for (c.caches, 0..) |h, i| {
         views[i] = try kv.view(c, h, c.layer);
         got = i + 1;
         dense[i] = kv.dense(views[i]);
-        packed_reads[i] = views[i].packed_reads and dense[i].has_quant_triple and kvq.kvAttnFusedEligible(&dense[i], s);
-        if (packed_reads[i]) any_packed = true;
         var l = ops.shape(dense[i].k)[2];
-        // A sliding ring holds up to `ring` (4096) rows for rollback slack; trim each slot's view to its newest `window` rows.
-        if (w_c > 0 and l > w_c and !packed_reads[i]) {
-            dense[i].k = try g.sliceAxis(dense[i].k, 2, l - w_c, l);
-            dense[i].v = try g.sliceAxis(dense[i].v, 2, l - w_c, l);
-            l = w_c;
+        const needs_window_trim = keep_c > 0 and l > keep_c;
+        packed_reads[i] = views[i].packed_reads and dense[i].has_quant_triple and !needs_window_trim and !(L.window > 0 and s > 1) and
+            (if (s == 1) kvq.kvAttnFusedEligible(&dense[i], s) else kvq.kvAttnVerifyEligible(&dense[i], s));
+        if (packed_reads[i]) any_packed = true;
+        // A sliding ring holds up to `ring` (4096) rows for rollback slack; trim each slot's view to its newest `keep` rows.
+        if (needs_window_trim and !packed_reads[i]) {
+            dense[i].k = try g.sliceAxis(dense[i].k, 2, l - keep_c, l);
+            dense[i].v = try g.sliceAxis(dense[i].v, 2, l - keep_c, l);
+            l = keep_c;
         }
         lens[i] = l;
         max_kv = @max(max_kv, l);
         sum_kv += l;
     }
 
+    // Shared-prefix Cascade Attention on full layers (L.window == 0, N >= 4, identical prefix_id, P >= 4096):
+    // reads the 32K shared prefix KV ONCE from slot 0 across flattened BQ=32 tiles (BF16 and 8-bit KV).
+    if (L.window == 0 and n >= cascade_attn.MIN_SLOTS) {
+        if (c.cache_ops) |cops| if (cops.prefixInfoOp()) |pinfo| {
+            var shared_id: u64 = 0;
+            var min_p: u32 = std.math.maxInt(u32);
+            var ok = true;
+            for (c.caches, 0..) |h, i| {
+                var pid: u64 = 0;
+                var plen: u32 = 0;
+                pinfo(h, c.layer, &pid, &plen);
+                if (pid == 0 or plen < cascade_attn.MIN_PREFIX) {
+                    ok = false;
+                    break;
+                }
+                if (i == 0) {
+                    shared_id = pid;
+                } else if (pid != shared_id) {
+                    ok = false;
+                    break;
+                }
+                min_p = @min(min_p, plen);
+            }
+            if (ok and min_p >= cascade_attn.MIN_PREFIX) {
+                if (try cascade_attn.attend(g, q, dense[0..n], lens[0..n], min_p, s, scale)) |casc| {
+                    return casc;
+                }
+            }
+        };
+    }
+
     if (any_packed) {
         return g.adopt(try batched_attn.perSlotAttn(g.s, q, dense[0..n], packed_reads[0..n], s, scale));
     }
 
-    // One stacked SDPA dispatch when sliding (capped <= 2048) OR full with <= 4096 and pad waste < 2.0.
+    // Sliding verify (s > 1) MUST run stackedSdpa so every query row gets the sliding lower-bound mask.
     const waste_ok = @as(i64, max_kv) * @as(i64, @intCast(n)) <= 2 * sum_kv;
-    if ((L.window > 0 and waste_ok) or (max_kv <= 4096 and waste_ok)) {
-        return stackedSdpa(g, q, dense[0..n], lens[0..n], max_kv, s, scale);
+    if ((L.window > 0 and (s > 1 or waste_ok)) or (max_kv <= 4096 and waste_ok)) {
+        return stackedSdpa(g, q, dense[0..n], lens[0..n], max_kv, s, L.window, scale);
     }
 
     // Heterogeneous or long (> 4096) full layers: bucket slots into power-of-2 length ranges (pad_waste < 2.0 per bucket).
-    return bucketedSdpa(g, q, dense[0..n], lens[0..n], packed_reads[0..n], s, scale);
+    return bucketedSdpa(g, q, dense[0..n], lens[0..n], packed_reads[0..n], s, L.window, scale);
 }
 
-fn stackedSdpa(parent: *Graph, q: Array, views: []const DenseKVView, lens: []const c_int, max_kv: c_int, seq: c_int, scale: f32) !Array {
+fn stackedSdpa(parent: *Graph, q: Array, views: []const DenseKVView, lens: []const c_int, max_kv: c_int, seq: c_int, window: u32, scale: f32) !Array {
     var sc = parent.scope();
     defer sc.deinit();
     const g = &sc;
@@ -545,7 +578,7 @@ fn stackedSdpa(parent: *Graph, q: Array, views: []const DenseKVView, lens: []con
     if (all_equal) {
         return parent.keep(try g.call(mlx.mlx_fast_scaled_dot_product_attention, .{ q, k_cat, v_cat, scale, "", Array{}, Array{}, false }));
     }
-    const mask = try batchedDecodeMask(g, lens, max_kv, seq, dt);
+    const mask = try batchedDecodeMask(g, lens, max_kv, seq, window, dt);
     return parent.keep(try g.call(mlx.mlx_fast_scaled_dot_product_attention, .{ q, k_cat, v_cat, scale, "array", mask, Array{}, false }));
 }
 
@@ -574,13 +607,23 @@ fn padConcatChunked(g: *Graph, views: []const DenseKVView, lens: []const c_int, 
     return if (n_chunks == 1) chunks[0] else g.concat(chunks[0..n_chunks], 0);
 }
 
-fn batchedDecodeMask(g: *Graph, lens: []const c_int, max_kv: c_int, seq: c_int, dt: mlx.mlx_dtype) !Array {
+fn batchedDecodeMask(g: *Graph, lens: []const c_int, max_kv: c_int, seq: c_int, window: u32, dt: mlx.mlx_dtype) !Array {
     const n: c_int = @intCast(lens.len);
     const pos = try g.reshape(try g.arange(0, @floatFromInt(max_kv), 1, .int32), &.{ 1, 1, 1, max_kv });
     var lim: [MAX_BATCH_ROWS]i32 = undefined;
     for (lens, 0..) |l, i| lim[i] = l - seq + 1;
     const limits = try g.fromSlice(i32, lim[0..lens.len], &.{ n, 1, 1, 1 });
-    const valid = try g.less(pos, limits);
+    const hi = if (seq > 1) blk: {
+        const q_off = try g.reshape(try g.arange(0, @floatFromInt(seq), 1, .int32), &.{ 1, 1, seq, 1 });
+        break :blk try g.add(limits, q_off);
+    } else limits;
+    var valid = try g.less(pos, hi);
+    if (window > 0 and seq > 1) {
+        const w_sc = try g.scalar(@as(f32, @floatFromInt(window)), .int32);
+        const lo = try g.sub(hi, w_sc);
+        const ge_lo = try g.call(mlx.mlx_greater_equal, .{ pos, lo });
+        valid = try g.call(mlx.mlx_logical_and, .{ valid, ge_lo });
+    }
     return g.where(valid, try g.scalar(0, dt), try g.scalar(-std.math.inf(f32), dt));
 }
 
@@ -594,7 +637,7 @@ fn bucketId(len: c_int) usize {
     return 6;
 }
 
-fn bucketedSdpa(parent: *Graph, q: Array, views: []const DenseKVView, lens: []const c_int, packed_reads: []const bool, seq: c_int, scale: f32) !Array {
+fn bucketedSdpa(parent: *Graph, q: Array, views: []const DenseKVView, lens: []const c_int, packed_reads: []const bool, seq: c_int, window: u32, scale: f32) !Array {
     const n = views.len;
     const N_BUCKETS = 7;
     var b_idx: [N_BUCKETS][MAX_BATCH_ROWS]usize = undefined;
@@ -638,7 +681,7 @@ fn bucketedSdpa(parent: *Graph, q: Array, views: []const DenseKVView, lens: []co
         parts[n_parts] = if (bi >= 5 or cnt == 1)
             try g.adopt(try batched_attn.perSlotAttn(g.s, q_sub, b_views[0..cnt], b_packed[0..cnt], seq, scale))
         else
-            try stackedSdpa(g, q_sub, b_views[0..cnt], b_lens[0..cnt], b_max, seq, scale);
+            try stackedSdpa(g, q_sub, b_views[0..cnt], b_lens[0..cnt], b_max, seq, window, scale);
         n_parts += 1;
     }
     const joined = if (n_parts == 1) parts[0] else try g.concat(parts[0..n_parts], 0);

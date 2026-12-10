@@ -79,6 +79,7 @@ pub const MtpRoundState = struct {
     verify_rollback: ?Transformer.VerifyRollback = null,
     verify_ctx: ?*ForwardCtx = null,
     verify_argmax: CommittedArgmax = .{},
+    verify_vhead_ovf: mlx.mlx_array = .{ .ctx = null },
     verify_logits: mlx.mlx_array = .{ .ctx = null },
     new_hidden: mlx.mlx_array = .{ .ctx = null },
     verify_hidden_all: mlx.mlx_array = .{ .ctx = null },
@@ -98,6 +99,7 @@ pub const MtpRoundState = struct {
         if (self.kv_snap) |*snap| snap.deinit();
         _ = mlx.mlx_array_free(self.verify_input);
         self.verify_argmax.deinit();
+        if (self.verify_vhead_ovf.ctx != null) _ = mlx.mlx_array_free(self.verify_vhead_ovf);
         if (self.verify_logits.ctx != null) _ = mlx.mlx_array_free(self.verify_logits);
         if (self.group_logits.ctx != null) _ = mlx.mlx_array_free(self.group_logits);
         self.releasePreparedAccept();
@@ -497,13 +499,22 @@ pub fn mtpRoundVerify(self: *Generator, st: *MtpRoundState) !void {
     defer self.ctx.pipeline_build = 0;
     self.ctx.spec_verify = true;
     defer self.ctx.spec_verify = false;
-    const verify_logits = xfm.forwardWithCaptureAll(&self.ctx, st.verify_input, &new_hidden, &verify_hidden_all) catch |e| {
+    // Multi-stream HC trunks (hc_count > 1) return [1, S, hc*H] in capture_hidden_all, which cannot share out.hidden with skip_lm_head.
+    const use_vhead = self.sampling.temperature <= 0.01 and !self.mtp_serial_accept and
+        xfm.config.hc_count <= 1 and xfm.config.dsv4_hc_mult <= 1 and
+        xfm.vheadEligible(st.verify_len, self.sampling.suppress_mask);
+    if (use_vhead) self.ctx.skip_lm_head = true;
+    var verify_logits = xfm.forwardWithCaptureAll(&self.ctx, st.verify_input, &new_hidden, &verify_hidden_all) catch |e| {
+        self.ctx.skip_lm_head = false;
         self.ctx.ple_defer = false;
         self.ctx.capture_ssm_seq = false;
         xfm.discardDeferredPle(&self.ctx);
         return e;
     };
-    errdefer _ = mlx.mlx_array_free(verify_logits);
+    self.ctx.skip_lm_head = false;
+    errdefer if (verify_logits.ctx != null) {
+        _ = mlx.mlx_array_free(verify_logits);
+    };
     self.ctx.ple_defer = false;
     self.ctx.capture_ssm_seq = false;
     xfm.verifyLaps().ple_sync_ns = 0;
@@ -518,15 +529,35 @@ pub fn mtpRoundVerify(self: *Generator, st: *MtpRoundState) !void {
         ple_lap.stop(&self.mtp_trace, .ple);
         self.mtp_trace.addSub(.ple_sync, xfm.verifyLaps().ple_sync_ns);
     };
-    // Fill the deferred PLE leaf: the one host read of the verify ids, and
-    // the point at which the entry's n-gram history + `spec_ple_tokens`
-    // advance. Must precede BOTH the first eval of anything downstream of
-    // the leaf (Phase 4) and `ssmRollbackFromCapture` (Phase 5). The GPU
-    // arm has no leaf: its history settles from the draft read in the
-    // finish, still before Phase 5, so this round reads no ids here.
     errdefer xfm.discardDeferredPle(&self.ctx);
     if (!Transformer.deferredPleOnGpu(&self.ctx)) try xfm.flushDeferredPle(&self.ctx);
-    st.verify_logits = verify_logits;
+    if (use_vhead) {
+        // verify_logits is the returned [1, verify_len, H] hidden; compute exact lazy bit-plane argmax.
+        const vl = verify_logits;
+        verify_logits = .{ .ctx = null };
+        defer _ = mlx.mlx_array_free(vl);
+        if (try xfm.vhead_bitplane.?.argmaxLazy(verify_hidden_all, self.sampling.suppress_mask, xfm.s)) |vr_val| {
+            var vr = vr_val;
+            errdefer vr.deinit();
+            var ids2d = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(ids2d);
+            try mlx.check(mlx.mlx_reshape(&ids2d, vr.ids, &[_]c_int{ 1, @intCast(st.verify_len) }, 2, xfm.s));
+            _ = mlx.mlx_array_free(vr.ids);
+            vr.ids = .{ .ctx = null };
+            _ = mlx.mlx_array_free(vr.vals);
+            vr.vals = .{ .ctx = null };
+            const ovf = vr.overflow;
+            vr.overflow = .{ .ctx = null };
+            st.verify_argmax = CommittedArgmax.fromExactIds(ids2d);
+            st.verify_vhead_ovf = ovf;
+            st.verify_logits = .{ .ctx = null };
+        } else {
+            return error.VheadUnavailable;
+        }
+    } else {
+        st.verify_logits = verify_logits;
+        verify_logits = .{ .ctx = null };
+    }
     st.new_hidden = new_hidden;
     st.verify_hidden_all = verify_hidden_all;
 }

@@ -42,18 +42,31 @@ pub const SsmLag = struct {
 pub fn drainPipelineForBatch(self: *Generator, allocator: std.mem.Allocator) !?u32 {
     // The batched tick hashes against this slot's history: settle the pipelined step's owed advance first.
     try self.xfm.flushDeferredPle(&self.ctx);
-    try self.resolvePendingToken();
-    if (try self.checkStop()) {
+    const vhead_ovf = try self.resolvePendingTokenCheckingVhead();
+    if (vhead_ovf) {
+        if (self.xfm.vhead_bitplane) |*vh| vh.notePipelinedOverflow();
+        try self.ctx.cache.truncate(self.prompt_tokens + self.completion_tokens, self.xfm.s);
+        self.ctx.moe_seq_offset.* = self.prompt_tokens + self.completion_tokens;
         if (self.has_pending_logits) {
             _ = mlx.mlx_array_free(self.pending_logits);
             self.has_pending_logits = false;
+            self.pending_logits_is_vhead = false;
+        }
+        if (try self.checkStop()) return null;
+        const tok_i32: i32 = @intCast(self.next_token_id);
+        const tok_input = mlx.mlx_array_new_data(&tok_i32, &[_]c_int{ 1, 1 }, 2, .int32);
+        defer _ = mlx.mlx_array_free(tok_input);
+        self.pending_logits = try self.xfm.forwardWith(&self.ctx, tok_input);
+        self.has_pending_logits = true;
+        self.pending_logits_is_vhead = false;
+    } else if (try self.checkStop()) {
+        if (self.has_pending_logits) {
+            _ = mlx.mlx_array_free(self.pending_logits);
+            self.has_pending_logits = false;
+            self.pending_logits_is_vhead = false;
         }
         return null;
     }
-    // Both pipeline shapes (fresh-from-prefill and post-`next()` fast
-    // path) carry pending_logits alongside the in-cache lookahead; a
-    // lookahead without logits would force a re-forward of an in-cache
-    // token, which is the corruption this method exists to prevent.
     if (!self.has_pending_logits) return error.MissingPendingLogits;
 
     const token = self.next_token_id;
@@ -62,14 +75,20 @@ pub fn drainPipelineForBatch(self: *Generator, allocator: std.mem.Allocator) !?u
     self.syncThinkingTemperatureCommitted();
 
     const step_logits = self.pending_logits;
+    const is_vhead = self.pending_logits_is_vhead;
     self.has_pending_logits = false;
-    const lazy = self.sampleLazy(step_logits);
-    _ = mlx.mlx_array_free(step_logits);
-    try mlx.check(mlx.mlx_array_eval(lazy));
-    var val: i32 = 0;
-    try mlx.check(mlx.mlx_array_item_int32(&val, lazy));
-    _ = mlx.mlx_array_free(lazy);
-    self.next_token_id = @intCast(val);
+    self.pending_logits_is_vhead = false;
+    if (is_vhead) {
+        self.next_token_id = try self.samplePendingVheadExact(step_logits);
+    } else {
+        const lazy = self.sampleLazy(step_logits);
+        _ = mlx.mlx_array_free(step_logits);
+        try mlx.check(mlx.mlx_array_eval(lazy));
+        var val: i32 = 0;
+        try mlx.check(mlx.mlx_array_item_int32(&val, lazy));
+        _ = mlx.mlx_array_free(lazy);
+        self.next_token_id = @intCast(val);
+    }
     return token;
 }
 
@@ -107,13 +126,64 @@ pub fn upcomingToken(self: *Generator) !u32 {
 }
 
 pub fn resolvePendingToken(self: *Generator) !void {
-    if (!self.has_pending_token) return;
+    const ovf = try self.resolvePendingTokenCheckingVhead();
+    if (ovf) {
+        try self.ctx.cache.truncate(self.prompt_tokens + self.completion_tokens, self.xfm.s);
+        self.ctx.moe_seq_offset.* = self.prompt_tokens + self.completion_tokens;
+        if (self.has_pending_logits) {
+            _ = mlx.mlx_array_free(self.pending_logits);
+            self.has_pending_logits = false;
+            self.pending_logits_is_vhead = false;
+        }
+    }
+}
+
+/// Resolves `pending_token` and, if it came from `VheadBitplane`, checks its overflow flag.
+/// Returns `true` when overflow triggered (caller must truncate any speculative KV appended for the bad token).
+pub fn resolvePendingTokenCheckingVhead(self: *Generator) !bool {
+    if (!self.has_pending_token) return false;
     try mlx.check(mlx.mlx_array_eval(self.pending_token));
     var val: i32 = 0;
     try mlx.check(mlx.mlx_array_item_int32(&val, self.pending_token));
     _ = mlx.mlx_array_free(self.pending_token);
     self.has_pending_token = false;
+    if (self.has_pending_vhead) {
+        defer {
+            if (self.pending_vhead_ovf.ctx != null) _ = mlx.mlx_array_free(self.pending_vhead_ovf);
+            if (self.pending_vhead_hidden.ctx != null) _ = mlx.mlx_array_free(self.pending_vhead_hidden);
+            self.pending_vhead_ovf = .{};
+            self.pending_vhead_hidden = .{};
+            self.has_pending_vhead = false;
+        }
+        try mlx.check(mlx.mlx_array_eval(self.pending_vhead_ovf));
+        const ovf = mlx.mlx_array_data_uint32(self.pending_vhead_ovf) orelse return error.MlxArrayDataNull;
+        if (ovf[0] != 0) {
+            const exact = try self.xfm.vheadExactFallback(self.pending_vhead_hidden, self.sampling.suppress_mask);
+            self.next_token_id = @intCast(exact);
+            return true;
+        }
+    }
     self.next_token_id = @intCast(val);
+    return false;
+}
+
+/// Evaluates an exact greedy token from a `[1, 1, H]` hidden row via `VheadBitplane` (consuming `step_hidden`).
+pub fn samplePendingVheadExact(self: *Generator, step_hidden: mlx.mlx_array) !u32 {
+    defer _ = mlx.mlx_array_free(step_hidden);
+    if (try self.xfm.vhead_bitplane.?.argmaxLazy(step_hidden, self.sampling.suppress_mask, self.xfm.s)) |vr_val| {
+        var vr = vr_val;
+        defer vr.deinit();
+        const ev = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ vr.ids, vr.overflow }, 2);
+        defer _ = mlx.mlx_vector_array_free(ev);
+        try mlx.check(mlx.mlx_eval(ev));
+        const ovf = mlx.mlx_array_data_uint32(vr.overflow) orelse return error.MlxArrayDataNull;
+        if (ovf[0] == 0) {
+            const ids = mlx.mlx_array_data_int32(vr.ids) orelse return error.MlxArrayDataNull;
+            return @intCast(ids[0]);
+        }
+    }
+    const exact = try self.xfm.vheadExactFallback(step_hidden, self.sampling.suppress_mask);
+    return @intCast(exact);
 }
 
 pub const DrainResult = union(enum) {
@@ -143,15 +213,44 @@ pub fn drainPipelineForSpec(self: *Generator, allocator: std.mem.Allocator) !Dra
         // pipelined state machine; bail rather than risk the invariant.
         return .stay_disabled;
     }
-    try self.resolvePendingToken();
-    if (try self.checkStop()) return .stopped;
+    const vhead_ovf = try self.resolvePendingTokenCheckingVhead();
+    if (vhead_ovf) {
+        if (self.xfm.vhead_bitplane) |*vh| vh.notePipelinedOverflow();
+        try self.ctx.cache.truncate(self.prompt_tokens + self.completion_tokens, self.xfm.s);
+        self.ctx.moe_seq_offset.* = self.prompt_tokens + self.completion_tokens;
+        if (self.has_pending_logits) {
+            _ = mlx.mlx_array_free(self.pending_logits);
+            self.has_pending_logits = false;
+            self.pending_logits_is_vhead = false;
+        }
+        if (try self.checkStop()) return .stopped;
+        const tok_i32: i32 = @intCast(self.next_token_id);
+        const tok_input = mlx.mlx_array_new_data(&tok_i32, &[_]c_int{ 1, 1 }, 2, .int32);
+        defer _ = mlx.mlx_array_free(tok_input);
+        self.pending_logits = try self.xfm.forwardWith(&self.ctx, tok_input);
+        self.has_pending_logits = true;
+        self.pending_logits_is_vhead = false;
+    } else if (try self.checkStop()) {
+        if (self.has_pending_logits) {
+            _ = mlx.mlx_array_free(self.pending_logits);
+            self.has_pending_logits = false;
+            self.pending_logits_is_vhead = false;
+        }
+        return .stopped;
+    }
     const token = self.next_token_id;
     self.advanceStep(1);
     try self.generated_ids.append(allocator, token);
     self.syncThinkingTemperatureCommitted();
 
     const step_logits = self.pending_logits;
+    const is_vhead = self.pending_logits_is_vhead;
     self.has_pending_logits = false;
+    self.pending_logits_is_vhead = false;
+    if (is_vhead) {
+        self.next_token_id = try self.samplePendingVheadExact(step_logits);
+        return .{ .drained = token };
+    }
     // With the latch these checks return instead of ending the process, so the handle needs an owner.
     const val: i32 = blk: {
         const lazy = self.sampleLazy(step_logits);
@@ -188,15 +287,31 @@ pub fn commitForcedTokens(self: *Generator, allocator: std.mem.Allocator, forced
     defer input.deinit(allocator);
 
     if (self.has_pending_token or self.has_pending_logits) {
-        // Pipelined or shim-seeded: `next_token_id` is in the cache, unpublished.
-        try self.resolvePendingToken();
-        if (try self.checkStop()) return .{ .emitted = try emitted.toOwnedSlice(allocator), .stopped = true };
-        try self.generated_ids.append(allocator, self.next_token_id);
-        try emitted.append(allocator, self.next_token_id);
-        self.advanceStep(1);
-        if (self.has_pending_logits) {
-            _ = mlx.mlx_array_free(self.pending_logits);
-            self.has_pending_logits = false;
+        // Pipelined or shim-seeded: `next_token_id` is in the cache, unpublished (unless vhead overflow rolled it back).
+        const vhead_ovf = try self.resolvePendingTokenCheckingVhead();
+        if (vhead_ovf) {
+            try self.ctx.cache.truncate(self.prompt_tokens + self.completion_tokens, self.xfm.s);
+            self.ctx.moe_seq_offset.* = self.prompt_tokens + self.completion_tokens;
+            if (self.has_pending_logits) {
+                _ = mlx.mlx_array_free(self.pending_logits);
+                self.has_pending_logits = false;
+                self.pending_logits_is_vhead = false;
+            }
+            if (try self.checkStop()) return .{ .emitted = try emitted.toOwnedSlice(allocator), .stopped = true };
+            try input.append(allocator, self.next_token_id);
+            try self.generated_ids.append(allocator, self.next_token_id);
+            try emitted.append(allocator, self.next_token_id);
+            self.advanceStep(1);
+        } else {
+            if (try self.checkStop()) return .{ .emitted = try emitted.toOwnedSlice(allocator), .stopped = true };
+            try self.generated_ids.append(allocator, self.next_token_id);
+            try emitted.append(allocator, self.next_token_id);
+            self.advanceStep(1);
+            if (self.has_pending_logits) {
+                _ = mlx.mlx_array_free(self.pending_logits);
+                self.has_pending_logits = false;
+                self.pending_logits_is_vhead = false;
+            }
         }
     } else {
         // Spec exit: `next_token_id` is decided but not in the cache.

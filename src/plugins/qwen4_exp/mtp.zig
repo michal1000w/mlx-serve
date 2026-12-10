@@ -3,6 +3,10 @@
 
 const std = @import("std");
 const mtp_mod = @import("../../sdk/spec/mtp/mtp.zig");
+const draft_vocab_mod = @import("../../sdk/spec/draft_vocab.zig");
+const moe_affine4 = @import("../../sdk/blocks/moe/moe_affine4.zig");
+const device_mod = @import("../../mlx/device.zig");
+const params_mod = @import("../../sdk/quant/params.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const mrope = @import("../../sdk/vision/mrope.zig");
 const outside_quant = @import("../../sdk/quant/outside.zig");
@@ -1341,9 +1345,19 @@ pub fn qwen4DraftRerankReady(self: *Trunk) bool {
 /// failure falls through to the full trunk-head readout, which is exactly
 /// what this path replaced.
 pub fn qwen4DraftSelect(self: *Trunk, x: mlx.mlx_array, suppress_mask: ?mlx.mlx_array) !mlx.mlx_array {
+    return self.qwen4DraftSelectWithRing(x, suppress_mask, null);
+}
+
+pub fn qwen4DraftSelectWithRing(self: *Trunk, x: mlx.mlx_array, suppress_mask: ?mlx.mlx_array, ring: ?*draft_vocab_mod.DraftCtxRing) !mlx.mlx_array {
     const m = &(self.qwen4_mtp orelse return error.NoMtpHead);
-    if (try mtp_mod.rerankSelect(self.s, self, &m.rerank, &m.rerank_logged, x, suppress_mask)) |tok| return tok;
+    if (try mtp_mod.rerankSelectWithRing(self.s, self, &m.rerank, &m.rerank_logged, x, suppress_mask, ring)) |tok| return tok;
     return mtp_mod.fullReadoutArgmax(self.s, self, x, suppress_mask);
+}
+
+pub fn qwen4DraftVocab(self: *const Trunk) ?*const draft_vocab_mod.DraftVocabHead {
+    const m = &(self.qwen4_mtp orelse return null);
+    const rc = &(m.rerank orelse return null);
+    return if (rc.draft_vocab) |*dv| dv else null;
 }
 
 /// The exact re-scored top-32 shortlist for a SAMPLED draft. Null = the

@@ -20,6 +20,7 @@ const pld_index = @import("../../../sdk/spec/pld_index.zig");
 const mtp_lookup = @import("../spec/mtp_lookup.zig");
 const drafter_mod = @import("../../../plugins/gemma4/assistant_drafter.zig");
 const mtp_mod = @import("../../../sdk/spec/mtp/mtp.zig");
+const draft_vocab_mod = @import("../../../sdk/spec/draft_vocab.zig");
 const mtp_acceptance = @import("../../../sdk/spec/mtp_acceptance.zig");
 const round_cost = @import("../spec/round_cost.zig");
 const dflash_policy = @import("../spec/dflash/policy.zig");
@@ -113,9 +114,15 @@ pub const Generator = struct {
     // Async pipeline state: pre-computed forward pass logits for next decode step
     pending_logits: mlx.mlx_array = .{},
     has_pending_logits: bool = false,
+    /// True when `pending_logits` holds a `[1, 1, H]` final-normed hidden row for `VheadBitplane`.
+    pending_logits_is_vhead: bool = false,
     // Deferred token: lazy array from async pipeline, eval'd at start of next iteration
     pending_token: mlx.mlx_array = .{},
     has_pending_token: bool = false,
+    /// Lazy `[1]` u32 overflow flag + `[1, 1, H]` hidden row belonging to `pending_token` when produced by `VheadBitplane`.
+    pending_vhead_ovf: mlx.mlx_array = .{},
+    pending_vhead_hidden: mlx.mlx_array = .{},
+    has_pending_vhead: bool = false,
 
     // ── Spec-decode shared state (PLD + drafter) ──
     // Post-final-norm hidden state at the last produced token's position.
@@ -222,6 +229,8 @@ pub const Generator = struct {
     // the trunk's capture_layers hiddens, freed in `deinit`.
     dflash: ?*DflashModel = null,
     dflash_ctx: ?dflash_mod.DflashCtx = null,
+    /// Per-request dynamic context ring for solo greedy MTP 41K draft-vocab subsetting.
+    mtp_ctx_ring: draft_vocab_mod.DraftCtxRing = .{},
     /// Effective block size (assistant config, clamped by --draft-block-size).
     /// Drafts per round = dflash_block_size - 1.
     dflash_block_size: u32 = 0,
@@ -659,10 +668,18 @@ pub const Generator = struct {
         if (self.has_pending_logits) {
             _ = mlx.mlx_array_free(self.pending_logits);
             self.has_pending_logits = false;
+            self.pending_logits_is_vhead = false;
         }
         if (self.has_pending_token) {
             _ = mlx.mlx_array_free(self.pending_token);
             self.has_pending_token = false;
+        }
+        if (self.has_pending_vhead) {
+            if (self.pending_vhead_ovf.ctx != null) _ = mlx.mlx_array_free(self.pending_vhead_ovf);
+            if (self.pending_vhead_hidden.ctx != null) _ = mlx.mlx_array_free(self.pending_vhead_hidden);
+            self.pending_vhead_ovf = .{};
+            self.pending_vhead_hidden = .{};
+            self.has_pending_vhead = false;
         }
         self.clearDsv41DraftAhead();
         if (self.has_last_hidden) {
@@ -702,6 +719,7 @@ pub const Generator = struct {
             dc.deinit();
             self.dflash_ctx = null;
         }
+        self.mtp_ctx_ring.deinit();
         for (self.dflash_pending.items) |a| _ = mlx.mlx_array_free(a);
         self.dflash_pending.deinit(allocator);
         self.dflash_pending = .empty;
@@ -776,6 +794,8 @@ pub const Generator = struct {
     pub const sampleLazy = @import("pipeline.zig").sampleLazy;
     pub const upcomingToken = @import("pipeline.zig").upcomingToken;
     pub const resolvePendingToken = @import("pipeline.zig").resolvePendingToken;
+    pub const resolvePendingTokenCheckingVhead = @import("pipeline.zig").resolvePendingTokenCheckingVhead;
+    pub const samplePendingVheadExact = @import("pipeline.zig").samplePendingVheadExact;
     const DrainResult = @import("pipeline.zig").DrainResult;
     pub const drainPipelineForSpec = @import("pipeline.zig").drainPipelineForSpec;
     pub const ForcedCommit = @import("pipeline.zig").ForcedCommit;

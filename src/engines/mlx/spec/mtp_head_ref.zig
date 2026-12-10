@@ -8,6 +8,7 @@ const mlx = @import("../../../mlx/ffi.zig");
 const transformer_mod = @import("../transformer.zig");
 const mtp_lookup = @import("mtp_lookup.zig");
 const mtp_mod = @import("../../../sdk/spec/mtp/mtp.zig");
+const draft_vocab_mod = @import("../../../sdk/spec/draft_vocab.zig");
 const plugin_head = @import("../plugin/head.zig");
 const Transformer = transformer_mod.Transformer;
 const KVCache = transformer_mod.KVCache;
@@ -183,10 +184,27 @@ pub const MtpHeadRef = union(enum) {
         x: mlx.mlx_array,
         suppress_mask: ?mlx.mlx_array,
     ) !mlx.mlx_array {
+        return self.draftSelectWithRing(target, x, suppress_mask, null);
+    }
+
+    pub fn draftSelectWithRing(
+        self: MtpHeadRef,
+        target: *Transformer,
+        x: mlx.mlx_array,
+        suppress_mask: ?mlx.mlx_array,
+        ring: ?*draft_vocab_mod.DraftCtxRing,
+    ) !mlx.mlx_array {
         return switch (self) {
             .qwen => |h| h.draftSelect(target, x, suppress_mask),
-            .qwen4 => |t| modules.call("qwen4_draft_select", .{ t, x, suppress_mask }),
+            .qwen4 => |t| modules.call("qwen4_draft_select_ring", .{ t, x, suppress_mask, ring }),
             .plugin => |h| h.draftSelect(target, x, suppress_mask),
+        };
+    }
+
+    pub fn draftVocab(self: MtpHeadRef) ?*const draft_vocab_mod.DraftVocabHead {
+        return switch (self) {
+            .qwen4 => |t| modules.call("qwen4_draft_vocab", .{t}),
+            .qwen, .plugin => null,
         };
     }
 

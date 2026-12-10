@@ -668,4 +668,130 @@ test "muse_spark: Caps.prefill_rows joined prefill matches solo prefills across 
     }
 }
 
+test "muse_spark batched verify: rows=4 + sliding window + capture_layers matches solo across dense BF16 and 8-bit KV" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or mlx.cudaAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    var pack = try loadMixedPack(a, s, true);
+    defer pack.close();
+
+    const N: usize = 3;
+    const W: usize = 4;
+    const V: usize = 128;
+    const H: usize = 256;
+    const cap_ids = [_]u32{ 0, 1 };
+
+    // Test both dense BF16 and 8-bit affine KV (g64 matches head_dim=64).
+    const kv_cfgs = [_]@import("../../sdk/blocks/attention/kv_quant.zig").KVQuantConfig{
+        @import("../../sdk/blocks/attention/kv_quant.zig").KVQuantConfig.dense,
+        .{ .scheme = .affine, .bits = 8, .group_size = 64 },
+    };
+    for (kv_cfgs) |kcfg| {
+        var solo_c: [N]KVCache = undefined;
+        var batch_c: [N]KVCache = undefined;
+        var inited: usize = 0;
+        defer for (0..inited) |i| {
+            solo_c[i].deinit();
+            batch_c[i].deinit();
+        };
+        for (0..N) |i| {
+            solo_c[i] = try KVCache.initWithConfig(a, 2, kcfg);
+            errdefer solo_c[i].deinit();
+            batch_c[i] = try KVCache.initWithConfig(a, 2, kcfg);
+            inited = i + 1;
+        }
+
+        // Heterogeneous prompt lengths crossing sliding window=4 (lengths 3, 7, 10).
+        const prompts = [_][]const u32{
+            &.{ 5, 11, 17 },
+            &.{ 1, 2, 3, 4, 5, 6, 7 },
+            &.{ 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 },
+        };
+        const verify_rows = [_][W]u32{
+            .{ 13, 19, 23, 29 },
+            .{ 8, 12, 16, 20 },
+            .{ 3, 9, 15, 21 },
+        };
+
+        var solo_logits: [N][]f32 = undefined;
+        var solo_caps: [N][2][]f32 = undefined;
+        var got_s: usize = 0;
+        defer for (0..got_s) |i| {
+            a.free(solo_logits[i]);
+            a.free(solo_caps[i][0]);
+            a.free(solo_caps[i][1]);
+        };
+
+        var positions: [N]u32 = undefined;
+        var flat_toks: [N * W]u32 = undefined;
+        for (0..N) |i| {
+            const p1 = try forwardStep(&pack, &solo_c[i], .prefill, prompts[i], 0, .last_row, &.{}, &.{});
+            _ = mlx.mlx_array_free(.{ .ctx = p1.logits.ctx });
+            const p2 = try forwardStep(&pack, &batch_c[i], .prefill, prompts[i], 0, .last_row, &.{}, &.{});
+            _ = mlx.mlx_array_free(.{ .ctx = p2.logits.ctx });
+            positions[i] = @intCast(prompts[i].len);
+            @memcpy(flat_toks[i * W .. (i + 1) * W], &verify_rows[i]);
+
+            var scaps: [2]abi.Array = @splat(.{});
+            const sv = try forwardStep(&pack, &solo_c[i], .verify, &verify_rows[i], positions[i], .all_rows, &cap_ids, &scaps);
+            defer _ = mlx.mlx_array_free(.{ .ctx = sv.logits.ctx });
+            defer for (scaps) |cx| {
+                if (cx.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = cx.ctx });
+            };
+            solo_logits[i] = try readF32Slice(a, .{ .ctx = sv.logits.ctx }, s);
+            solo_caps[i][0] = try readF32Slice(a, .{ .ctx = scaps[0].ctx }, s);
+            solo_caps[i][1] = try readF32Slice(a, .{ .ctx = scaps[1].ctx }, s);
+            got_s = i + 1;
+        }
+
+        var slots_arr: [N]cache_ops_mod.Slot = undefined;
+        var handles: [N]abi.Handle = undefined;
+        for (0..N) |i| {
+            slots_arr[i] = .{ .kv = &batch_c[i], .ssm = &.{}, .packed_reads = kcfg.scheme != .off };
+            handles[i] = slots_arr[i].handle();
+        }
+        var bcaps: [2]abi.Array = @splat(.{});
+        var b_out: abi.ForwardOut = .{ .captured = &bcaps };
+        const v = plugin.table.forward(pack.model, &.{
+            .mode = .batched_rows,
+            .logits = .all_rows,
+            .want_hidden = true,
+            .rows = W,
+            .tokens = .of(&flat_toks),
+            .positions = .of(&positions),
+            .caches = .of(&handles),
+            .capture_layers = .of(&cap_ids),
+            .cache_ops = &cache_ops_mod.ops,
+        }, &b_out);
+        try testing.expect(v.isOk());
+        defer _ = mlx.mlx_array_free(.{ .ctx = b_out.logits.ctx });
+        defer _ = mlx.mlx_array_free(.{ .ctx = b_out.hidden.ctx });
+        defer for (bcaps) |cx| {
+            if (cx.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = cx.ctx });
+        };
+
+        const bl = try readF32Slice(a, .{ .ctx = b_out.logits.ctx }, s);
+        defer a.free(bl);
+        const bc0 = try readF32Slice(a, .{ .ctx = bcaps[0].ctx }, s);
+        defer a.free(bc0);
+        const bc1 = try readF32Slice(a, .{ .ctx = bcaps[1].ctx }, s);
+        defer a.free(bc1);
+
+        for (0..N) |i| {
+            var max_ldiff: f32 = 0;
+            for (0..W * V) |j| max_ldiff = @max(max_ldiff, @abs(bl[i * W * V + j] - solo_logits[i][j]));
+            try testing.expect(max_ldiff < 5e-2);
+
+            var max_c0: f32 = 0;
+            var max_c1: f32 = 0;
+            for (0..W * H) |j| {
+                max_c0 = @max(max_c0, @abs(bc0[i * W * H + j] - solo_caps[i][0][j]));
+                max_c1 = @max(max_c1, @abs(bc1[i * W * H + j] - solo_caps[i][1][j]));
+            }
+            try testing.expect(max_c0 < 5e-2);
+            try testing.expect(max_c1 < 5e-2);
+        }
+    }
+}
+
 

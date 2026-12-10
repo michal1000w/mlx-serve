@@ -952,14 +952,21 @@ pub const CacheOps = extern struct {
     /// A whole-prompt prefill's checkpoint: the named layers' states after `pos` tokens, `pos` the next position of
     /// `Forward.ssm_checkpoints`. The engine files its own copies; a layer not named keeps none. Null = not served.
     checkpoint: ?*const fn (cache: Handle, pos: u64, states: Span(LayerState)) callconv(.c) Verdict = null,
+    /// Shared-prefix identity and length (`out_id = 0` when unshared or invalidated).
+    prefix_info: ?*const fn (cache: Handle, layer: u32, out_id: *u64, out_len: *u32) callconv(.c) void = null,
 
     pub fn sdkSlots(self: *const CacheOps) bool {
-        return self.size >= @sizeOf(CacheOps) and self.sdk_slots;
+        return self.size >= @offsetOf(CacheOps, "sdk_slots") + @sizeOf(bool) and self.sdk_slots;
     }
 
     /// `checkpoint`, or null from a host whose table ends before it.
     pub fn checkpointOp(self: *const CacheOps) @FieldType(CacheOps, "checkpoint") {
         return if (self.size >= @offsetOf(CacheOps, "checkpoint") + @sizeOf(@FieldType(CacheOps, "checkpoint"))) self.checkpoint else null;
+    }
+
+    /// `prefix_info`, or null from a host whose table ends before it.
+    pub fn prefixInfoOp(self: *const CacheOps) @FieldType(CacheOps, "prefix_info") {
+        return if (self.size >= @offsetOf(CacheOps, "prefix_info") + @sizeOf(@FieldType(CacheOps, "prefix_info"))) self.prefix_info else null;
     }
 };
 

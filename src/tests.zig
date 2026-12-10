@@ -21,6 +21,7 @@ export fn msv_test_process_init() void {
 
 test {
     _ = @import("engines/mlx/spec/recall.zig");
+    _ = @import("engines/mlx/spec/dflash_group.zig");
     _ = @import("test_process.zig");
     _ = @import("sdk/blocks/hc/hc_cuda_test.zig");
     _ = @import("plugins/stable_audio3/plugin.zig");
@@ -33,6 +34,7 @@ test {
     _ = @import("sdk/quant/gguf/claim_test.zig");
     _ = @import("sdk/vision/qwen_vision_test.zig");
     _ = @import("sdk/blocks/attention/batched_test.zig");
+    _ = @import("sdk/blocks/attention/cascade_prefix.zig");
     _ = @import("sdk/blocks/attention/kv_quant_attn_test.zig");
     _ = @import("sdk/blocks/attention/sdpa_test.zig");
     _ = @import("sdk/blocks/gdn/decode_fused_test.zig");
@@ -42,6 +44,7 @@ test {
     _ = @import("sdk/blocks/linear/qmv_rows_test.zig");
     _ = @import("sdk/blocks/linear/verify_projection_test.zig");
     _ = @import("sdk/blocks/linear/verify_qmm_test.zig");
+    _ = @import("sdk/blocks/linear/vhead_bitplane.zig");
     _ = @import("sdk/blocks/mlp/activations.zig");
     _ = @import("sdk/blocks/mlp/fused_activations_test.zig");
     _ = @import("sdk/blocks/moe/decode_test.zig");
@@ -162,6 +165,7 @@ test {
     _ = @import("sdk/util/startup_work.zig");
     _ = @import("sdk/request/request.zig");
     _ = @import("sdk/spec/dflash_contract.zig");
+    _ = @import("sdk/spec/draft_vocab.zig");
     _ = @import("host/engines/prompt.zig");
     _ = @import("engines/mlx/runtime/engine_load.zig");
     _ = @import("host/chat/format_corpus_test.zig");
