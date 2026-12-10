@@ -183,6 +183,9 @@ test {
 /// {needed, available} of the same cold bill, for the sibling ledger.
 pub var prefill_admission_numbers: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, bool) [2]u64 = null;
 
+/// Per-slot un-materialized decode state billed to the sibling ledger once prefill scratch is gone.
+pub var prefill_admission_decode_bytes: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, bool) u64 = null;
+
 pub var prefill_admission_fits: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, u64, u64, bool, bool) bool = null;
 
 /// The prefill width this request should run at, chosen against live post-eviction memory

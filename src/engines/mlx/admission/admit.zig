@@ -17,6 +17,7 @@ const explicitPrefillChunk = @import("prefill_chunk.zig").explicitPrefillChunk;
 const qsaScoreFusedOffGuard = @import("bills_test.zig").qsaScoreFusedOffGuard;
 const WarmPrefix = @import("bills.zig").WarmPrefix;
 const prefillNeededAtChunk = @import("prefill_chunk.zig").prefillNeededAtChunk;
+const prefillDecodePromiseBytes = @import("prefill_chunk.zig").prefillDecodePromiseBytes;
 const perRequestPrefillChunkEnabled = @import("prefill_chunk.zig").perRequestPrefillChunkEnabled;
 const chooseRequestPrefillChunk = @import("prefill_chunk.zig").chooseRequestPrefillChunk;
 const requestPrefillChunkNow = @import("prefill_chunk.zig").requestPrefillChunkNow;
@@ -205,6 +206,7 @@ pub fn logPrefillRefusal(config: *const model_mod.ModelConfig, prompt_len: usize
 pub fn installSchedulerHooks(on: bool) void {
     scheduler_mod.prefill_admission_fits = if (on) &prefillFitsNow else null;
     scheduler_mod.prefill_admission_numbers = if (on) &prefillBillNumbersNow else null;
+    scheduler_mod.prefill_admission_decode_bytes = if (on) &prefillDecodePromiseBytes else null;
     scheduler_mod.prefill_request_chunk = if (on) &requestPrefillChunkNow else null;
     // The published budget is per model; retire it whenever the scheduler drops the cache.
     scheduler_mod.hot_cache_budget_invalidate = if (on) &clearResolvedPrefixCacheMem else null;

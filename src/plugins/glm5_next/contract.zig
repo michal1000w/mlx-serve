@@ -787,6 +787,93 @@ const SparseLatentDecode = struct {
     }
 };
 
+// ── indexer_simd: portable simdgroup_matrix prefill indexer scoring ──
+
+const IndexerSimd = struct {
+    pub const Params = struct { heads: usize = IH, before: usize = 8, dt: mlx.mlx_dtype = .bfloat16 };
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.n == 0 or s.k != DH or p.heads == 0) return null;
+        var g = metal.Geometry{ .grid = .{ ci(((s.n + 31) / 32) * 128), ci((s.rows + 31) / 32), 1 }, .tg = .{ 128, 1, 1 } };
+        g.out(&.{ 1, ci(s.rows), ci(s.n) }, .float32);
+        g.dtype("T", p.dt);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const S = k.shape.rows;
+        const P = k.shape.n;
+        const H = k.p.heads;
+        const q = try k.add(k.p.dt, &.{ 1, S, H, DH });
+        const pk = try k.add(k.p.dt, &.{ 1, P, DH });
+        const w = try k.add(.float32, &.{ 1, S, H });
+        const params = try k.add(.int32, &.{6});
+        kit.uniform(rng, q, -2.0, 2.0);
+        kit.uniform(rng, pk, -2.0, 2.0);
+        kit.uniform(rng, w, -0.5, 0.5);
+        params[0] = @floatFromInt(S);
+        params[1] = @floatFromInt(P);
+        params[2] = @floatFromInt(k.p.before);
+        params[3] = @floatFromInt(P);
+        params[4] = KPOOL;
+        params[5] = @floatFromInt(H);
+        if (f == .nonfinite) kit.plantRows(q, S * H, DH);
+        if (f == .stress) {
+            @memset(w, 1);
+            @memset(q, 0);
+            const xs = try k.scratch().alloc(f64, DH);
+            defer k.scratch().free(xs);
+            try d41c.stressDot(rng, xs, pk, P, DH, 256, 256, k.scratch());
+            for (pk) |*v| v.* = -v.*;
+            for (0..S) |s| @memcpy(q[s * H * DH ..][0..DH], xs);
+        }
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * s.n;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        const S = k.shape.rows;
+        const P = k.shape.n;
+        const H = k.p.heads;
+        const q = k.in(0);
+        const pk = k.in(1);
+        const w = k.in(2);
+        const before: usize = @intFromFloat(k.in(3)[2]);
+        const flt_max: f64 = @floatCast(std.math.floatMax(f32));
+        const t = try k.scratch().alloc(f64, DH);
+        defer k.scratch().free(t);
+        const hterms = try k.scratch().alloc(f64, H);
+        defer k.scratch().free(hterms);
+        for (0..S) |s| for (0..P) |p| {
+            const idx = s * P + p;
+            if ((p + 1) * KPOOL - 1 > before + s) {
+                out[idx] = -flt_max;
+                mag[idx] = 0;
+                continue;
+            }
+            var acc_m: f64 = 0;
+            for (0..H) |h| {
+                const qr = q[(s * H + h) * DH ..][0..DH];
+                const kr = pk[p * DH ..][0..DH];
+                var dm: f64 = 0;
+                for (0..DH) |d| {
+                    t[d] = qr[d] * kr[d];
+                    dm += @abs(t[d]);
+                }
+                const dot = sum.of(t);
+                const wh = w[s * H + h];
+                const rv = if (std.math.isNan(dot)) nan else @max(dot, 0.0);
+                hterms[h] = rv * wh;
+                acc_m += @abs(wh) * (dm + @abs(dot));
+            }
+            out[idx] = sum.of(hterms);
+            mag[idx] = acc_m;
+        };
+    }
+};
+
 // ── launches & registration ──
 
 const collapse_norm_l = metal.Launch{
@@ -854,6 +941,17 @@ const sparse_latent_decode_l = metal.Launch{
     .tg_bytes = 16 * (R + 8) * 2 + 16 * 4 + 2 * 16 * 16 * 4 + 16 * 16 * 2 + 2 * 16 * 4,
     .m1 = 512,
     .m2 = 512,
+};
+
+const indexer_simd_l = metal.Launch{
+    .name = "msv_glm5_indexer_simd",
+    .inputs = &.{ "q", "k", "w", "params" },
+    .outputs = &.{"out"},
+    .source = glm5.INDEXER_SIMD_SOURCE,
+    .contiguous = true,
+    .tg_bytes = 32 * (DH + 8) * 2 * 2 + 32 * 4,
+    .m1 = 1024,
+    .m2 = 1024,
 };
 
 pub fn register(set: *kc.Set) !void {
@@ -948,6 +1046,22 @@ pub fn register(set: *kc.Set) !void {
         .out = .f16,
         .nan = attn_nan,
         .served = &.{.{ .rows = 2, .n = 16, .k = 67 }},
+    });
+    try kit.add(set, IndexerSimd, &indexer_simd_l, .{}, .{
+        .name = "glm5 indexer_simd (portable simdgroup_matrix prefill indexer)",
+        .accum = .f32,
+        .depth = depthIdx,
+        .out = .f32,
+        .tiles = .{ .{ .size = 32 }, .{ .size = 32 }, .{} },
+        .served = &.{ .{ .rows = 12, .n = 48, .k = DH }, .{ .rows = 35, .n = 67, .k = DH } },
+    });
+    try kit.add(set, IndexerSimd, &indexer_simd_l, .{ .dt = .float16 }, .{
+        .name = "glm5 indexer_simd f16 (portable simdgroup_matrix prefill indexer)",
+        .accum = .f32,
+        .depth = depthIdx,
+        .out = .f32,
+        .tiles = .{ .{ .size = 32 }, .{ .size = 32 }, .{} },
+        .served = &.{.{ .rows = 12, .n = 48, .k = DH }},
     });
 }
 
@@ -1132,6 +1246,18 @@ test "kernel contract glm5: declared launches match their shipped wrappers, byte
         const got = try glm5.sparseLatentDecodeSlots(s, q_abs, qi, w_raw, &ks, &ics, &pos, ix, 0.05);
         defer _ = mlx.mlx_array_free(got);
         try std.testing.expectEqualSlices(u8, try rig.bytesOf(&.{got}), ours);
+    }
+    // 4. indexer_simd
+    {
+        var c = kit.Case(IndexerSimd).init(a, &indexer_simd_l, .{});
+        defer c.deinit();
+        try std.testing.expect(try c.prepare(.{ .rows = 12, .n = 48, .k = DH }, .random, 11));
+        try c.run();
+        const ours = try a.dupe(u8, c.outBytes());
+        defer a.free(ours);
+        const got = (try glm5.indexerScoresSimd(s, c.args[0], c.args[2], c.args[1], 8, KPOOL)).?;
+        defer _ = mlx.mlx_array_free(got);
+        try std.testing.expectEqualSlices(u8, try c.rig.bytesOf(&.{got}), ours);
     }
 }
 

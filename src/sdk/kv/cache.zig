@@ -765,7 +765,16 @@ pub const KVCache = struct {
         try buildSliceView(s, &entry.key_view, entry.keys, total, view_start);
         try buildSliceView(s, &entry.value_view, entry.values, total, view_start);
 
-        return .{ .k = entry.key_view, .v = entry.value_view, .owned = false };
+        return .{ .k = entry.key_view, .v = entry.value_view, .owned = false, .kv_cap = denseKvCap(entry, view_start) };
+    }
+
+    fn denseKvCap(entry: *const KVCacheEntry, view_start: c_int) c_int {
+        if (!entry.initialized or entry.window != 0 or entry.base != 0 or view_start != 0) return 0;
+        if (entry.keys.ctx == null or entry.values.ctx == null or entry.key_view.ctx == null) return 0;
+        if (mlx.getShape(entry.key_view)[2] != @as(c_int, @intCast(entry.offset - entry.base))) return 0;
+        const kc = bufferCapacity(entry.keys);
+        const vc = bufferCapacity(entry.values);
+        return if (kc > 0 and kc == vc) @intCast(kc) else 0;
     }
 
     /// Read-side accessor: return a dense `[B,H,T,D]` K/V pair for the layer.
@@ -777,7 +786,7 @@ pub const KVCache = struct {
         const entry = &self.entries[layer];
         if (entry.initialized and entry.key_view.ctx == null) try self.rebuildViews(entry, s);
         switch (self.config.scheme) {
-            .off => return .{ .k = entry.key_view, .v = entry.value_view, .owned = false },
+            .off => return .{ .k = entry.key_view, .v = entry.value_view, .owned = false, .kv_cap = denseKvCap(entry, 0) },
             .affine => {
                 if (!entry.initialized) {
                     return .{ .k = entry.key_view, .v = entry.value_view, .owned = false };

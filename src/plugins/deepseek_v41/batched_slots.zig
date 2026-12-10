@@ -8,6 +8,8 @@ const mlx = @import("../../mlx/ffi.zig");
 const testing = std.testing;
 
 pub const IDX_SLOTS_SOURCE = kernelSource("plugins/deepseek_v41/kernels/idx_score_slots.metal");
+pub const IDX_TILE_SLOTS_SOURCE = kernelSource("plugins/deepseek_v41/kernels/idx_tile_slots.metal");
+pub const IDX_TILE_KT: usize = 64;
 pub const ATTN_SLOTS_HEADER = kernelSource("plugins/deepseek_v41/kernels/attn_dec_slots_header.metal");
 pub const ATTN_SLOTS_SOURCE = kernelSource("plugins/deepseek_v41/kernels/attn_dec_slots.metal");
 pub const ATTN_SLOTS_COMP_SOURCE = kernelSource("plugins/deepseek_v41/kernels/attn_dec_slots_comp.metal");
@@ -35,6 +37,7 @@ pub const ATTN_COMP_INS = [_][*:0]const u8{
 };
 
 var idx_slots_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var idx_tile_slots_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var attn_win_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var attn_comp_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
@@ -50,7 +53,27 @@ fn compile(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, ins: []const 
     return v;
 }
 
-/// Scores a chunk of up to `IDX_SLOTS_MAX` slots' index keys against `q` [N, IH, IHD] f32 and `w` [N, IH].
+/// Whether `(ih, ihd)` satisfies the tiled simdgroup_matrix multi-slot indexer's geometry and TG memory limits.
+pub fn idxTileDimsOk(ih_in: c_int, ihd_in: c_int) bool {
+    if (ih_in <= 0 or ihd_in <= 0) return false;
+    const ih: usize = @intCast(ih_in);
+    const ihd: usize = @intCast(ihd_in);
+    return ih <= 128 and ih % 8 == 0 and ihd % 8 == 0 and
+        IDX_TILE_KT * ihd * 2 + ih * 4 + 1024 <= 32768;
+}
+
+/// Whether the tiled simdgroup_matrix multi-slot indexer serves this chunk's dtypes and shape.
+pub fn idxTileSlotsServes(q: mlx.mlx_array, key0: mlx.mlx_array) bool {
+    const qdt = mlx.mlx_array_dtype(q);
+    const kdt = mlx.mlx_array_dtype(key0);
+    if ((kdt != .bfloat16 and kdt != .float16) or qdt != kdt) return false;
+    const qs = mlx.getShape(q);
+    if (qs.len != 3) return false;
+    return idxTileDimsOk(qs[1], qs[2]);
+}
+
+/// Scores a chunk of up to `IDX_SLOTS_MAX` slots' index keys against `q` [N, IH, IHD] and `w` [N, IH].
+/// Takes the tiled simdgroup_matrix kernel when `q` matches bf16/f16 keys with 8-aligned dims; falls back to scalar f32.
 /// Returns `[G, max_nb]` float32 (`-inf` past each slot's `seens[s]`).
 pub fn scoreIdxChunk(
     s: mlx.mlx_stream,
@@ -67,16 +90,19 @@ pub fn scoreIdxChunk(
     const qsh = mlx.getShape(q);
     const ih = qsh[1];
     const ihd = qsh[2];
-    std.debug.assert((@as(usize, @intCast(ih)) * @as(usize, @intCast(ihd)) + @as(usize, @intCast(ih))) * 4 <= 32768);
-    const kern = try compile(&idx_slots_kernel, "dsv41_idx_score_slots", &IDX_INS, &.{"scores"}, IDX_SLOTS_SOURCE, "");
+    const tiled = idxTileSlotsServes(q, keys[0]);
+    if (!tiled) {
+        std.debug.assert((@as(usize, @intCast(ih)) * @as(usize, @intCast(ihd)) + @as(usize, @intCast(ih))) * 4 <= 32768);
+    }
 
     var meta_h: [1 + IDX_SLOTS_MAX * 2]i32 = @splat(0);
     meta_h[0] = @intCast(max_nb);
     for (0..g) |i| {
         meta_h[1 + i * 2] = seens[i];
-        meta_h[1 + i * 2 + 1] = row_globals[i];
+        meta_h[2 + i * 2] = row_globals[i];
     }
-    const meta = mlx.mlx_array_new_data(&meta_h, &[_]c_int{@intCast(1 + g * 2)}, 1, .int32);
+    const meta_len: c_int = if (tiled) @intCast(meta_h.len) else @intCast(1 + g * 2);
+    const meta = mlx.mlx_array_new_data(&meta_h, &[_]c_int{meta_len}, 1, .int32);
     defer _ = mlx.mlx_array_free(meta);
     const wsc_v = [_]f32{wscale};
     const wsc = mlx.mlx_array_new_data(&wsc_v, &[_]c_int{1}, 1, .float32);
@@ -85,13 +111,28 @@ pub fn scoreIdxChunk(
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ @intCast(g), @intCast(max_nb) }, 2, .float32));
-    const grid_x: c_int = @intCast(((max_nb + 63) / 64) * 64);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, @intCast(g), 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 64, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "KT", mlx.mlx_array_dtype(keys[0])));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "WT", mlx.mlx_array_dtype(w)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "IH", ih));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "IHD", ihd));
+    const kern = if (tiled) blk: {
+        const k = try compile(&idx_tile_slots_kernel, "dsv41_idx_tile_slots", &IDX_INS, &.{"scores"}, IDX_TILE_SLOTS_SOURCE, "");
+        const grid_x: c_int = @intCast(((max_nb + IDX_TILE_KT - 1) / IDX_TILE_KT) * 128);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, @intCast(g), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "KT", mlx.mlx_array_dtype(keys[0])));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "WT", mlx.mlx_array_dtype(w)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "IH", ih));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "IHD", ihd));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KT_TILE", @intCast(IDX_TILE_KT)));
+        break :blk k;
+    } else blk: {
+        const k = try compile(&idx_slots_kernel, "dsv41_idx_score_slots", &IDX_INS, &.{"scores"}, IDX_SLOTS_SOURCE, "");
+        const grid_x: c_int = @intCast(((max_nb + 63) / 64) * 64);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, @intCast(g), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 64, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "KT", mlx.mlx_array_dtype(keys[0])));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "WT", mlx.mlx_array_dtype(w)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "IH", ih));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "IHD", ihd));
+        break :blk k;
+    };
 
     var vals: [IDX_INS.len]mlx.mlx_array = undefined;
     vals[0] = q;
@@ -381,6 +422,66 @@ test "dsv41 batched_slots: attnDecChunk and scoreIdxChunk match f64 reference ac
     const seens = [_]i32{ 7, 19, 33, 48 };
     const rgs = [_]i32{ 0, 1, 2, 3 };
     const wsc: f32 = 1.0 / 16.0;
+    const sc_a = try scoreIdxChunk(s, iq, iw, wsc, &iks, &seens, &rgs, MAX_NB);
+    defer _ = mlx.mlx_array_free(sc_a);
+    const sc_got = try hostF32(s, sc_a);
+    defer testing.allocator.free(sc_got);
+    const iq_h = try hostF32(s, iq);
+    defer testing.allocator.free(iq_h);
+    const iw_h = try hostF32(s, iw);
+    defer testing.allocator.free(iw_h);
+    for (0..G) |si| {
+        const k_h = try hostF32(s, iks[si]);
+        defer testing.allocator.free(k_h);
+        for (0..MAX_NB) |n| {
+            const gval = sc_got[si * MAX_NB + n];
+            if (n >= @as(usize, @intCast(seens[si]))) {
+                try testing.expect(std.math.isNegativeInf(gval));
+            } else {
+                var sum: f64 = 0;
+                for (0..IH) |h| {
+                    var dot: f64 = 0;
+                    for (0..IHD) |j| dot += @as(f64, iq_h[(si * IH + h) * IHD + j]) * @as(f64, k_h[n * IHD + j]);
+                    sum += (@as(f64, iw_h[si * IH + h]) * wsc) * @max(dot, 0.0);
+                }
+                try testing.expectApproxEqAbs(@as(f32, @floatCast(sum)), gval, 1e-3);
+            }
+        }
+    }
+}
+
+// Bar: tiled simdgroup_matrix multi-slot indexer matches f64 reference with bf16 q and tight per-slot
+// key buffers (`k_i.shape[0] == seen_i < max_nb`, including `seen == 0` bound to a 1-row dummy buffer).
+test "dsv41 batched_slots: tiled scoreIdxChunk matches f64 reference with tight per-slot buffers and seen=0" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const G = 4;
+    const IH = 32;
+    const IHD = 128;
+    const MAX_NB = 135;
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 0x51a7_711e));
+
+    var iq = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(iq);
+    try mlx.check(mlx.mlx_random_normal(&iq, &[_]c_int{ G, IH, IHD }, 3, .bfloat16, 0, 1, key, s));
+    var iw = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(iw);
+    try mlx.check(mlx.mlx_random_normal(&iw, &[_]c_int{ G, IH }, 2, .bfloat16, 0, 1, key, s));
+    const seens = [_]i32{ 0, 7, 65, MAX_NB };
+    const rgs = [_]i32{ 0, 1, 2, 3 };
+    var iks: [G]mlx.mlx_array = undefined;
+    for (0..G) |i| {
+        iks[i] = mlx.mlx_array_new();
+        const rows_k: c_int = @max(@as(c_int, 1), seens[i]);
+        try mlx.check(mlx.mlx_random_normal(&iks[i], &[_]c_int{ rows_k, IHD }, 2, .bfloat16, 0, 1, key, s));
+    }
+    defer for (0..G) |i| {
+        _ = mlx.mlx_array_free(iks[i]);
+    };
+    try testing.expect(idxTileSlotsServes(iq, iks[0]));
+    const wsc: f32 = 1.0 / 64.0;
     const sc_a = try scoreIdxChunk(s, iq, iw, wsc, &iks, &seens, &rgs, MAX_NB);
     defer _ = mlx.mlx_array_free(sc_a);
     const sc_got = try hostF32(s, sc_a);

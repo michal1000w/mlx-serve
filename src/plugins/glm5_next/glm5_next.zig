@@ -6,6 +6,7 @@
 const std = @import("std");
 const kernelSource = @import("../../mlx/kernels.zig").source;
 const mlx = @import("../../mlx/ffi.zig");
+const log = @import("../../sdk/util/log.zig");
 const dsa = @import("dsa_nax.zig");
 const Scope = @import("../../mlx/scope.zig").Scope;
 
@@ -515,6 +516,45 @@ fn indexerScoresNax(s: mlx.mlx_stream, q_idx: mlx.mlx_array, w: mlx.mlx_array, p
     return dsa.indexerScores(s, q_idx, w, pk, q_start, kpool);
 }
 
+pub const INDEXER_SIMD_SOURCE = kernelSource("plugins/glm5_next/kernels/dsa_indexer_simd.metal");
+var indexer_simd_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var indexer_simd_engaged = false;
+
+/// Portable non-NAX simdgroup_matrix DSA indexer scoring (`[1, S, P]` f32, `-FLT_MAX` masked).
+/// Eliminates the `[1, S, H, P]` f32 materialization of `maskedScores` on M1..M4.
+pub fn indexerScoresSimd(s: mlx.mlx_stream, q_idx: mlx.mlx_array, w: mlx.mlx_array, pk: mlx.mlx_array, q_start: c_int, kpool: c_int) !?mlx.mlx_array {
+    if (!mlx.streamIsGpu(s)) return null;
+    const qs = mlx.getShape(q_idx);
+    const ps = mlx.getShape(pk);
+    const ws = mlx.getShape(w);
+    if (qs.len != 4 or qs[0] != 1 or qs[3] != 128 or ps.len != 3 or ps[0] != 1 or ps[2] != 128) return null;
+    const sq = qs[1];
+    const h = qs[2];
+    const p = ps[1];
+    if (ws.len != 3 or ws[0] != 1 or ws[1] != sq or ws[2] != h) return null;
+    const dt = mlx.mlx_array_dtype(q_idx);
+    if ((dt != .bfloat16 and dt != .float16) or mlx.mlx_array_dtype(pk) != dt or mlx.mlx_array_dtype(w) != .float32) return null;
+    if (sq < 1 or p < 1 or h < 1) return null;
+    const kern = try decodeKernel(&indexer_simd_kernel, "msv_glm5_indexer_simd", &.{ "q", "k", "w", "params" }, INDEXER_SIMD_SOURCE, "");
+    const pdata = [6]i32{ sq, p, q_start, p, kpool, h };
+    const params = mlx.mlx_array_new_data(&pdata, &[_]c_int{6}, 1, .int32);
+    defer _ = mlx.mlx_array_free(params);
+    const tg_x = @divTrunc(p + 31, 32);
+    const tg_y = @divTrunc(sq + 31, 32);
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, sq, p }, 3, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tg_x * 128, tg_y, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    const out = try applyOne(s, kern, cfg, &.{ q_idx, pk, w, params });
+    if (!indexer_simd_engaged) {
+        indexer_simd_engaged = true;
+        log.info("[dsa] SIMD indexer scores engaged\n", .{});
+    }
+    return out;
+}
+
 /// A forward's indexer rows (key | gate) as the cache stores them: the row that completes a
 /// pool (position % kpool == kpool - 1) carries the pool's key in its gate half, the gates'
 /// softmax-weighted keys (only pooled keys are read once a pool is whole). One thread per
@@ -972,10 +1012,10 @@ fn selectRows(s: mlx.mlx_stream, q_idx: mlx.mlx_array, w: mlx.mlx_array, idx_cac
         try mlx.check(mlx.mlx_multiply(&ws, w, scale, s));
         var masked = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(masked);
-        // One row pads a whole NAX tile: the composed scores are cheaper there.
-        if (if (sq > 1) try indexerScoresNax(s, q_idx, ws, pk, q_start, ix.kpool) else null) |nax| {
+        // One row pads a whole tile: the composed scores are cheaper there.
+        if (if (sq > 1) (try indexerScoresNax(s, q_idx, ws, pk, q_start, ix.kpool) orelse try indexerScoresSimd(s, q_idx, ws, pk, q_start, ix.kpool)) else null) |fused| {
             _ = mlx.mlx_array_free(masked);
-            masked = nax;
+            masked = fused;
         } else try maskedScores(s, &masked, q_idx, ws, pk, q_start, p, ix);
         var neg = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(neg);

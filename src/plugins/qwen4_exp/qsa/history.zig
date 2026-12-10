@@ -315,17 +315,18 @@ pub fn qsaResliceToKeep(entry: *SSMCacheEntry, keep: c_int, s: mlx.mlx_stream) !
     const hist = qsaHistoryRows(entry);
     if (keep > hist) return false;
     const drop_tail = hist - keep;
-    const held = entry.qsa_key_rows;
-    if (drop_tail > held) return false;
-    const new_held = held - drop_tail;
+    const old_held: c_int = if (entry.aux_state.ctx != null) mlx.getShape(entry.aux_state)[1] else 0;
+    if (drop_tail > old_held) return false;
+    const new_held = old_held - drop_tail;
     // The retained ring must still hold `keep`'s own leftover for the next append to re-pool
     // it; short of that the clamp belongs to the caller's mark path, or to its named decline.
     if (new_held < @mod(keep, @max(entry.qsa_ratio, 1))) return false;
     if (new_held > 0) {
-        const buf_ok = entry.qsa_key_buf.ctx != null and
-            mlx.getShape(entry.qsa_key_buf)[1] >= new_held;
-        if (!buf_ok) return false;
-        try capBufReslice(s, entry.qsa_key_buf, &entry.aux_state, &entry.qsa_key_rows, 1, new_held);
+        if (entry.qsa_key_buf.ctx == null) return false;
+        if (entry.qsa_key_rows < old_held or mlx.getShape(entry.qsa_key_buf)[1] < entry.qsa_key_rows) return false;
+        const old_start = entry.qsa_key_rows - old_held;
+        const new_end = old_start + new_held;
+        try capBufResliceRange(s, entry.qsa_key_buf, &entry.aux_state, &entry.qsa_key_rows, 1, old_start, new_end);
     } else {
         if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
         entry.aux_state = .{ .ctx = null };
@@ -352,25 +353,30 @@ pub fn qsaResliceToKeep(entry: *SSMCacheEntry, keep: c_int, s: mlx.mlx_stream) !
     return true;
 }
 
-fn capBufReslice(s: mlx.mlx_stream, buf: mlx.mlx_array, view: *mlx.mlx_array, count: *c_int, axis: usize, new_count: c_int) !void {
+fn capBufResliceRange(s: mlx.mlx_stream, buf: mlx.mlx_array, view: *mlx.mlx_array, count: *c_int, axis: usize, from: c_int, to: c_int) !void {
     const sh = mlx.getShape(buf);
     const nd: usize = sh.len;
     if (view.ctx != null) _ = mlx.mlx_array_free(view.*);
     view.* = .{ .ctx = null };
     count.* = 0;
-    if (new_count <= 0) return;
+    if (to <= from) return;
     var start = [_]c_int{ 0, 0, 0, 0 };
     var stop = [_]c_int{ 0, 0, 0, 0 };
     const strides = [_]c_int{ 1, 1, 1, 1 };
     for (sh, 0..) |d, i| stop[i] = d;
-    stop[axis] = new_count;
+    start[axis] = from;
+    stop[axis] = to;
     view.* = mlx.mlx_array_new();
     errdefer {
         _ = mlx.mlx_array_free(view.*);
         view.* = .{ .ctx = null };
     }
     try mlx.check(mlx.mlx_slice(view, buf, &start, nd, &stop, nd, &strides, nd, s));
-    count.* = new_count;
+    count.* = to;
+}
+
+fn capBufReslice(s: mlx.mlx_stream, buf: mlx.mlx_array, view: *mlx.mlx_array, count: *c_int, axis: usize, new_count: c_int) !void {
+    try capBufResliceRange(s, buf, view, count, axis, 0, new_count);
 }
 
 pub fn qsaTestAppendPool(xfm: *Trunk, entry: *SSMCacheEntry, chunk: mlx.mlx_array, offset: c_int, s: mlx.mlx_stream) !void {
@@ -993,4 +999,83 @@ test "qsa history: a restore-shaped re-seed lands AT the reservation, so the app
     }
     try testing.expectEqual(QSA_RING_ROWS, mlx.getShape(entry.aux_state)[1]);
     try testing.expectEqual(@as(c_int, held + 60), entry.qsa_hist_rows);
+}
+
+test "qsa history: slid ring rollback preserves exact rows and subsequent decode appends" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const ta = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x511D_0001);
+    const rnd = prng.random();
+    const hd: c_int = 64;
+
+    var t: Trunk = undefined;
+    t.outside = null;
+    t.s = s;
+    t.allocator = ta;
+    var entry = SSMCacheEntry{
+        .ssm_state = mlx.mlx_array_new(),
+        .conv_state = mlx.mlx_array_new(),
+        .initialized = false,
+        .qsa_ratio = 4,
+    };
+    defer {
+        ssmFreeQsaState(&entry);
+        _ = mlx.mlx_array_free(entry.ssm_state);
+        _ = mlx.mlx_array_free(entry.conv_state);
+    }
+
+    // Seed 32 rows then append 10 single-token rows so the sliding ring advances past QSA_RING_ROWS.
+    const total_in: c_int = QSA_RING_ROWS + 10;
+    const full = try attn256RandBf16(rnd, &[_]c_int{ 1, total_in, hd }, s);
+    defer _ = mlx.mlx_array_free(full);
+
+    {
+        var head = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(head);
+        try mlx.check(mlx.mlx_slice(&head, full, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, QSA_RING_ROWS, hd }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        try qsaTestAppendPool(&t, &entry, head, 0, s);
+    }
+    var pos: c_int = QSA_RING_ROWS;
+    while (pos < total_in) : (pos += 1) {
+        var one = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(one);
+        try mlx.check(mlx.mlx_slice(&one, full, &[_]c_int{ 0, pos, 0 }, 3, &[_]c_int{ 1, pos + 1, hd }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        try qsaTestAppendPool(&t, &entry, one, pos, s);
+    }
+    try testing.expect(entry.qsa_key_rows > QSA_RING_ROWS);
+    try testing.expectEqual(QSA_RING_ROWS, mlx.getShape(entry.aux_state)[1]);
+    try testing.expectEqual(total_in, entry.qsa_hist_rows);
+
+    // Partial-accept rollback by 3 tokens on the slid ring: aux_state must match exact rows [10..39].
+    const keep: c_int = total_in - 3;
+    try testing.expect(try qsaResliceToKeep(&entry, keep, s));
+    try testing.expectEqual(keep, entry.qsa_hist_rows);
+    try testing.expectEqual(@as(c_int, QSA_RING_ROWS - 3), mlx.getShape(entry.aux_state)[1]);
+    {
+        var want = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(want);
+        try mlx.check(mlx.mlx_slice(&want, full, &[_]c_int{ 0, 10, 0 }, 3, &[_]c_int{ 1, keep, hd }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(entry.aux_state, want, s));
+    }
+
+    // Subsequent single-token appends through compaction (past 2 * QSA_RING_ROWS) must remain exact.
+    const extra_n: c_int = 40;
+    const extra = try attn256RandBf16(rnd, &[_]c_int{ 1, extra_n, hd }, s);
+    defer _ = mlx.mlx_array_free(extra);
+    var i: c_int = 0;
+    while (i < extra_n) : (i += 1) {
+        var one = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(one);
+        try mlx.check(mlx.mlx_slice(&one, extra, &[_]c_int{ 0, i, 0 }, 3, &[_]c_int{ 1, i + 1, hd }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        try qsaTestAppendPool(&t, &entry, one, keep + i, s);
+    }
+    try testing.expectEqual(keep + extra_n, entry.qsa_hist_rows);
+    try testing.expectEqual(QSA_RING_ROWS, mlx.getShape(entry.aux_state)[1]);
+    {
+        var want = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(want);
+        try mlx.check(mlx.mlx_slice(&want, extra, &[_]c_int{ 0, extra_n - QSA_RING_ROWS, 0 }, 3, &[_]c_int{ 1, extra_n, hd }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(entry.aux_state, want, s));
+    }
 }

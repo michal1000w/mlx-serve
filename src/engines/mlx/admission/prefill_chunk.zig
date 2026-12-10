@@ -61,6 +61,7 @@ const statePerTokenBilled = @import("bills.zig").statePerTokenBilled;
 const reservedCacheTokens = @import("bills.zig").reservedCacheTokens;
 const sessionBytesPerToken = @import("bills.zig").sessionBytesPerToken;
 const glm5PrefillMemoryNeeded = @import("glm5_bill.zig").glm5PrefillMemoryNeeded;
+const glm5DecodePromiseBytes = @import("glm5_bill.zig").glm5DecodePromiseBytes;
 const prefillRequestTerms = @import("bills.zig").prefillRequestTerms;
 const AdmissionVerdict = @import("admit.zig").AdmissionVerdict;
 const admissionVerdict = @import("admit.zig").admissionVerdict;
@@ -282,6 +283,20 @@ pub fn prefillNeededAtChunk(
     return prefillMemoryNeeded(seq, heads, kv_heads, config.kvBytesPerToken(), hdim, config.prefillScoreHeadDim(), hidden, ffn, kv_bits, chunk, config.prefillAttnKeys(seq), prefillStreamBytesPerToken(config), prefillDequantWeightBytes(config), prefillRequestTerms(config, seq, max_tokens, kv_bits, chunk, warm)) +
         qsaMaskBytes(config, @min(chunk, @max(seq, 1)), seq) +
         drafter;
+}
+
+/// Per-slot un-materialized decode state for `PromiseLedger` once prefill scratch is freed (or for a sibling joining
+/// an active `prefill_rows` group): excludes per-process runtime floor and wide-chunk scratch.
+pub fn prefillDecodePromiseBytes(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, enable_mtp: bool) u64 {
+    if (config.num_attention_heads == 0) return 0;
+    if (config.plugin) |b| if (b.parsed.caps.streamed_weights) return 0;
+    const seq: u64 = @intCast(prompt_len);
+    const kv_bits: u64 = if (kv_cfg.scheme == .off) 16 else kv_cfg.bits;
+    if (config.isDsv41()) return dsv41_mod.prefillBytes(config, config.kvBytesPerToken(), seq, 1, 0);
+    const drafter: u64 = (seq +| @min(@as(u64, max_tokens), transformer_mod.KVCache.RESERVE_GEN_HEADROOM)) *| config.drafter_ctx_bytes_per_token;
+    if (config.isGlm5()) return glm5DecodePromiseBytes(config, seq, max_tokens, kv_bits) +| drafter;
+    const floor_scaled: u64 = PREFILL_RUNTIME_FLOOR_BYTES * 5 / 4;
+    return prefillNeededAtChunk(config, seq, max_tokens, kv_bits, 1, .{ .mtp_on = enable_mtp }) -| floor_scaled;
 }
 
 /// Headroom a rung must clear beyond its own bill when the long-context gate is what widened

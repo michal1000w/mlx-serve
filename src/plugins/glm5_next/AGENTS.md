@@ -71,7 +71,7 @@ Batched verify rows (`batched_rows`, rows > 1) are refused by name: the engine k
 ## Known issues
 - With a vocab under 16384 rows the engine's served-head readout builds a 3-bit
   draft head the legacy GLM head never built (drafts only, never output): needs a `SpecFacts` fact.
-- Kernel contracts for `collapse_norm`, `pooled_slots`, `latent_decode`, `dec_score_slots`, `topk_expand_slots`, and `sparse_latent_decode` live in `contract.zig`; older legacy kernels remain unregistered.
+- Kernel contracts for `collapse_norm`, `pooled_slots`, `latent_decode`, `dec_score_slots`, `topk_expand_slots`, `sparse_latent_decode`, and `indexer_simd` (portable 32×32 `simdgroup_matrix` prefill indexer eliminating `[1, S, H, P]` f32 score sheets on non-NAX GPUs) live in `contract.zig`; older legacy kernels remain unregistered.
 - No `[dtype-trace]` or layer-cap diagnostics on the table forward.
 - The dense layer's one-row decode takes the unclamped joined SwiGLU (`Model.denseMlp`), as the legacy forward did,
   though the config declares `swiglu_limit`; wider rows clamp. Kept for bit-equality; unverified against the reference.

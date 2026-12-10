@@ -3691,7 +3691,7 @@ pub fn indexScores(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights: A, 
     const nb = dim(keys, 0);
     const ih = dim(q, 1);
     const ihd = dim(q, 2);
-    if (L > region_rows and nb > 0 and ih % 8 == 0 and ih <= 128 and ihd % 8 == 0)
+    if ((L > region_rows or (nb >= 256 and mlx.mlx_array_dtype(keys) != .float32)) and nb > 0 and ih % 8 == 0 and ih <= 128 and ihd % 8 == 0)
         return indexScoresTiled(sc, m, q, keys, weights, wscale, p0, ratio);
     return indexScoresScalar(sc, m, q, keys, weights, wscale, p0, ratio);
 }
@@ -8205,6 +8205,10 @@ fn extendBatchedFast(
                     }
                 } else {
                     const dummy_k = states[first_live].layers[owner].idx_k.?.buf;
+                    const kdt = mlx.mlx_array_dtype(dummy_k);
+                    const iq_sh = mlx.getShape(iq_all);
+                    const tile_ready = (kdt == .bfloat16 or kdt == .float16) and iq_sh.len == 3 and batched_slots.idxTileDimsOk(iq_sh[1], iq_sh[2]);
+                    const iq_score = if (tile_ready) try sc.astype(iq_all, kdt) else iq_all;
                     const n_chunks = (R + batched_slots.IDX_SLOTS_MAX - 1) / batched_slots.IDX_SLOTS_MAX;
                     const sc_parts = try gpa.alloc(A, n_chunks);
                     defer gpa.free(sc_parts);
@@ -8219,7 +8223,7 @@ fn extendBatchedFast(
                             kbufs[i] = if (seen_h[s0 + i] > 0 and kb.ctx != null) kb else dummy_k;
                             rgs[i] = @intCast(s0 + i);
                         }
-                        sc_parts[ci_idx] = try sc.keep(try batched_slots.scoreIdxChunk(sc.s, iq_all, iw_all, wscale, kbufs[0..g], seen_h[s0..][0..g], rgs[0..g], max_nb));
+                        sc_parts[ci_idx] = try sc.keep(try batched_slots.scoreIdxChunk(sc.s, iq_score, iw_all, wscale, kbufs[0..g], seen_h[s0..][0..g], rgs[0..g], max_nb));
                         ci_idx += 1;
                     }
                     var scores = if (n_chunks == 1) sc_parts[0] else try sc.concat(sc_parts, 0);

@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const abi = @import("../../../abi/plugin.zig");
+const mlx = @import("../../../mlx/ffi.zig");
 const cache_mod = @import("../kv/cache.zig");
 const prefill_dq_gemm = @import("../../../sdk/blocks/linear/prefill_dq_gemm.zig");
 const verify_qmm_nax = @import("../../../sdk/blocks/linear/verify_qmm_nax.zig");
@@ -30,6 +31,13 @@ const BillTerms = @import("../plugin/config.zig").Binding.BillTerms;
 /// f32 scores, their negation and the argpartition result.
 const GLM5_INDEXER_BYTES_PER_POOL: u64 = 12;
 
+/// Test seam overriding whether GLM-5's portable SIMD prefill indexer (`indexerScoresSimd`) is active.
+pub var simd_prefill_override: ?bool = null;
+
+fn simdPrefillAvailable() bool {
+    return simd_prefill_override orelse (mlx.metalKernelsAvailable() and !mlx.noGpuBackend());
+}
+
 /// GLM-5's own bill. Prefill evals every 4 layers and each window holds one DSA layer, so the
 /// prefill scratch is one layer's; decode grows the cache after the prefill is gone, so the
 /// two are a max, not a sum.
@@ -44,6 +52,7 @@ pub fn glm5PrefillMemoryNeeded(config: *const model_mod.ModelConfig, seq: u64, m
     const view_tok: u64 = if (kv_bits < 16) glm5DequantWidth(config) else 0;
     const fwd = @min(chunk, @max(seq -| warm.matched_tokens, 1));
     const nax = verify_qmm_nax.verifyQmmNaxAvailable();
+    const simd_gpu = simdPrefillAvailable();
 
     // Prompt KV, the f32 KDA checkpoints, the live state with two lag snapshots and a capture.
     const resident = seq *| kv_tok +| retainedSsmCheckpointBytes(config, seq, warm.matched_tokens, chunk) +|
@@ -54,13 +63,14 @@ pub fn glm5PrefillMemoryNeeded(config: *const model_mod.ModelConfig, seq: u64, m
     const dq_weights = if (fwd >= prefill_dq_gemm.prefillDqGemmMinRows(config.quant_bits)) prefillDequantWeightBytes(config) else 0;
     // Generated tokens decode one row at a time and never build the score sheet: prompt pools only.
     const pools = seq / @max(@as(u64, config.dsa_index_kpool), 1);
-    const indexed = nax and config.dsa_index_head_dim == 128 and config.hadamard_block == 0;
-    // Off NAX the composed scores add three [S, H, P] f32 sheets (`maskedScores`).
+    const indexed = (nax or simd_gpu) and config.dsa_index_head_dim == 128 and config.hadamard_block == 0;
+    // Without a fused indexer kernel, the composed scores add three [S, H, P] f32 sheets (`maskedScores`).
     const indexer = fwd *| pools *| (GLM5_INDEXER_BYTES_PER_POOL + if (indexed) @as(u64, 0) else 12 * @as(u64, config.dsa_index_heads));
-    // The fallback gathers latent rows per query; sparse NAX attention never allocates them.
-    const sparse = nax and config.dsa_kv_lora_rank == 512 and config.num_attention_heads % 32 == 0;
+    // Without a gather-free NAX sparse attention kernel, `sparseLatentAttention` gathers chunks of 64 query rows.
+    const sparse = nax and config.dsa_kv_lora_rank == 512 and config.num_attention_heads % 16 == 0;
     const selected = @min(seq, @as(u64, config.dsa_index_topk) +| config.dsa_index_kpool -| 1);
-    const gather = if (sparse) 0 else fwd *| selected *| @as(u64, config.dsa_kv_lora_rank) *| 2;
+    const gather_rows = @min(fwd, @as(u64, 64));
+    const gather = if (sparse) 0 else gather_rows *| selected *| @as(u64, config.dsa_kv_lora_rank) *| 2;
     // One DSA layer's dense view and the old buffer its grow copies, both freed at the window's eval.
     const layer_kv = seq *| kv_tok / @max(@as(u64, config.attnCacheLayerCount()), 1);
     const prefill_scratch = envelope +| dq_weights +| indexer +| gather +| seq *| view_tok +| layer_kv;
@@ -133,6 +143,19 @@ pub fn glm5DecodeMemoryNeeded(config: *const model_mod.ModelConfig, seq: u64, ma
         4 *| config.ssmCheckpointBytes() +| slotFixedKvBytes(config, kv_bits, chunk);
     const decode_growth = output *| kv_tok +| end *| kv_tok +| end *| view_tok;
     return (resident +| decode_growth +| PREFILL_RUNTIME_FLOOR_BYTES) * 5 / 4 +| GLM5_HOT_CACHE_BYTES;
+}
+
+/// Per-slot un-materialized decode state for `PromiseLedger` once prefill scratch is freed:
+/// prompt KV, one live KDA state, fixed KV overhead and decode growth at 5/4 (no per-process runtime floor or hot cache).
+pub fn glm5DecodePromiseBytes(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, kv_bits: u64) u64 {
+    const ctx: u64 = getEffectiveContextLength(config);
+    const output = @min(max_tokens, cache_mod.KVCache.RESERVE_GEN_HEADROOM, if (ctx > 0) ctx -| seq else max_tokens);
+    const end = seq +| output;
+    const kv_tok = kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
+    const view_tok: u64 = if (kv_bits < 16) glm5DequantWidth(config) else 0;
+    const resident = seq *| kv_tok +| config.ssmCheckpointBytes() +| slotFixedKvBytes(config, kv_bits, 1);
+    const growth = output *| kv_tok +| end *| kv_tok +| end *| view_tok;
+    return (resident +| growth) * 5 / 4;
 }
 
 /// The decode bill of a request that reserved its whole KV at its prompt (`reservedPrefillTokens`): that KV once, at the
@@ -220,13 +243,21 @@ test "GLM bill: a prompt token costs its KV, one layer's grow copy and its index
     const t = std.testing;
     const saved = GlmBillGlobals.pin();
     defer saved.restore();
+    const saved_simd = simd_prefill_override;
+    defer simd_prefill_override = saved_simd;
     var glm = glm5TestConfig();
     const kv_tok = glm.kvBytesPerToken();
+    // Fused SIMD/NAX prefill drops the three [S, H, P] f32 score sheets on all Metal GPUs.
+    simd_prefill_override = true;
+    const a_fused = glm5PrefillMemoryNeeded(&glm, 100_100, 64, 16, 4096, .{});
+    const b_fused = glm5PrefillMemoryNeeded(&glm, 144_100, 64, 16, 4096, .{});
+    try t.expectEqual((44_000 * kv_tok + 4_000 * kv_tok + 4096 * 11_000 * GLM5_INDEXER_BYTES_PER_POOL) * 5 / 4, b_fused - a_fused);
+    // Without fused SIMD or NAX, the composed fallback still bills the three [S, H, P] sheets.
+    simd_prefill_override = false;
     const per_pool: u64 = GLM5_INDEXER_BYTES_PER_POOL + if (verify_qmm_nax.verifyQmmNaxAvailable()) @as(u64, 0) else 12 * 32;
-    const a = glm5PrefillMemoryNeeded(&glm, 100_100, 64, 16, 4096, .{});
-    const b = glm5PrefillMemoryNeeded(&glm, 144_100, 64, 16, 4096, .{});
-    // 44,000 more prompt tokens: their KV, a 1/11 share for the one DSA layer that grows, 11,000 pools.
-    try t.expectEqual((44_000 * kv_tok + 4_000 * kv_tok + 4096 * 11_000 * per_pool) * 5 / 4, b - a);
+    const a_cpu = glm5PrefillMemoryNeeded(&glm, 100_100, 64, 16, 4096, .{});
+    const b_cpu = glm5PrefillMemoryNeeded(&glm, 144_100, 64, 16, 4096, .{});
+    try t.expectEqual((44_000 * kv_tok + 4_000 * kv_tok + 4096 * 11_000 * per_pool) * 5 / 4, b_cpu - a_cpu);
 }
 
 test "GLM bill: the Q8 dense view is the latent + indexer width" {

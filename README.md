@@ -15,6 +15,17 @@
 
    Packs: `GLM-5.3-Flash-MLX-mixed-4_8bit` (peak RSS 166.0 GB at 512 agents; DFlash2 via `GLM-5.3-Flash-DFlash2-bf16.gguf`, +0.21 GB RSS), `DeepSeek-V4.1-Flash-1017-MLX-Serve-iQ-MLX-3.0bpw` (DSpark on, peak RSS 84.1 GB at 512 agents), `Qwen4-35B-A3B-oQ4e-mtp` (MTP on, peak RSS 31.6 GB at 512 agents with `--ple-gpu` and FP16 GDN; 64 agents: 1,260.3 tok/s), and `Qwen3.8-Flash-Next-MLX-Serve-iQ-MLX-4.7bpw` (MTP on, peak RSS 67.9 GB at 512 agents with `--ple-gpu` and FP16 GDN; 64 agents: 686.7 tok/s; single-user MTP adaptive: 104.4–116.6 tok/s prose/code, depth-4: 122.1 tok/s code). Agents send ~140–165-token prompts at once and generate 96–256 tokens with greedy sampling (`--warmup-full`). Speed is total decode throughput while all agents are decoding simultaneously (single-user prefill: 154–491 tok/s GLM, 168–631 tok/s DeepSeek, 1,426–2,506 tok/s Qwen4, 329–1,254 tok/s Qwen3.8; at 512 agents GLM F32 finished in 395.7 s / 248.5 tok/s aggregate without an all-concurrent steady window).
 
+   **32k-context scaling (same Mac Studio M3 Ultra, ~32.7k–32.9k token prompt, greedy, `--warmup-full`):** post-prefill admission promise trimming, portable non-NAX `simdgroup_matrix` DSA prefill indexing (`dsa_indexer_simd`), 24-slot portable SIMD QSA block scoring (`qsa_score_slots`) + 12-slot dense bf16 QSA sparse attention (`qsa_attn_d_slots_grid`) with sliding QSA rings and sparse-QSA MTP policy (`sync_ms = 0` past 8k), and tiled multi-slot DeepSeek-V4.1 indexer scoring (`idx_tile_slots`). Multi-agent runs share a warmed 32k system prompt and generate 128 tokens per agent (steady-state concurrent decode tok/s; aggregate tok/s shown in parentheses when warm-suffix prefills finish before an all-concurrent steady window forms):
+
+   | Workload (32k prompt) | GLM-5.3-Flash (FP16 KDA) | DeepSeek-V4.1-Flash | Qwen4-35B-A3B (FP16 GDN, `--ple-gpu`) | Qwen3.8-Flash-Next (FP16 GDN, `--ple-gpu`) |
+   |---|---:|---:|---:|---:|
+   | Cold 32k prefill (tok/s, TTFT) | 508–509 tok/s (64.7–64.8 s) | 998–1,016 tok/s (32.4–33.0 s) | 2,200–2,226 tok/s (14.7–14.9 s) | 1,273–1,283 tok/s (25.5–25.7 s) |
+   | 1 agent — Spec / AR (tok/s) | 49.2–49.9 *(DFlash2)* / 35.7 *(AR)* | 65.2 code, 43.6 prose *(DSpark)* / 41.3 *(AR)* | 137.9–140.4 *(MTP)* / 115.6 *(AR)* | 92.3–93.5 *(MTP)* / 65.9 *(AR)* |
+   | 16 agents — steady (agg), tok/s | 111.6 *(75.0 agg)* | 124.6 *(65.7 agg)* | 362.1 *(296.1 agg)* | 270.2 *(218.7 agg)* |
+   | 64 agents — steady (agg), tok/s | 167.6 *(72.5 agg)* | *(81.6 agg)* | 685.6 *(474.7 agg)* | 471.8 *(331.6 agg)* |
+   | 128 agents — steady (agg), tok/s | *(73.8 agg)* | *(90.8 agg)* | 723.6 *(487.0 agg)* | 527.6 *(353.3 agg)* |
+   | Peak RSS (32k, up to 128 agents) | 166.3 GB | 84.3 GB | 31.5 GB | 67.7 GB |
+
 > No support for M5 Neural Accelerators for now as I don't have an M5 machine nor budget for one
 
 ![MLX-Serve, a local LLM and media server for Apple Silicon](website/assets/mlx-serve-header.jpg)

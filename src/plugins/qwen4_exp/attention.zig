@@ -26,6 +26,8 @@ pub fn qwen4AttnProjected(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: 
         ctx.qsa_mask = .{ .ctx = null };
         if (ctx.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(ctx.qsa_blocks);
         ctx.qsa_blocks = .{ .ctx = null };
+        if (ctx.qsa_batched_blocks.ctx != null) _ = mlx.mlx_array_free(ctx.qsa_batched_blocks);
+        ctx.qsa_batched_blocks = .{ .ctx = null };
         if (ctx.batch_slots) |slots| {
             for (slots) |sc| {
                 if (sc.qsa_mask.ctx != null) _ = mlx.mlx_array_free(sc.qsa_mask);
@@ -40,7 +42,7 @@ pub fn qwen4AttnProjected(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: 
     if (fa.idx_qk_w.ctx != null and !qwen4Standin().attn_qsa) {
         ctx.qsa_mask = try self.qsaMask(ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len);
     }
-    if (prof) Qwen4AttnProf.lap(if (ctx.qsa_blocks.ctx != null) ctx.qsa_blocks else ctx.qsa_mask, .indexer);
+    if (prof) Qwen4AttnProf.lap(if (ctx.qsa_batched_blocks.ctx != null) ctx.qsa_batched_blocks else if (ctx.qsa_blocks.ctx != null) ctx.qsa_blocks else ctx.qsa_mask, .indexer);
     if (ctx.head_place) |p| {
         const vis = try headPlaceVisibility(self.s, ctx.qsa_mask, p, @intCast(self.config.indexer_compress_ratio), cache_len + seq_len);
         if (ctx.qsa_mask.ctx != null) _ = mlx.mlx_array_free(ctx.qsa_mask);

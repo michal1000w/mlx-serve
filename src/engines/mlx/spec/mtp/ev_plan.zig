@@ -298,7 +298,14 @@ pub fn mtpDepthPolicyFor(configured: MtpDepthPolicy, kv_len: u32) MtpDepthPolicy
     return if (kv_len >= MTP_ACCEPT_MAX_KV) .legacy else configured;
 }
 
-/// Test seam: forces the configured policy (past `MTP_ACCEPT_MAX_KV` it is legacy either way).
+/// Sparse-attention models (QSA) read O(budget) keys at verify width regardless of KV length,
+/// so forcing `.legacy` at 8K only pays the chunk-A confidence sync with no verify savings.
+pub fn mtpDepthPolicyForModel(configured: MtpDepthPolicy, kv_len: u32, sparse_attn: bool) MtpDepthPolicy {
+    if (sparse_attn) return configured;
+    return mtpDepthPolicyFor(configured, kv_len);
+}
+
+/// Test seam: forces the configured policy (dense-attention models still fall back to `.legacy` past `MTP_ACCEPT_MAX_KV`).
 pub var mtp_depth_policy_override: ?MtpDepthPolicy = null;
 pub fn mtpDepthPolicy() MtpDepthPolicy {
     return mtp_depth_policy_override orelse .accept;
@@ -788,10 +795,13 @@ test "mtpBasePlan: the accept policy plans one chunk from the acceptance EMAs, w
     const plan = Generator.mtpBasePlan(.accept, &a, 6, src, 6);
     try testing.expectEqual(@as(u32, 3), plan.m_lo);
     try testing.expectEqual(plan.m_lo, plan.m_hi); // no chunk B: no confidence sync, drafts stay on the rerank path
-    // Long context stays on the legacy planner, whatever is configured.
+    // Long context stays on the legacy planner for dense-KV models; sparse-attention models keep configured.
     try testing.expectEqual(Generator.MtpDepthPolicy.accept, Generator.mtpDepthPolicyFor(.accept, 8191));
     try testing.expectEqual(Generator.MtpDepthPolicy.legacy, Generator.mtpDepthPolicyFor(.accept, 8192));
     try testing.expectEqual(Generator.MtpDepthPolicy.legacy, Generator.mtpDepthPolicyFor(.legacy, 100));
+    try testing.expectEqual(Generator.MtpDepthPolicy.legacy, Generator.mtpDepthPolicyForModel(.accept, 8192, false));
+    try testing.expectEqual(Generator.MtpDepthPolicy.accept, Generator.mtpDepthPolicyForModel(.accept, 32768, true));
+    try testing.expectEqual(Generator.MtpDepthPolicy.legacy, Generator.mtpDepthPolicyForModel(.legacy, 32768, true));
 }
 
 test "MtpCostSource: under the accept policy one clean time sample prices an unmeasured width" {
@@ -846,7 +856,7 @@ test "mtpEvPlanFor: cap 1 is a plain depth-1 round" {
 }
 
 fn mtpBoundsPlanFixture(xfm: *Transformer, prompt: []u32, depth: u32) Generator {
-    xfm.config.model_type = "qwen4_exp";
+    xfm.config = .{ .model_type = "qwen4_exp" };
     xfm.round_cost = .{ .layout = .long, .first_use_logged = true };
     for (0..round_cost.MIN_SAMPLES) |_| {
         _ = xfm.round_cost.observe(2, 1000, 29.0, 2.6, true, false);
@@ -1001,4 +1011,24 @@ test "MTP depth bounds: warmup, group fill and native head caps constrain the fi
     gen.mtp_depth = 3; // Native multi-head cap resolved at initialization.
     depth_bounds.active = .{ .min = 5, .max = 5 };
     try testing.expectEqual(@as(u32, 3), gen.mtpRoundPlan().m_hi);
+}
+
+test "MTP round plan at 32k: sparse attention stays on .accept (no chunk-A split) while dense falls back to .legacy" {
+    var xfm: Transformer = undefined;
+    var prompt: [16384]u32 = @splat(0);
+    var gen = mtpBoundsPlanFixture(&xfm, &prompt, 5);
+    gen.mtp_ev_accept = .{ 0.80, 0.72, 0.65, 0.58, 0.50, 0.45, 0.40, 0.35 };
+
+    // Sparse-attention model (`indexer_budget > 0`): stays on `.accept` (`m_hi == m_lo`, `tau_ln == 0`) past 8K.
+    xfm.config.indexer_budget = 2048;
+    const sparse_plan = gen.mtpRoundPlan();
+    try testing.expectEqual(sparse_plan.m_lo, sparse_plan.m_hi);
+    try testing.expectEqual(@as(f32, 0.0), sparse_plan.tau_ln);
+
+    // Dense-attention model (`indexer_budget == 0`): falls back to `.legacy` past 8K (split plan when profitable).
+    xfm.config.indexer_budget = 0;
+    const dense_plan = gen.mtpRoundPlan();
+    try testing.expect(dense_plan.m_hi > dense_plan.m_lo or dense_plan.tau_ln <= 0.0);
+    try testing.expectEqual(Generator.MtpDepthPolicy.legacy, Generator.mtpDepthPolicyForModel(.accept, @intCast(prompt.len), false));
+    try testing.expectEqual(Generator.MtpDepthPolicy.accept, Generator.mtpDepthPolicyForModel(.accept, @intCast(prompt.len), true));
 }

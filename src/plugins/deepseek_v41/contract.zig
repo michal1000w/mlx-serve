@@ -878,6 +878,73 @@ const IdxTile = struct {
     }
 };
 
+const IdxTileSlots = struct {
+    pub const Params = struct { ih: usize = IH };
+    const KT = bs.IDX_TILE_KT;
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.rows > bs.IDX_SLOTS_MAX or s.n == 0 or p.ih % 8 != 0 or p.ih > 128 or s.k % 8 != 0) return null;
+        if (KT * s.k * 2 + p.ih * 4 + 1024 > 32768) return null;
+        var g = metal.Geometry{ .grid = .{ ci((s.n + KT - 1) / KT * 128), ci(s.rows), 1 }, .tg = .{ 128, 1, 1 } };
+        g.out(&.{ ci(s.rows), ci(s.n) }, .float32);
+        g.dtype("KT", act);
+        g.dtype("WT", act);
+        g.int("IH", p.ih);
+        g.int("IHD", s.k);
+        g.int("KT_TILE", KT);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const G = k.shape.rows;
+        const nb = k.shape.n;
+        const ih = k.p.ih;
+        const ihd = k.shape.k;
+        const q = try k.add(act, &.{ G, ih, ihd });
+        const w = try k.add(act, &.{ G, ih });
+        const meta = try k.add(.int32, &.{1 + bs.IDX_SLOTS_MAX * 2});
+        const wsc = try k.add(.float32, &.{1});
+        kit.uniform(rng, q, -2, 2);
+        kit.uniform(rng, w, -1, 1);
+        wsc[0] = 1 / @sqrt(@as(f64, @floatFromInt(ihd * ih)));
+        @memset(meta, 0);
+        meta[0] = @floatFromInt(nb);
+        var seens: [bs.IDX_SLOTS_MAX]usize = @splat(0);
+        for (0..G) |s| {
+            // Mix tight per-slot buffers (`rows_k == seen < max_nb`) including `seen == 0` when G >= 3.
+            const seen: usize = if (G >= 3 and s == 0 and f == .random) 0 else @max(@as(usize, 1), nb -| (s % 4));
+            seens[s] = seen;
+            meta[1 + s * 2] = @floatFromInt(seen);
+            meta[2 + s * 2] = @floatFromInt(s);
+        }
+        for (0..bs.IDX_SLOTS_MAX) |s| {
+            const rows_k: usize = if (s < G) @max(@as(usize, 1), seens[s]) else 1;
+            const keys = try k.add(act, &.{ rows_k, ihd });
+            kit.uniform(rng, keys, -2, 2);
+            if (f == .nonfinite and s < G and seens[s] > 0) kit.plantRows(keys, seens[s], ihd);
+            if (f == .stress and s < G and seens[s] > 0) {
+                @memset(w, 1);
+                wsc[0] = 1;
+                @memset(q[s * ih * ihd ..][0 .. ih * ihd], 0);
+                @memset(keys, 0);
+                const xs = try k.scratch().alloc(f64, ihd);
+                defer k.scratch().free(xs);
+                try stressDot(rng, xs, keys, seens[s], ihd, 256, 256, k.scratch());
+                for (keys) |*v| v.* = -v.*;
+                @memcpy(q[s * ih * ihd ..][0..ihd], xs);
+            }
+        }
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * s.n;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        try IdxScoreSlots.compute(k, out, mag, sum);
+    }
+};
+
 const IdxScoreSlots = struct {
     pub const Params = struct { ih: usize = IH };
 
@@ -4778,6 +4845,7 @@ const kv_l = launch("dsv41_kv_row", &.{ "x", "w", "periods", "off", "eps" }, &.{
 const engram_l = launch("dsv41_engram", &.{ "x", "kv", "qk", "cst" }, &.{"out"}, v41.ENGRAM_SOURCE, "", 4 * (3 * 32 + 1), 928, false);
 const dec_l = launch("dsv41_attn_decode", attn_ins ++ &[_][*:0]const u8{"periods"}, &.{"out"}, v41.ATTN_DEC_SOURCE, v41.UNROPE_HEADER, 4 * (AttnDec.NSG * HD + 2 * AttnDec.NSG), 768, false);
 const idx_slots_l = launch("dsv41_idx_score_slots", &bs.IDX_INS, &.{"scores"}, bs.IDX_SLOTS_SOURCE, "", 4 * (IH * IHD + IH), 448, false);
+const idx_tile_slots_l = launch("dsv41_idx_tile_slots", &bs.IDX_INS, &.{"scores"}, bs.IDX_TILE_SLOTS_SOURCE, "", bs.IDX_TILE_KT * IHD * 2 + IH * 4 + 1024, 1024, false);
 const attn_slots_tg = 8 * (HD + 8) * 2 + 8 * 16 * 8 * 4 + 16 * 8 * 2 + 4 * 16 * 4 + 8;
 const attn_slots_l = launch("dsv41_attn_dec_slots", &bs.ATTN_WIN_INS, &.{"out"}, bs.ATTN_SLOTS_SOURCE, bs.ATTN_SLOTS_HEADER, attn_slots_tg, 384, false);
 const attn_slots_comp_l = launch("dsv41_attn_dec_slots_comp", &bs.ATTN_COMP_INS, &.{"out"}, bs.ATTN_SLOTS_COMP_SOURCE, bs.ATTN_SLOTS_HEADER, attn_slots_tg, 384, false);
@@ -4917,6 +4985,14 @@ pub fn register(set: *kc.Set) !void {
         .out = .f32,
         .tiles = .{ .{}, .{ .size = 64 }, .{} },
         .served = &.{ .{ .rows = 2, .n = 128, .k = IHD }, .{ .rows = 4, .n = 96, .k = IHD } },
+    });
+    try kit.add(set, IdxTileSlots, &idx_tile_slots_l, .{}, .{
+        .name = "dsv41 idx_tile_slots (tiled multi-slot indexer)",
+        .accum = .f32,
+        .depth = depthIdx,
+        .out = .f32,
+        .tiles = .{ .{}, .{ .size = IdxTileSlots.KT }, .{} },
+        .served = &.{ .{ .rows = 2, .n = 128, .k = IHD }, .{ .rows = 4, .n = 135, .k = IHD } },
     });
     try kit.add(set, IdxTile, &tile_l, .{}, .{
         .name = "dsv41 idx_tile (wide indexer, 8x8 matrices)",
@@ -5693,6 +5769,14 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
         defer _ = mlx.mlx_array_free(got);
         try Expect.same(r.c, r.bytes, &.{got});
     }
+    {
+        const r = try ours(IdxTileSlots, a, &idx_tile_slots_l, .{}, .{ .rows = 3, .n = 135, .k = IHD });
+        const seens = [_]i32{ @intFromFloat(r.c.in(2)[1]), @intFromFloat(r.c.in(2)[3]), @intFromFloat(r.c.in(2)[5]) };
+        const rgs = [_]i32{ @intFromFloat(r.c.in(2)[2]), @intFromFloat(r.c.in(2)[4]), @intFromFloat(r.c.in(2)[6]) };
+        const got = try bs.scoreIdxChunk(m.s, r.c.args[0], r.c.args[1], @floatCast(r.c.in(3)[0]), r.c.args[4..7], &seens, &rgs, 135);
+        defer _ = mlx.mlx_array_free(got);
+        try Expect.same(r.c, r.bytes, &.{got});
+    }
     inline for (.{ false, true }) |comp| {
         const g: AttnGeo = .{};
         const shape: Shape = if (comp) .{ .rows = 2, .n = 16, .k = 32 } else .{ .rows = 2, .n = 16, .k = 0 };
@@ -5811,7 +5895,7 @@ test "kernel contract dsv41: batched slot kernels pass gates 1-4" {
     for (set.kernels.items) |k| {
         if (std.mem.indexOf(u8, k.spec.name, "_slots") != null) try mine.append(a, k);
     }
-    try std.testing.expectEqual(@as(usize, 3), mine.items.len);
+    try std.testing.expectEqual(@as(usize, 4), mine.items.len);
     var t: kc.gates.Tally = .{};
     try kc.gates.runAll(a, mine.items, 0xc0de, &t);
     try std.testing.expectEqual(mine.items.len, t.passed);

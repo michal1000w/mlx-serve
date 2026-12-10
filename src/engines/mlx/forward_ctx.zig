@@ -154,6 +154,9 @@ pub const ForwardCtx = struct {
     /// (prefill), `qsaVerifyGatherAttn` (S = 2..15) and `qsaDecodeGatherAttn`
     /// (S == 1); set INSTEAD of `qsa_mask`. Null-ctx = not selected.
     qsa_blocks: mlx.mlx_array = .{ .ctx = null },
+    /// Stacked `[N, 1, kb]` int32 block selections built by the batched sparse indexer fast path.
+    /// Freed by `qwen4AttnProjected`'s layer defer; null-ctx on non-batched or serial-fallback steps.
+    qsa_batched_blocks: mlx.mlx_array = .{ .ctx = null },
     /// Which QSA arm served each full-attention call of THIS request. The
     /// `[qsa-arms]` line is a per-request meter, so the tally is owned by the
     /// seam that logs it (`Generator.logQsaArms` over the Generator's own

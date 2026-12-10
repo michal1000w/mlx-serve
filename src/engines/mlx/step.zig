@@ -11,6 +11,7 @@ const sleep_inhibit = @import("runtime/sleep_inhibit.zig");
 const testing = std.testing;
 
 const slotHoldsForMemory = @import("admission/pending.zig").slotHoldsForMemory;
+const trimPromiseToResident = @import("admission/pending.zig").trimPromiseToResident;
 const releasePromise = @import("admission/pending.zig").releasePromise;
 const AdmitCand = @import("admission/pending.zig").AdmitCand;
 const admitPendingTick = @import("admission/pending.zig").admitPendingTick;
@@ -99,8 +100,8 @@ pub const AdmitOutcome = enum {
 /// publish and move into `decoding`. The caller holds the slot's `in_pass`.
 pub fn prefillAdmitted(sch: *Scheduler, slot: *Slot) AdmitOutcome {
     const outcome = admitAndPrefill(sch, slot);
-    // Only a slot in `decoding` reaches the cull that releases its promise; a requeued one is billed again.
-    if (outcome != .decoding) releasePromise(sch, slot);
+    // Only a slot in `decoding` reaches the cull that releases its promise; trim one-time prefill scratch immediately.
+    if (outcome != .decoding) releasePromise(sch, slot) else trimPromiseToResident(sch, slot);
     return outcome;
 }
 

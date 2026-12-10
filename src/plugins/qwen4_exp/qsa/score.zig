@@ -4,6 +4,7 @@
 const std = @import("std");
 const env = @import("../../../env.zig");
 const crt = @import("../../../sdk/util/crt.zig");
+const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const history = @import("history.zig");
@@ -48,6 +49,80 @@ fn qsaDumpBlocksPath() ?[]const u8 {
     const s = std.mem.sliceTo(raw, 0);
     qsa_dump_blocks_cached = s;
     return s;
+}
+
+pub fn qsaDumpEnabled() bool {
+    return qsaDumpBlocksPath() != null;
+}
+
+pub const QSA_SCORE_SLOTS_MAX: usize = 24;
+pub const QSA_SCORE_SLOTS_SOURCE = kernelSource("plugins/qwen4_exp/kernels/qsa_score_slots.metal");
+pub const QSA_SCORE_SLOTS_INS = blk: {
+    var nm: [2 + QSA_SCORE_SLOTS_MAX][*:0]const u8 = undefined;
+    nm[0] = "q";
+    nm[1] = "meta";
+    for (0..QSA_SCORE_SLOTS_MAX) |i| nm[2 + i] = std.fmt.comptimePrint("p{d}", .{i});
+    break :blk nm;
+};
+
+var qsa_score_slots_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+fn getQsaScoreSlotsKernel() !mlx.mlx_fast_metal_kernel {
+    if (qsa_score_slots_kernel) |k| return k;
+    const outs = [_][*:0]const u8{"scores"};
+    const iv = mlx.mlx_vector_string_new_data(&QSA_SCORE_SLOTS_INS, QSA_SCORE_SLOTS_INS.len);
+    defer _ = mlx.mlx_vector_string_free(iv);
+    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+    defer _ = mlx.mlx_vector_string_free(ov);
+    const k = mlx.mlx_fast_metal_kernel_new("msv_qsa_score_slots", iv, ov, QSA_SCORE_SLOTS_SOURCE, "", true, false);
+    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    qsa_score_slots_kernel = k;
+    return k;
+}
+
+/// Multi-slot portable SIMD QSA block scoring for 1..24 slots (`[1, G, max_nb]` f32, `-FLT_MAX` past `nbs[s]`).
+/// Reads bf16 `q` (`[N_total, 4, 1, 128]` or `[N_total, 4, 128]`) and per-slot bf16 `qsa_pooled` directly,
+/// eliminating the f32 score bank on non-NAX GPUs.
+pub fn qsaScoreSlots(
+    s: mlx.mlx_stream,
+    q_rope: mlx.mlx_array,
+    pooleds: []const mlx.mlx_array,
+    nbs: []const i32,
+    row_globals: []const i32,
+    max_nb: c_int,
+) !mlx.mlx_array {
+    const g = pooleds.len;
+    std.debug.assert(g > 0 and g <= QSA_SCORE_SLOTS_MAX and nbs.len == g and row_globals.len == g and max_nb > 0);
+    const kern = try getQsaScoreSlotsKernel();
+    var meta_h: [1 + QSA_SCORE_SLOTS_MAX * 2]i32 = @splat(0);
+    meta_h[0] = max_nb;
+    for (0..g) |i| {
+        meta_h[1 + i * 2] = nbs[i];
+        meta_h[2 + i * 2] = row_globals[i];
+    }
+    const meta = mlx.mlx_array_new_data(&meta_h, &[_]c_int{@intCast(meta_h.len)}, 1, .int32);
+    defer _ = mlx.mlx_array_free(meta);
+
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, @intCast(g), max_nb }, 3, .float32));
+    const tg_y: c_int = @divTrunc(max_nb + 31, 32);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 256, tg_y, @intCast(g)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+
+    var vals: [QSA_SCORE_SLOTS_INS.len]mlx.mlx_array = undefined;
+    vals[0] = q_rope;
+    vals[1] = meta;
+    for (0..QSA_SCORE_SLOTS_MAX) |i| vals[2 + i] = if (i < g) pooleds[i] else pooleds[0];
+    const iv = mlx.mlx_vector_array_new_data(&vals, vals.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+    return out;
 }
 
 pub fn qsaDumpQsaBlocks(layer: u32, row0: c_int, rows: c_int, kb: c_int, blocks: mlx.mlx_array) void {
