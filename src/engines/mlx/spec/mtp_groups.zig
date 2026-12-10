@@ -66,6 +66,9 @@ pub fn slotMtpGroupable(slot: *const Slot) bool {
 }
 
 pub const Planner = @import("mtp_group_planner.zig");
+pub const WideMtp = @import("mtp_wide.zig");
+const system = @import("../../../sdk/util/system.zig");
+const MTP_GROUP_ROWS_MAX = @import("mtp/round.zig").MTP_GROUP_ROWS_MAX;
 const qmv_rows = @import("../../../sdk/blocks/linear/qmv_rows.zig");
 
 pub fn plannerShape(slots: []const *Slot, widths: []const u8) group_cost_mod.GroupShape {
@@ -465,10 +468,224 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
     }
     if (changed or prime or probe) log.info("[mtp-planner] rows={d} widths={any} action={s} predicted_ms={d:.2} rate={d:.1} plain={d:.1}\n", .{ active.len, decision.widths[0..active.len], if (prime) "prime" else if (recovering) "recover" else if (probe) "calibrate" else "choose", decision.upper_ms, decision.rate, decision.plain_rate });
     if (pn > 0) {
-        try runBatchedMtpHeadTick(sch, positives[0..pn]);
+        _ = try runBatchedMtpHeadTick(sch, positives[0..pn]);
     }
     if (zn > 0) try runBatchedDecodeTick(sch, plains[0..zn]);
     return true;
+}
+
+var wide_mtp_engaged_logged = false;
+
+fn wideMtpMaxRows(xfm: *const Transformer, depth: u8) usize {
+    var gdn_layers: usize = 0;
+    if (xfm.qwen4Trunk()) |t| {
+        for (t.moe_layers) |lw| if (lw.is_linear) {
+            gdn_layers += 1;
+        };
+    } else if (xfm.moe_layers) |layers| {
+        for (layers) |lw| if (lw.is_linear) {
+            gdn_layers += 1;
+        };
+    }
+    const cfg = &xfm.config;
+    const hk: usize = @intCast(cfg.linear_num_key_heads);
+    const hv: usize = @intCast(cfg.linear_num_value_heads);
+    const dk: usize = @intCast(cfg.linear_key_head_dim);
+    const dv: usize = @intCast(cfg.linear_value_head_dim);
+    const elem_bytes: usize = switch (xfm.ssmStateDtype()) {
+        .float32 => 4,
+        else => 2,
+    };
+    const vocab: usize = @intCast(cfg.vocab_size);
+    const readonly_wide = if (xfm.qwen4Trunk()) |t|
+        @import("../modules/call.zig").call("qwen4_wide_verify_model_eligible", .{t})
+    else
+        false;
+    return WideMtp.maxRowsForMemory(
+        system.deviceWorkingSet(),
+        system.memoryNow().active,
+        gdn_layers,
+        hk,
+        hv,
+        dk,
+        dv,
+        elem_bytes,
+        vocab,
+        depth,
+        readonly_wide,
+    );
+}
+
+/// Wide uniform-depth batched MTP (`N = 9..128`) on `qwen4_exp`: guarded by `WideMtpController`
+/// against plain batched decode and clamped by `wideMtpMaxRows` to keep verify transient capture safe.
+pub fn tryWideMtpTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
+    if (!Planner.enabled() or active.len <= Planner.MAX_ROWS or active.len > MTP_GROUP_ROWS_MAX) return false;
+    const xfm = active[0].model.transformer orelse return false;
+    if ((xfm.qwen4Trunk() orelse return false).qwen4_mtp == null) return false;
+    var default_depth = WideMtp.defaultDepthFor(active.len);
+    if (depth_bounds.active.pinned()) |d| {
+        default_depth = @intCast(@min(d, Planner.MAX_DEPTH));
+    } else {
+        default_depth = @intCast(depth_bounds.plannerWidth(default_depth, Planner.MAX_DEPTH, depth_bounds.active));
+    }
+    var ram_cap = wideMtpMaxRows(xfm, default_depth);
+    // On tight-RAM Macs where depth 3 exceeds the capture budget, step down to depth 2 if allowed.
+    if (active.len > ram_cap and default_depth > 2 and depth_bounds.active.pinned() == null and depth_bounds.active.min <= 2) {
+        default_depth = 2;
+        ram_cap = wideMtpMaxRows(xfm, default_depth);
+    }
+    if (active.len > ram_cap) return false;
+    const n_bucket = WideMtp.sizeBucket(active.len) orelse return false;
+
+    var caps: [MTP_GROUP_ROWS_MAX]u8 = undefined;
+    var caches_buf: [MTP_GROUP_ROWS_MAX]*const KVCache = undefined;
+    var kv_lens: [MTP_GROUP_ROWS_MAX]u32 = undefined;
+    var has_mtp = false;
+    var pending_pipeline = false;
+    var pending_draft = false;
+    var max_seq_offset: usize = 0;
+    for (active, 0..) |slot, i| {
+        if (slot.model != active[0].model or !slot.allow_batch_mtp) return false;
+        const gen = if (slot.legacy_gen) |*g| g else return false;
+        if (gen.ctx.mrope_pos != null) return false;
+        pending_pipeline = pending_pipeline or gen.has_pending_logits or gen.has_pending_token;
+        pending_draft = pending_draft or gen.mtp_pre_draft != null;
+        const why = @import("../scheduler.zig").batchVerdict(sch, slot);
+        const mtp_row = why == .spec_active and slotMtpGroupable(slot);
+        if (why != .ok and !mtp_row) return false;
+        has_mtp = has_mtp or mtp_row;
+        const cap = if (mtp_row) @min(@min(if (gen.mtp_depth > 0) gen.mtp_depth else @max(1, gen.mtp_depth_current), Planner.MAX_DEPTH), gen.max_tokens -| gen.completion_tokens -| 1) else 0;
+        caps[i] = @intCast(cap);
+        caches_buf[i] = &slot.cache;
+        max_seq_offset = @max(max_seq_offset, slot.moe_seq_offset);
+    }
+    if (!has_mtp) return false;
+
+    fillGroupPadWasteKvLens(caches_buf[0..active.len], active[0].model.config, 1, kv_lens[0..active.len]);
+    const ctx_max = groupCtxMax(caches_buf[0..active.len]);
+    std.sort.insertion(u32, kv_lens[0..active.len], {}, std.sort.asc(u32));
+    if (groupKeepCount(kv_lens[0..active.len], groupAttendsPerSlot(active[0]), ctx_max) != active.len) return false;
+
+    const entry = Planner.entry(pending_pipeline, pending_draft);
+    if (entry == .wait_predraft) {
+        for (active) |slot| slot.legacy_gen.?.mtp_planner_pending = true;
+        return false;
+    }
+    if (entry == .drain) {
+        for (active, caps[0..active.len]) |slot, cap| {
+            const gen = &slot.legacy_gen.?;
+            if (gen.mtp != null) try gen.mtpDetachHead(slot.allocator, true);
+            if (cap > 0) plannerOwn(xfm, gen);
+            slot.planner_plain_transition = true;
+            slot.mtp_plain_tick = cap > 0;
+        }
+        try runBatchedDecodeTick(sch, active);
+        return true;
+    }
+
+    var live: [MTP_GROUP_ROWS_MAX]*Slot = undefined;
+    var count: usize = 0;
+    for (active) |slot| {
+        const gen = &slot.legacy_gen.?;
+        if (try loopGuardTick(sch, slot, gen)) continue;
+        if (try gen.checkStop()) {
+            finishSlot(sch, slot, gen.finish_reason);
+            continue;
+        }
+        live[count] = slot;
+        count += 1;
+    }
+    if (count != active.len) {
+        if (count > 0) try runDecodeTick(sch, live[0..count]);
+        return true;
+    }
+
+    for (active, caps[0..active.len]) |slot, cap| if (cap > 0) {
+        plannerOwn(xfm, &slot.legacy_gen.?);
+    };
+
+    const kv_bucket: usize = @intCast(xfm.round_cost.bucketOf(@intCast(max_seq_offset)));
+    const priceable = tickPriceable(active);
+    const decision: WideMtp.Decision = if (depth_bounds.active.pinned()) |d|
+        if (d > 0) .{ .speculate = @intCast(@min(d, Planner.MAX_DEPTH)) } else .plain
+    else
+        xfm.wide_mtp.decide(n_bucket, kv_bucket, default_depth);
+
+    switch (decision) {
+        .plain => {
+            for (active) |slot| {
+                const gen = &slot.legacy_gen.?;
+                if (gen.mtp != null) try gen.mtpDetachHead(slot.allocator, true);
+                slot.mtp_plain_tick = false;
+            }
+            var plain_sw = io_util.Stopwatch.init(active[0].legacy_gen.?.timer.io);
+            try runBatchedDecodeTick(sch, active);
+            if (priceable) {
+                var all_live = true;
+                for (active) |slot| if (slot.state != .decoding or slot.cancelled.load(.acquire)) {
+                    all_live = false;
+                    break;
+                };
+                if (all_live) {
+                    const wall_ms = @as(f32, @floatFromInt(plain_sw.read())) / @as(f32, std.time.ns_per_ms);
+                    xfm.wide_mtp.observePlain(n_bucket, kv_bucket, wall_ms, active.len);
+                }
+            }
+            return true;
+        },
+        .speculate => |depth| {
+            var any_stale = false;
+            for (active, caps[0..active.len]) |slot, cap| {
+                if (cap > 0 and slot.legacy_gen.?.mtp_hidden_stale) {
+                    any_stale = true;
+                    break;
+                }
+            }
+            if (any_stale) {
+                for (active, caps[0..active.len]) |slot, cap| {
+                    const gen = &slot.legacy_gen.?;
+                    if (gen.mtp != null) try gen.mtpDetachHead(slot.allocator, true);
+                    slot.planner_plain_transition = true;
+                    slot.mtp_plain_tick = cap > 0;
+                }
+                try runBatchedDecodeTick(sch, active);
+                return true;
+            }
+
+            var positives: [MTP_GROUP_ROWS_MAX]*Slot = undefined;
+            var plains: [MTP_GROUP_ROWS_MAX]*Slot = undefined;
+            var pn: usize = 0;
+            var zn: usize = 0;
+            for (active, caps[0..active.len]) |slot, cap| {
+                const gen = &slot.legacy_gen.?;
+                const row_w: u8 = if (cap > 0) @intCast(depth_bounds.plannerWidth(@min(depth, cap), cap, depth_bounds.active)) else 0;
+                // Keep wide verify uniform (`row_w == depth`) so one finishing slot near `max_tokens`
+                // never forces ragged fallback, `ssm_group` flush, and full `state_seq` RAM spikes.
+                if (row_w == depth) {
+                    gen.mtp_planner_width = row_w;
+                    positives[pn] = slot;
+                    pn += 1;
+                } else {
+                    if (gen.mtp != null) try gen.mtpDetachHead(slot.allocator, true);
+                    slot.mtp_plain_tick = false;
+                    plains[zn] = slot;
+                    zn += 1;
+                }
+            }
+            if (pn > 0) {
+                if (!wide_mtp_engaged_logged) {
+                    wide_mtp_engaged_logged = true;
+                    log.info("[mtp-wide] engaged: rows={d} depth={d} cap={d}\n", .{ pn, depth, ram_cap });
+                }
+                const res = try runBatchedMtpHeadTick(sch, positives[0..pn]);
+                if (priceable and zn == 0 and res.completed_rows == pn and res.emitted_tokens > 0 and depth_bounds.active.pinned() == null) {
+                    xfm.wide_mtp.observeSpec(n_bucket, kv_bucket, res.wall_ms, res.emitted_tokens);
+                }
+            }
+            if (zn > 0) try runBatchedDecodeTick(sch, plains[0..zn]);
+            return true;
+        },
+    }
 }
 
 
@@ -503,7 +720,29 @@ pub fn mtpCrowdThresholdFor(slot: *const Slot) usize {
     return if (mtpRoundsStaySolo(slot)) 3 else mtpCrowdThreshold();
 }
 
-fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
+const BatchedHeadTickSummary = struct {
+    emitted_tokens: u64 = 0,
+    wall_ms: f32 = 0,
+    completed_rows: usize = 0,
+};
+
+fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !BatchedHeadTickSummary {
+    var summary: BatchedHeadTickSummary = .{};
+    var inner_err: ?anyerror = null;
+    summary = runBatchedMtpHeadTickInner(sch, group) catch |e| blk: {
+        inner_err = e;
+        break :blk .{};
+    };
+    mlx.checkErrorDecode() catch |mlx_err| {
+        log.err("[scheduler] batched mtp head tick aborted: MLX failure mid-generation ({s}) — failing these requests, the server keeps serving\n", .{@errorName(mlx_err)});
+        for (group) |slot| slot.markError(@errorName(mlx_err));
+        return .{};
+    };
+    if (inner_err) |e| return e;
+    return summary;
+}
+
+fn runBatchedMtpHeadTickInner(sch: *Scheduler, group: []*Slot) !BatchedHeadTickSummary {
     const cost_xfm = group[0].model.transformer.?;
     // The forward records its attention and MoE arms on qwen4_exp's trunk.
     const cost_trunk = cost_xfm.qwen4Trunk();
@@ -559,7 +798,7 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
             },
         }
     }
-    if (n == 0) return;
+    if (n == 0) return .{};
 
     var depth: u32 = 1;
     for (opens[0..n], 0..) |*o, i| {
@@ -586,12 +825,12 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
     const chain_lap = generate_mod.Generator.SubLap.start(generate_mod.Generator.mtpTraceOn(), gens[0].timer.io);
     generate_mod.Generator.mtpChainBuildBatched(gens[0..n], chains[0..n], 0, depth) catch |e| {
         for (live[0..n]) |slot| slot.markError(@errorName(e));
-        return;
+        return .{};
     };
     // Dispatched before the verify build so the chain's GPU time covers the build.
     generate_mod.Generator.mtpChainDispatchBatched(chains[0..n]) catch |e| {
         for (live[0..n]) |slot| slot.markError(@errorName(e));
-        return;
+        return .{};
     };
     if (chain_lap.read()) |chain_ns| {
         for (gens[0..n]) |gen| gen.mtpTraceSub(.chain, chain_ns);
@@ -617,24 +856,72 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
         vlive[vn] = live[i];
         vn += 1;
     }
-    if (vn == 0) return;
+    if (vn == 0) return .{};
 
     var sts: [MAX_BATCH_GROUP]*generate_mod.Generator.MtpRoundState = undefined;
     for (states[0..vn], 0..) |*st, i| sts[i] = st;
+    // Registered AFTER `states` defer (LIFO runs `abortWideVerify` BEFORE `states.deinit` restores KV/QSA).
+    defer cost_xfm.abortWideVerify();
     if (generate_mod.Generator.mtpGroupVerify(vgens[0..vn], sts[0..vn])) |_| {
         generate_mod.Generator.mtpGroupAccept(vgens[0..vn], sts[0..vn]) catch |e| {
             for (vlive[0..vn]) |slot| slot.markError(@errorName(e));
-            return;
+            return .{};
         };
     } else |e| {
         for (vlive[0..vn]) |slot| slot.markError(@errorName(e));
-        return;
+        return .{};
     }
-    for (states[0..vn], vgens[0..vn], vlive[0..vn]) |*st, gen, slot| {
-        if (slot.state == .errored) continue;
-        mtpFinishPublish(sch, slot, gen, st);
+    var summary: BatchedHeadTickSummary = .{};
+    if (cost_xfm.hasPendingWideVerify()) {
+        // 3-phase atomic commit: finish every row's acceptance & KV/QSA rollback, advance persistent
+        // `ssm_group` GDN/PLE states in one batched dispatch, then publish (so finishSlot/ssmGroupDrop
+        // sees committed state).
+        var results: [MAX_BATCH_GROUP]?generate_mod.Generator.DrafterStepResult = @splat(null);
+        var finished: [MAX_BATCH_GROUP]bool = @splat(false);
+        var steps: [MAX_BATCH_GROUP]i32 = @splat(0);
+        defer for (results[0..vn], vlive[0..vn]) |r, slot| {
+            if (r) |res| slot.allocator.free(res.tokens);
+        };
+        for (states[0..vn], vgens[0..vn], vlive[0..vn], 0..) |*st, gen, slot, i| {
+            if (slot.state == .errored) {
+                steps[i] = 0;
+                continue;
+            }
+            results[i] = gen.mtpRoundFinish(slot.allocator, st) catch |e| {
+                slot.markError(@errorName(e));
+                steps[i] = 0;
+                continue;
+            };
+            finished[i] = true;
+            steps[i] = @intCast(st.retained);
+        }
+        cost_xfm.commitWideVerify(steps[0..vn]) catch |e| {
+            for (vlive[0..vn]) |slot| slot.markError(@errorName(e));
+            return .{};
+        };
+        for (states[0..vn], vgens[0..vn], vlive[0..vn], 0..) |*st, gen, slot, i| {
+            if (!finished[i] or slot.state == .errored) continue;
+            const r = results[i];
+            results[i] = null;
+            publishMtpResult(sch, slot, gen, r);
+            if (slot.state == .decoding and !slot.cancelled.load(.acquire) and st.retained > 0) {
+                summary.emitted_tokens += st.retained;
+                summary.completed_rows += 1;
+            }
+        }
+    } else {
+        for (states[0..vn], vgens[0..vn], vlive[0..vn]) |*st, gen, slot| {
+            if (slot.state == .errored) continue;
+            mtpFinishPublish(sch, slot, gen, st);
+            if (slot.state == .decoding and !slot.cancelled.load(.acquire) and st.retained > 0) {
+                summary.emitted_tokens += st.retained;
+                summary.completed_rows += 1;
+            }
+        }
     }
+    summary.wall_ms = @as(f32, @floatFromInt(tick_sw.read())) / @as(f32, std.time.ns_per_ms);
     observeGroupRound(vlive[0..vn], states[0..vn], group.len, &tick_sw, head_calls_before);
+    return summary;
 }
 
 /// Group MTP slots by model (pad-waste capped like the plain group) and run one

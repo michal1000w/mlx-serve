@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
+const concatAxis1 = @import("../../../mlx/array.zig").concatAxis1;
 const log = @import("../../../sdk/util/log.zig");
 const outside_mod = @import("../outside.zig");
 const distributed_mod = @import("../../../engines/mlx/cluster/distributed.zig");
@@ -202,7 +203,7 @@ pub fn moeVerifyRowsSolo(self: *Trunk, inputs: []const mlx.mlx_array, mw: *const
 
 pub fn moeVerifyRows(self: *Trunk, inputs: []const mlx.mlx_array, mw: *const MoeMlpWeights) ![]mlx.mlx_array {
     if (!mlx.streamIsGpu(self.s) or !moeRouterFusedEnabled() or
-        inputs.len < 2 or inputs.len > 8 or self.config.hidden_size < 32 or self.config.num_experts_per_tok >= 32 or
+        inputs.len < 2 or inputs.len > MAX_BATCH_ROWS or self.config.hidden_size < 32 or self.config.num_experts_per_tok >= 32 or
         mw.shared_expert_gate_w == null or qwen4Standin().moe_shared or
         self.config.num_experts == 0 or self.config.num_experts_per_tok == 0 or
         mw.expert_bias != null or mw.router_scale != null or mw.per_expert_scale != null)
@@ -216,6 +217,29 @@ pub fn moeVerifyRows(self: *Trunk, inputs: []const mlx.mlx_array, mw: *const Moe
         if (shape.len != 3 or shape[0] != 1 or shape[1] < 1) return self.moeVerifyRowsSolo(inputs, mw);
         if (hidden == 0) hidden = shape[2] else if (shape[2] != hidden) return self.moeVerifyRowsSolo(inputs, mw);
         total_tokens += @intCast(shape[1]);
+    }
+    // Wide verify groups (> 8 slots) ride one joined moeMLP (sorted gather_qmm / rows_fused + gated shared expert).
+    if (inputs.len > 8) {
+        const joined_input = try concatAxis1(self.s, inputs);
+        defer _ = mlx.mlx_array_free(joined_input);
+        const joined_out = try self.moeMLP(joined_input, mw);
+        defer _ = mlx.mlx_array_free(joined_out);
+        const out = try self.allocator.alloc(mlx.mlx_array, inputs.len);
+        var built: usize = 0;
+        errdefer {
+            for (out[0..built]) |value| _ = mlx.mlx_array_free(value);
+            self.allocator.free(out);
+        }
+        var start: c_int = 0;
+        for (inputs, 0..) |input, row| {
+            const seq = mlx.getShape(input)[1];
+            out[row] = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out[row]);
+            try mlx.check(mlx.mlx_slice(&out[row], joined_out, &.{ 0, start, 0 }, 3, &.{ 1, start + seq, hidden }, 3, &.{ 1, 1, 1 }, 3, self.s));
+            built += 1;
+            start += seq;
+        }
+        return out;
     }
     const total_inds = total_tokens * self.config.num_experts_per_tok;
     if (total_inds / self.config.num_experts >= 4) return self.moeVerifyRowsSolo(inputs, mw);

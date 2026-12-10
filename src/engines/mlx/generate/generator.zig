@@ -795,6 +795,7 @@ pub const Generator = struct {
     pub const nextDraw = @import("../spec/dspark.zig").nextDraw;
     pub const dsparkStochasticRound = @import("../spec/dspark.zig").dsparkStochasticRound;
     pub const rollbackSsmFromCapture = @import("pipeline.zig").rollbackSsmFromCapture;
+    pub const rollbackSsmQsaOnly = @import("pipeline.zig").rollbackSsmQsaOnly;
     pub const nextPld = @import("../spec/pld.zig").nextPld;
     pub const DrafterStepResult = @import("../spec/drafter.zig").DrafterStepResult;
     pub const correctionDraw = @import("../spec/drafter.zig").correctionDraw;

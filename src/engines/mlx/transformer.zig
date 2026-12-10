@@ -162,6 +162,7 @@ pub const ssmRestore = @import("ssm/entry.zig").ssmRestore;
 pub const ssmFreeSpecCapture = @import("ssm/entry.zig").ssmFreeSpecCapture;
 pub const ssmCommitTreePath = @import("ssm/entry.zig").ssmCommitTreePath;
 pub const ssmRollbackFromCapture = @import("ssm/entry.zig").ssmRollbackFromCapture;
+pub const ssmRollbackQsaOnly = @import("ssm/entry.zig").ssmRollbackQsaOnly;
 // plugins/qwen4_exp/qsa/history.zig
 pub const QSA_RING_ROWS = @import("../../plugins/qwen4_exp/qsa/history.zig").QSA_RING_ROWS;
 pub const QsaHeadMark = @import("../../plugins/qwen4_exp/qsa/history.zig").QsaHeadMark;
@@ -416,6 +417,7 @@ pub const Transformer = struct {
     mtp_group_cost: group_cost_mod.Table = .{},
     /// The group planner's acceptance and probe progress, pooled over requests. Inference thread only.
     mtp_group_calibration: @import("spec/mtp_group_planner.zig").Calibration = .{},
+    wide_mtp: @import("spec/mtp_wide.zig").WideMtpController = .{},
     /// What a DSpark group round's verify costs on this model (`spec/dspark_group.zig`). Inference thread only.
     dspark_group_cost: @import("spec/dflash/policy.zig").GroupCost = .{},
     dspark_wide_cost: @import("spec/dflash/policy.zig").WideGroupCost = .{},
@@ -745,6 +747,9 @@ pub const Transformer = struct {
     pub const forwardRowAxisVerify = @import("batched/row_axis_verify.zig").forwardRowAxisVerify;
     pub const verifyLaps = @import("batched/row_axis_verify.zig").verifyLaps;
     pub const takeJoinedVerifyLogits = @import("batched/row_axis_verify.zig").takeJoinedVerifyLogits;
+    pub const hasPendingWideVerify = @import("batched/row_axis_verify.zig").hasPendingWideVerify;
+    pub const commitWideVerify = @import("batched/row_axis_verify.zig").commitWideVerify;
+    pub const abortWideVerify = @import("batched/row_axis_verify.zig").abortWideVerify;
     // engines/mlx/batched/caps.zig
     pub const hasRecurrentLayers = @import("batched/caps.zig").hasRecurrentLayers;
     pub const batchedGdnReady = @import("batched/caps.zig").batchedGdnReady;

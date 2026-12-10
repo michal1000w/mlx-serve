@@ -4,7 +4,7 @@ auto simd_gid = thread_position_in_threadgroup.y;
 auto tg = threadgroup_position_in_grid;
 const int in_vec_size = int(K_size);
 const int out_vec_size = int(N_size);
-constexpr int packs_per_thread = 2;
+constexpr int packs_per_thread = (BITS <= 2) ? 1 : 2;
 constexpr int pack_factor = (BITS == 3 || BITS == 5) ? 8 : (BITS == 6 ? 4 : 32 / BITS);
 constexpr int bytes_per_pack = (BITS == 3 || BITS == 6) ? 3 : (BITS == 5 ? 5 : 4);
 constexpr int values_per_thread = pack_factor * packs_per_thread;
@@ -23,7 +23,15 @@ thread U x_thread[values_per_thread];
 thread U result[4] = {0, 0, 0, 0};
 for (int k = 0; k < in_vec_size; k += block_size) {
   U sum = 0;
-  if (BITS == 3) {
+  if (BITS == 2) {
+    for (int i = 0; i < values_per_thread; i += 4) {
+      sum += U(xp[i]) + U(xp[i + 1]) + U(xp[i + 2]) + U(xp[i + 3]);
+      x_thread[i] = xp[i];
+      x_thread[i + 1] = xp[i + 1] / 4.0f;
+      x_thread[i + 2] = xp[i + 2] / 16.0f;
+      x_thread[i + 3] = xp[i + 3] / 64.0f;
+    }
+  } else if (BITS == 3) {
     for (int i = 0; i < values_per_thread; i += 8) {
       sum += U(xp[i]) + U(xp[i + 1]) + U(xp[i + 2]) + U(xp[i + 3]) + U(xp[i + 4]) + U(xp[i + 5]) + U(xp[i + 6]) + U(xp[i + 7]);
       x_thread[i] = xp[i];
@@ -74,7 +82,14 @@ for (int k = 0; k < in_vec_size; k += block_size) {
     U scv = scales_p[rr * in_vec_size_g];
     U biv = biases_p[rr * in_vec_size_g];
     U accum = 0;
-    if (BITS == 3) {
+    if (BITS == 2) {
+      for (int i = 0; i < (values_per_thread / 4); i++) {
+        accum += (x_thread[4 * i] * (wl[i] & 0x03) +
+                  x_thread[4 * i + 1] * (wl[i] & 0x0c) +
+                  x_thread[4 * i + 2] * (wl[i] & 0x30) +
+                  x_thread[4 * i + 3] * (wl[i] & 0xc0));
+      }
+    } else if (BITS == 3) {
       for (int i = 0; i < values_per_thread / 8; i++) {
         const device uint8_t* w3 = wl + 3 * i;
         thread U* x3 = x_thread + 8 * i;

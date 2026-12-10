@@ -30,10 +30,12 @@ const newEmptyKVEntry = @import("../kv/cache.zig").newEmptyKVEntry;
 const testing = @import("../kv/cache.zig").testing;
 const SSMCacheEntry = @import("../ssm/entry.zig").SSMCacheEntry;
 const SSMCacheEntrySnapshot = @import("../ssm/entry.zig").SSMCacheEntrySnapshot;
+const qsaHistoryRows = @import("../ssm/entry.zig").qsaHistoryRows;
 const ssmFreeSpecCapture = @import("../ssm/entry.zig").ssmFreeSpecCapture;
 const ssmRollbackFromCapture = @import("../ssm/entry.zig").ssmRollbackFromCapture;
 const ssmSnapshot = @import("../ssm/entry.zig").ssmSnapshot;
 const ssmSnapshotDeinit = @import("../ssm/entry.zig").ssmSnapshotDeinit;
+const SsmMergeKind = @import("../ssm/group.zig").SsmMergeKind;
 const nextSsmMemberGen = @import("../ssm/group.zig").nextSsmMemberGen;
 const Transformer = @import("../transformer.zig").Transformer;
 const deinit = @import("../transformer.zig").Transformer.deinit;
@@ -55,6 +57,8 @@ pub const VerifyRollback = struct {
     kv_marks: []KvMark,
     cache_step: usize,
     ssm: []SSMCacheEntrySnapshot,
+    ssm_kinds: []SsmMergeKind = &.{},
+    kv_qsa_only: bool = false,
     offset: usize,
 
     pub fn capture(allocator: std.mem.Allocator, fwd_gen: *u64, ctx: *ForwardCtx) !@This() {
@@ -65,6 +69,59 @@ pub const VerifyRollback = struct {
         const states = try allocator.alloc(SSMCacheEntrySnapshot, entries.len);
         for (entries, states) |*entry, *state| state.* = ssmSnapshot(entry);
         return .{ .allocator = allocator, .fwd_gen = fwd_gen, .ctx = ctx, .kv_marks = marks, .cache_step = ctx.cache.step, .ssm = states, .offset = ctx.moe_seq_offset.* };
+    }
+
+    /// Lightweight rollback for wide-batched read-only GDN verify: snapshots KV, QSA histories, and host
+    /// PLE n-gram scalars without materializing or touching `ssm_group`'s GDN/PLE GPU states.
+    pub fn captureKvQsa(allocator: std.mem.Allocator, fwd_gen: *u64, ctx: *ForwardCtx, kinds: []const SsmMergeKind) !@This() {
+        const marks = try allocator.alloc(KvMark, ctx.cache.entries.len);
+        errdefer allocator.free(marks);
+        for (ctx.cache.entries, marks) |entry, *mark| mark.* = .{ .offset = entry.offset, .initialized = entry.initialized };
+        const entries = ctx.ssm_entries orelse &.{};
+        const kinds_copy = try allocator.dupe(SsmMergeKind, kinds);
+        errdefer allocator.free(kinds_copy);
+        const states = try allocator.alloc(SSMCacheEntrySnapshot, entries.len);
+        var built: usize = 0;
+        errdefer {
+            for (states[0..built]) |*st| ssmSnapshotDeinit(st);
+            allocator.free(states);
+        }
+        for (entries, 0..) |*entry, li| {
+            var st: SSMCacheEntrySnapshot = .{
+                .conv_state = .{ .ctx = null },
+                .ssm_state = .{ .ctx = null },
+                .initialized = entry.initialized,
+            };
+            const k = if (li < kinds.len) kinds[li] else SsmMergeKind{};
+            if (k.ple) {
+                st.ple_prev = entry.ple_prev;
+                st.ple_prev_valid = entry.ple_prev_valid;
+            } else if (!k.linear) {
+                if (entry.aux_state.ctx != null) {
+                    st.aux_state = mlx.mlx_array_new();
+                    _ = mlx.mlx_array_set(&st.aux_state, entry.aux_state);
+                }
+                if (entry.qsa_pooled.ctx != null) {
+                    st.qsa_pooled = mlx.mlx_array_new();
+                    _ = mlx.mlx_array_set(&st.qsa_pooled, entry.qsa_pooled);
+                }
+                st.qsa_ratio = entry.qsa_ratio;
+                st.qsa_rows = qsaHistoryRows(entry);
+            }
+            states[li] = st;
+            built = li + 1;
+        }
+        return .{
+            .allocator = allocator,
+            .fwd_gen = fwd_gen,
+            .ctx = ctx,
+            .kv_marks = marks,
+            .cache_step = ctx.cache.step,
+            .ssm = states,
+            .ssm_kinds = kinds_copy,
+            .kv_qsa_only = true,
+            .offset = ctx.moe_seq_offset.*,
+        };
     }
 
     pub fn restore(self: *@This()) void {
@@ -84,29 +141,50 @@ pub const VerifyRollback = struct {
         self.ctx.cache.step = self.cache_step;
         self.ctx.moe_seq_offset.* = self.offset;
         if (self.ctx.ssm_entries) |entries| {
-            for (entries, self.ssm) |*entry, *saved| {
-                _ = mlx.mlx_array_free(entry.conv_state);
-                _ = mlx.mlx_array_free(entry.ssm_state);
-                ssmFreeSpecCapture(entry);
-                ssmFreeQsaState(entry);
-                entry.conv_state = saved.conv_state;
-                entry.ssm_state = saved.ssm_state;
-                entry.aux_state = saved.aux_state;
-                entry.qsa_pooled = saved.qsa_pooled;
-                saved.conv_state = .{ .ctx = null };
-                saved.ssm_state = .{ .ctx = null };
-                saved.aux_state = .{ .ctx = null };
-                saved.qsa_pooled = .{ .ctx = null };
-                entry.initialized = saved.initialized;
-                entry.qsa_ratio = saved.qsa_ratio;
-                entry.qsa_hist_rows = saved.qsa_rows;
-                entry.ple_prev = saved.ple_prev;
-                entry.ple_prev_valid = saved.ple_prev_valid;
-                if (entry.aux_state.ctx != null) entry.qsa_key_rows = mlx.getShape(entry.aux_state)[1];
-                if (entry.qsa_pooled.ctx != null) entry.qsa_pooled_blocks = mlx.getShape(entry.qsa_pooled)[1];
+            if (self.kv_qsa_only) {
+                for (entries, self.ssm, 0..) |*entry, *saved, li| {
+                    ssmFreeSpecCapture(entry);
+                    const k = if (li < self.ssm_kinds.len) self.ssm_kinds[li] else SsmMergeKind{};
+                    if (k.ple) {
+                        entry.ple_prev = saved.ple_prev;
+                        entry.ple_prev_valid = saved.ple_prev_valid;
+                    } else if (!k.linear) {
+                        ssmFreeQsaState(entry);
+                        entry.aux_state = saved.aux_state;
+                        entry.qsa_pooled = saved.qsa_pooled;
+                        saved.aux_state = .{ .ctx = null };
+                        saved.qsa_pooled = .{ .ctx = null };
+                        entry.qsa_ratio = saved.qsa_ratio;
+                        entry.qsa_hist_rows = saved.qsa_rows;
+                        if (entry.aux_state.ctx != null) entry.qsa_key_rows = mlx.getShape(entry.aux_state)[1];
+                        if (entry.qsa_pooled.ctx != null) entry.qsa_pooled_blocks = mlx.getShape(entry.qsa_pooled)[1];
+                    }
+                }
+            } else {
+                for (entries, self.ssm) |*entry, *saved| {
+                    _ = mlx.mlx_array_free(entry.conv_state);
+                    _ = mlx.mlx_array_free(entry.ssm_state);
+                    ssmFreeSpecCapture(entry);
+                    ssmFreeQsaState(entry);
+                    entry.conv_state = saved.conv_state;
+                    entry.ssm_state = saved.ssm_state;
+                    entry.aux_state = saved.aux_state;
+                    entry.qsa_pooled = saved.qsa_pooled;
+                    saved.conv_state = .{ .ctx = null };
+                    saved.ssm_state = .{ .ctx = null };
+                    saved.aux_state = .{ .ctx = null };
+                    saved.qsa_pooled = .{ .ctx = null };
+                    entry.initialized = saved.initialized;
+                    entry.qsa_ratio = saved.qsa_ratio;
+                    entry.qsa_hist_rows = saved.qsa_rows;
+                    entry.ple_prev = saved.ple_prev;
+                    entry.ple_prev_valid = saved.ple_prev_valid;
+                    if (entry.aux_state.ctx != null) entry.qsa_key_rows = mlx.getShape(entry.aux_state)[1];
+                    if (entry.qsa_pooled.ctx != null) entry.qsa_pooled_blocks = mlx.getShape(entry.qsa_pooled)[1];
+                }
             }
         }
-        self.ctx.ssm_member_gen = nextSsmMemberGen();
+        if (!self.kv_qsa_only) self.ctx.ssm_member_gen = nextSsmMemberGen();
         self.fwd_gen.* +%= 1;
     }
 
@@ -114,6 +192,7 @@ pub const VerifyRollback = struct {
         self.allocator.free(self.kv_marks);
         for (self.ssm) |*state| ssmSnapshotDeinit(state);
         self.allocator.free(self.ssm);
+        if (self.ssm_kinds.len > 0) self.allocator.free(self.ssm_kinds);
     }
 };
 
@@ -202,6 +281,21 @@ pub fn verifyLaps(self: *Transformer) *VerifyLaps {
 pub fn takeJoinedVerifyLogits(self: *Transformer) mlx.mlx_array {
     const t = intree.trunk(self) orelse return .{ .ctx = null };
     return t.takeJoinedVerifyLogits();
+}
+
+pub fn hasPendingWideVerify(self: *const Transformer) bool {
+    const t = intree.trunk(self) orelse return false;
+    return t.wide_verify != null;
+}
+
+pub fn commitWideVerify(self: *Transformer, steps: []const i32) !void {
+    const t = intree.inner(self) orelse return;
+    return modules.call("qwen4_commit_wide_verify", .{ t, steps });
+}
+
+pub fn abortWideVerify(self: *Transformer) void {
+    const t = intree.inner(self) orelse return;
+    modules.call("qwen4_abort_wide_verify", .{t});
 }
 
 // ── tests ──

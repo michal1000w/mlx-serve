@@ -48,7 +48,7 @@ pub fn msvQmvRows(
     group_size: u32,
 ) !?mlx.mlx_array {
     if (!mlx.streamIsGpu(s)) return null;
-    if (bits < 3 or bits > 8 or bits == 7) return null;
+    if (bits < 2 or bits > 8 or bits == 7) return null;
     if (sc.ctx == null or bi.ctx == null) return null;
     const xd = mlx.mlx_array_dtype(x);
     if (xd != .bfloat16 and xd != .float16) return null;
@@ -60,9 +60,9 @@ pub fn msvQmvRows(
     var i: usize = 0;
     while (i + 1 < xsh.len) : (i += 1) nrows *= xsh[i];
     if (nrows < 2 or nrows > 16) return null;
-    // MLX qmv_fast's packs: two per thread, 8 values per 3/5 bytes at 3/5 bits, 4 per 3 at 6.
+    // MLX qmv_fast's packs: one pack per thread at 2 bits, two otherwise (8 values per 3/5 bytes at 3/5 bits, 4 per 3 at 6).
     const vpt: c_int = switch (bits) {
-        3, 5 => 16,
+        2, 3, 5 => 16,
         6 => 8,
         else => @intCast((32 / bits) * 2),
     };

@@ -27,6 +27,7 @@ const Slot = @import("slot.zig").Slot;
 const slotMtpGroupable = @import("spec/mtp_groups.zig").slotMtpGroupable;
 const Planner = @import("spec/mtp_groups.zig").Planner;
 const tryPlannerTick = @import("spec/mtp_groups.zig").tryPlannerTick;
+const tryWideMtpTick = @import("spec/mtp_groups.zig").tryWideMtpTick;
 const mtpCrowdThresholdFor = @import("spec/mtp_groups.zig").mtpCrowdThresholdFor;
 const runMtpGroups = @import("spec/mtp_groups.zig").runMtpGroups;
 const dspark_group = @import("spec/dspark_group.zig");
@@ -92,6 +93,7 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
             slot.planner_force_plain = false;
         };
         if (try tryPlannerTick(sch, active)) return;
+        if (try tryWideMtpTick(sch, active)) return;
         for (active) |slot| if (slot.legacy_gen) |*gen| {
             if (gen.mtp_planner_owned) slot.planner_force_plain = true;
         };

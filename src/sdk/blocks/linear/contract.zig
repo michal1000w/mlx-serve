@@ -129,7 +129,7 @@ const Qmm = struct {
             .rows => {
                 // MLX qmv_fast's packs: a thread's values sit inside one group, a block is 32 threads of them.
                 const vpt: usize = switch (self.bits) {
-                    3, 5 => 16,
+                    2, 3, 5 => 16,
                     6 => 8,
                     else => (32 / self.bits) * 2,
                 };
@@ -436,7 +436,7 @@ fn depthK(shape: Shape) usize {
 /// A registration's spec: `tiles` and `served` in the lane's own row units.
 fn qmmSpec(comptime name: []const u8, q: Qmm, served: []const Shape, replaces: ?[]const u8) spec.Spec {
     const vpt: usize = switch (q.bits) {
-        3, 5 => 16,
+        2, 3, 5 => 16,
         6 => 8,
         else => (32 / q.bits) * 2,
     };
@@ -462,18 +462,22 @@ fn qmmSpec(comptime name: []const u8, q: Qmm, served: []const Shape, replaces: ?
 
 pub fn register(set: *kc.Set) !void {
     const a = set.a;
-    // The row-axis qmv (MTP head rows, lm head rows): every packed width at g64, g32 and g128 at 4-bit, f16.
+    // The row-axis qmv (MTP head rows, lm head rows): every packed width at g64, g32 and g128 at 2/4-bit, f16.
     const rows_served: []const Shape = &.{ .{ .rows = 2, .n = 512, .k = 2560 }, .{ .rows = 16, .n = 2560, .k = 2560 }, .{ .rows = 4, .n = 640, .k = 2560 } };
     const per_row = "quantized_matmul (MLX qmv) per row";
-    inline for (.{ 3, 4, 5, 6, 8 }) |bits| {
+    inline for (.{ 2, 3, 4, 5, 6, 8 }) |bits| {
         const q = Qmm.init(a, &rows_launch, .rows, bits, 64, 0);
         try set.add(Qmm, q, qmmSpec(std.fmt.comptimePrint("qmv_rows bf16 ({d}-bit g64)", .{bits}), q, rows_served, per_row), null);
     }
     inline for (.{ 32, 128 }) |gs| {
+        const q2 = Qmm.init(a, &rows_launch, .rows, 2, gs, 0);
+        try set.add(Qmm, q2, qmmSpec(std.fmt.comptimePrint("qmv_rows bf16 (2-bit g{d})", .{gs}), q2, rows_served, per_row), null);
         const q = Qmm.init(a, &rows_launch, .rows, 4, gs, 0);
         try set.add(Qmm, q, qmmSpec(std.fmt.comptimePrint("qmv_rows bf16 (4-bit g{d})", .{gs}), q, rows_served, per_row), null);
     }
     {
+        const q2f = Qmm.init(a, &rows_launch, .rows, 2, 64, 0).withDtype(.float16);
+        try set.add(Qmm, q2f, qmmSpec("qmv_rows f16 (2-bit g64)", q2f, rows_served, per_row), null);
         const q = Qmm.init(a, &rows_launch, .rows, 4, 64, 0).withDtype(.float16);
         try set.add(Qmm, q, qmmSpec("qmv_rows f16 (4-bit g64)", q, rows_served, per_row), null);
     }

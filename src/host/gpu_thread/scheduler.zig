@@ -37,6 +37,8 @@ const CacheImportOutcome = requests.CacheImportOutcome;
 
 /// Most slots one batched decode tick advances.
 pub const MAX_BATCH_GROUP = 512;
+/// Maximum pending requests admitted into one prefill pass (`Scheduler.prefilling` / `to_prefill`).
+pub const PREFILL_ADMIT_MAX: usize = 64;
 
 /// Why a slot decodes serially beside company (`decode_serial_total{reason}`).
 pub const BatchVerdict = enum {
@@ -384,7 +386,7 @@ pub const Scheduler = struct {
     /// The batch the inference thread took out of `pending` and is prefilling (`queue_mu`): in
     /// neither queue, so `cancelAllInFlight` reads it here or SIGTERM waits out the whole prefill.
     /// Live entries are `[prefilling_from, n_prefilling)`; each holds `in_pass` while listed.
-    prefilling: [16]*Slot = undefined,
+    prefilling: [PREFILL_ADMIT_MAX]*Slot = undefined,
     prefilling_from: usize = 0,
     n_prefilling: usize = 0,
     started: std.atomic.Value(bool),

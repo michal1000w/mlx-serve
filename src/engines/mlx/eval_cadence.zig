@@ -93,11 +93,12 @@ pub fn evalCadencePoint(h: mlx.mlx_array, ssm_entries: ?[]SSMCacheEntry) !void {
 /// Fire the ladder at this layer boundary, if it is one. `h` is the live
 /// residual; handing it to `mlx_async_eval` starts every op it depends on.
 pub fn ladderStep(self: *Transformer, h: mlx.mlx_array, layer_idx: usize, seq_len: c_int) void {
+    if (seq_len != 1) return;
     ladderStepMulti(&.{h}, self.decode_async_ladder, layer_idx, seq_len);
 }
 
 pub fn ladderStepMulti(arrs: []const mlx.mlx_array, stride: u32, layer_idx: usize, seq_len: c_int) void {
-    if (seq_len != 1) return;
+    if (seq_len < 1 or seq_len > 8) return;
     if (stride == 0) return;
     if ((layer_idx + 1) % stride != 0) return;
     const vec = mlx.mlx_vector_array_new_data(arrs.ptr, arrs.len);

@@ -1362,7 +1362,7 @@ const BatchedStep = struct {
             },
             .stress => {
                 for (0..CH) |ch| self.cw[ch * 4 ..][0..4].* = .{ 0, 0, 0, 1 };
-                @memset(self.qkv, 16);
+                for (self.qkv) |*x| x.* = if (c.reads == .wide) @floatFromInt(rng.intRangeAtMost(i32, 16, 64)) else 16;
                 @memset(self.b_in, 16);
                 @memset(self.a_in, 0);
                 @memset(self.dtb, 0);
@@ -1581,6 +1581,682 @@ fn registerBatchedStep(set: *kc.Set) !void {
     try addBatchedStep(set, "gdn_decode_fused_step bf16 swish strided, f32 state (state)", .{ .st = f32s, .reads = .wide, .swish = true, .strided = true }, &.{ 2, 8 });
     try addBatchedStep(set, "gdn_decode_fused_step f16 swish, f32 state (gated, conv)", .{ .dt = f16s, .st = f32s, .reads = .act, .swish = true }, &.{2});
     try addBatchedStep(set, "gdn_decode_fused_step f16 swish, f32 state (state)", .{ .dt = f16s, .st = f32s, .reads = .wide, .swish = true }, &.{2});
+    try registerBatchedVerify(set);
+    try registerBatchedCommit(set);
+}
+
+const BatchedVerifyCfg = struct {
+    dt: mlx.mlx_dtype = .bfloat16,
+    st: mlx.mlx_dtype = .float32,
+    tl: c_int = 4,
+    reads: Reads = .act,
+    swish: bool = false,
+    strided: bool = false,
+    alog_f32: bool = false,
+
+    fn gt(c: BatchedVerifyCfg) mlx.mlx_dtype {
+        return dec.gateDtype(c.dt, c.st);
+    }
+
+    fn outElem(c: BatchedVerifyCfg) spec.Elem {
+        const dt = if (c.reads == .wide) .float32 else c.dt;
+        return switch (dt) {
+            .bfloat16 => .bf16,
+            .float16 => .f16,
+            .float32 => .f32,
+            else => unreachable,
+        };
+    }
+
+    fn readsIdx(c: BatchedVerifyCfg, i: usize) bool {
+        return switch (c.reads) {
+            .all => true,
+            .act => i == 0 or i == 4,
+            .wide => i >= 1 and i <= 3,
+        };
+    }
+};
+
+fn batchedVerifyLaunch(comptime tl: c_int) metal.Launch {
+    return .{
+        .name = "msv_gdn_verify_batched",
+        .inputs = &.{ "qkv", "z", "a_in", "b_in", "conv_state", "state_in", "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "norm_w", "eps" },
+        .outputs = &.{ "gated", "pk", "pv", "pg", "conv_in" },
+        .source = dec.VERIFY_BATCHED_SOURCE,
+        .header = dec.HEADER,
+        .tg_bytes = @as(u32, @intCast(tl)) * (DK + DK + DV + DV + 2) * 4,
+        .m1 = 1024,
+        .m2 = 1024,
+    };
+}
+
+const batched_verify_launch_2 = batchedVerifyLaunch(2);
+const batched_verify_launch_4 = batchedVerifyLaunch(4);
+const batched_verify_launch_8 = batchedVerifyLaunch(8);
+
+fn verifyLaunchFor(tl: c_int) *const metal.Launch {
+    return switch (tl) {
+        2 => &batched_verify_launch_2,
+        4 => &batched_verify_launch_4,
+        8 => &batched_verify_launch_8,
+        else => unreachable,
+    };
+}
+
+const BatchedVerify = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    cfg: BatchedVerifyCfg,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    qkv: []f64 = &.{},
+    z: []f64 = &.{},
+    a_in: []f64 = &.{},
+    b_in: []f64 = &.{},
+    cs: []f64 = &.{},
+    cw: []f64 = &.{},
+    alog: []f64 = &.{},
+    dtb: []f64 = &.{},
+    s0: []f64 = &.{},
+    nw: []f64 = &.{},
+    qsc: f64 = 0,
+    ksc: f64 = 0,
+    eps: f64 = 1e-6,
+    args: [13]mlx.mlx_array = undefined,
+
+    fn init(a: std.mem.Allocator, cfg: BatchedVerifyCfg) BatchedVerify {
+        return .{ .rig = metal.Rig.init(a), .launch = verifyLaunchFor(cfg.tl), .cfg = cfg, .arena = .init(a) };
+    }
+
+    pub fn deinit(self: *BatchedVerify) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    pub fn geometry(self: *const BatchedVerify, shape: Shape) ?metal.Geometry {
+        if (shape.rows < 1) return null;
+        const B: c_int = @intCast(shape.rows);
+        const c = self.cfg;
+        const all_stride: c_int = CH + VD + 2 * NV;
+        var g = metal.Geometry{ .grid = .{ NV * 256, B, 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{ B, c.tl, VD }, c.dt);
+        g.out(&.{ B, c.tl, NK, DK }, .float32);
+        g.out(&.{ B, c.tl, NV, DV }, .float32);
+        g.out(&.{ B, c.tl, NV, 2 }, .float32);
+        g.out(&.{ B, 3 + c.tl, CH }, c.dt);
+        g.unread = switch (c.reads) {
+            .all => 0,
+            .act => 0b01110,
+            .wide => 0b10001,
+        };
+        g.dtype("T", c.dt);
+        g.dtype("StT", c.st);
+        g.dtype("GT", c.gt());
+        g.int("HK", NK);
+        g.int("HV", NV);
+        g.int("DK", DK);
+        g.int("DV", DV);
+        g.int("C", CH);
+        g.int("TL", c.tl);
+        if (c.strided) {
+            g.int("QS", all_stride);
+            g.int("QO", 0);
+            g.int("ZS", all_stride);
+            g.int("ZO", CH);
+            g.int("AS", all_stride);
+            g.int("AO", CH + VD);
+            g.int("BS", all_stride);
+            g.int("BO", CH + VD + NV);
+        } else {
+            g.int("QS", CH);
+            g.int("QO", 0);
+            g.int("ZS", VD);
+            g.int("ZO", 0);
+            g.int("AS", NV);
+            g.int("AO", 0);
+            g.int("BS", NV);
+            g.int("BO", 0);
+        }
+        g.int("SWISH", @intFromBool(c.swish));
+        return g;
+    }
+
+    pub fn prepare(self: *BatchedVerify, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        const B = shape.rows;
+        const c = self.cfg;
+        const TL: usize = @intCast(c.tl);
+        const BT = B * TL;
+        const dt = c.dt;
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        self.qsc = host.rt(dt, 1.0 / @as(f64, DK));
+        self.ksc = host.rt(dt, 1.0 / @sqrt(@as(f64, DK)));
+        self.eps = host.rt(.float32, 1e-6);
+
+        self.qkv = try host.uniform(a, rng, BT * CH, -2, 2, dt);
+        self.z = try host.uniform(a, rng, BT * VD, -2, 2, dt);
+        self.a_in = try host.uniform(a, rng, BT * NV, -1.5, 1.5, dt);
+        self.b_in = try host.uniform(a, rng, BT * NV, -2, 2, dt);
+        self.cs = try host.uniform(a, rng, B * 3 * CH, -2, 2, dt);
+        self.cw = try host.uniform(a, rng, CH * 4, -0.5, 0.5, dt);
+        self.alog = try host.uniform(a, rng, NV, -1.5, 0.5, if (c.alog_f32) .float32 else dt);
+        self.dtb = try host.uniform(a, rng, NV, -0.5, 0.5, dt);
+        self.s0 = try host.uniform(a, rng, B * PLANE, -0.5, 0.5, c.st);
+        self.nw = try host.uniform(a, rng, DV, 0.5, 1.5, dt);
+
+        switch (fill) {
+            .random => {},
+            .nonfinite => {
+                const vals = [_]f64{ std.math.nan(f64), std.math.inf(f64), -std.math.inf(f64) };
+                for (vals, 0..) |v, i| {
+                    self.qkv[i * DK + 3] = v;
+                    self.qkv[(NK + i) * DK + 5] = v;
+                    self.qkv[2 * NK * DK + i * DV + 7] = v;
+                    self.z[(i + 5) * DV + i] = v;
+                }
+                self.a_in[2] = std.math.nan(f64);
+                self.b_in[3] = std.math.nan(f64);
+                self.s0[(9 * DV + 3) * DK + 17] = std.math.nan(f64);
+                if (B > 1) self.s0[PLANE + (2 * DV + 1) * DK + 9] = std.math.nan(f64);
+            },
+            .stress => {
+                for (0..CH) |ch| self.cw[ch * 4 ..][0..4].* = .{ 0, 0, 0, 1 };
+                for (self.qkv) |*x| x.* = if (c.reads == .wide) @floatFromInt(rng.intRangeAtMost(i32, 16, 64)) else 16;
+                @memset(self.b_in, 16);
+                @memset(self.a_in, 0);
+                @memset(self.dtb, 0);
+                @memset(self.alog, -100);
+                @memset(self.z, 16);
+                @memset(self.nw, 1);
+                const lim: i32 = if (c.st == .float16) 7 else 255;
+                const mul: i32 = if (c.st == .float16) 16 else 256;
+                for (self.s0) |*x| x.* = @floatFromInt(rng.intRangeAtMost(i32, 1, lim) * mul);
+            },
+        }
+
+        const rig = &self.rig;
+        rig.reset();
+        const Bi: c_int = @intCast(B);
+        var qkv_arr: mlx.mlx_array = undefined;
+        var z_arr: mlx.mlx_array = undefined;
+        var a_arr: mlx.mlx_array = undefined;
+        var b_arr: mlx.mlx_array = undefined;
+        if (c.strided) {
+            const stride = CH + VD + 2 * NV;
+            const joined = try a.alloc(f64, BT * stride);
+            for (0..BT) |r| {
+                const row = joined[r * stride ..][0..stride];
+                @memcpy(row[0..CH], self.qkv[r * CH ..][0..CH]);
+                @memcpy(row[CH .. CH + VD], self.z[r * VD ..][0..VD]);
+                @memcpy(row[CH + VD .. CH + VD + NV], self.a_in[r * NV ..][0..NV]);
+                @memcpy(row[CH + VD + NV .. stride], self.b_in[r * NV ..][0..NV]);
+            }
+            const all_arr = try rig.input(dt, &.{ Bi, c.tl, @intCast(stride) }, joined);
+            qkv_arr = all_arr;
+            z_arr = all_arr;
+            a_arr = all_arr;
+            b_arr = all_arr;
+        } else {
+            qkv_arr = try rig.input(dt, &.{ Bi, c.tl, CH }, self.qkv);
+            z_arr = try rig.input(dt, &.{ Bi, c.tl, VD }, self.z);
+            a_arr = try rig.input(dt, &.{ Bi, c.tl, NV }, self.a_in);
+            b_arr = try rig.input(dt, &.{ Bi, c.tl, NV }, self.b_in);
+        }
+        self.args = .{
+            qkv_arr,
+            z_arr,
+            a_arr,
+            b_arr,
+            try rig.input(dt, &.{ Bi, 3, CH }, self.cs),
+            try rig.input(c.st, &.{ Bi, NV, DV, DK }, self.s0),
+            try rig.input(dt, &.{ CH, 4, 1 }, self.cw),
+            try rig.input(if (c.alog_f32) .float32 else dt, &.{NV}, self.alog),
+            try rig.input(dt, &.{NV}, self.dtb),
+            try rig.input(dt, &.{}, &.{self.qsc}),
+            try rig.input(dt, &.{}, &.{self.ksc}),
+            try rig.input(dt, &.{DV}, self.nw),
+            try rig.scalar(@floatCast(self.eps)),
+        };
+        return true;
+    }
+
+    pub fn run(self: *BatchedVerify) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const BatchedVerify) usize {
+        const B = self.shape.rows;
+        const TL: usize = @intCast(self.cfg.tl);
+        var n: usize = 0;
+        if (self.cfg.readsIdx(0)) n += B * TL * VD;
+        if (self.cfg.readsIdx(1)) n += B * TL * NK * DK;
+        if (self.cfg.readsIdx(2)) n += B * TL * NV * DV;
+        if (self.cfg.readsIdx(3)) n += B * TL * NV * 2;
+        if (self.cfg.readsIdx(4)) n += B * (3 + TL) * CH;
+        return n;
+    }
+
+    fn gateOf(self: *const BatchedVerify, a_in: f64, dtb: f64, alog: f64) Val {
+        const gt = self.cfg.gt();
+        const apd = host.rt(gt, host.rt(.float32, a_in + dtb));
+        if (!std.math.isFinite(apd)) {
+            const x = @exp(apd);
+            const xp1 = 1 + x;
+            const l = if (xp1 == 1) x else x * (@log(xp1) / (xp1 - 1));
+            return .{ .v = host.rt(gt, @exp(-(@exp(alog) * l))) };
+        }
+        const ex = @exp(apd);
+        const sp = std.math.log1p(ex);
+        const log_err = if (1 + ex <= 2) 0x1p-20 else 6 * U * @log(1 + ex) * 2;
+        const sp_e = 0x1p-21 * ex / (1 + ex) + 4 * U * sp + log_err + (if (ex < 0x1p-22) ex else 0);
+        const ea = @exp(alog);
+        const ea_e = 0x1p-21 * ea + (if (ea < 0x1p-126) ea else 0);
+        const p = ea * sp;
+        const p_e = ea_e * sp + ea * sp_e + U * p;
+        const gx = @exp(-p);
+        return host.round(gt, .{ .v = gx, .e = gx * std.math.expm1(p_e) + 0x1p-21 * gx });
+    }
+
+    fn emit(self: *const BatchedVerify, want: []f64, mag: ?[]f64, acc: ?spec.Accum, order: spec.Order) !void {
+        var arena = std.heap.ArenaAllocator.init(self.rig.a);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const B = self.shape.rows;
+        const c = self.cfg;
+        const TL: usize = @intCast(c.tl);
+        const dt = c.dt;
+
+        const gated_out = try a.alloc(Val, B * TL * VD);
+        const pk_out = try a.alloc(Val, B * TL * NK * DK);
+        const pv_out = try a.alloc(Val, B * TL * NV * DV);
+        const pg_out = try a.alloc(Val, B * TL * NV * 2);
+        const conv_in_out = try a.alloc(Val, B * (3 + TL) * CH);
+
+        const act = try a.alloc(Val, TL * CH);
+        const q_all = try a.alloc(Val, TL * NK * DK);
+        const k_all = try a.alloc(Val, TL * NK * DK);
+        const g_all = try a.alloc(Val, TL * NV);
+        const b_all = try a.alloc(Val, TL * NV);
+        const y_buf = try a.alloc(Val, TL * VD);
+        const st = try a.alloc(Val, DK);
+        const terms = try a.alloc(f64, DK);
+
+        for (0..B) |b| {
+            const cs_b = self.cs[b * 3 * CH ..][0 .. 3 * CH];
+            const qkv_b = self.qkv[b * TL * CH ..][0 .. TL * CH];
+            const ci_b = conv_in_out[b * (3 + TL) * CH ..][0 .. (3 + TL) * CH];
+            for (0..3) |w| for (0..CH) |ch| {
+                ci_b[w * CH + ch] = .exact(cs_b[w * CH + ch]);
+            };
+            for (0..TL) |t| for (0..CH) |ch| {
+                ci_b[(3 + t) * CH + ch] = .exact(qkv_b[t * CH + ch]);
+            };
+            for (0..TL) |t| {
+                for (0..CH) |ch| {
+                    var sum: f64 = 0;
+                    var m: f64 = 0;
+                    for (0..4) |tap| {
+                        const xv = ci_b[(t + tap) * CH + ch].v;
+                        const p = xv * self.cw[ch * 4 + tap];
+                        sum += p;
+                        m += @abs(p);
+                    }
+                    const conv = host.round(dt, .{ .v = sum, .e = spec.gamma(3, U) * m });
+                    act[t * CH + ch] = host.round(dt, host.mul(conv, host.mlxSig(dt, conv)));
+                }
+                for (0..2 * NK) |h| {
+                    const xs = act[t * CH + h * DK ..][0..DK];
+                    const inv = rmsInv(xs, 1.0 / @as(f64, DK), 1e-6, acc, order, terms);
+                    const scale = if (h < NK) self.qsc else self.ksc;
+                    const dst = if (h < NK) q_all[(t * NK + h) * DK ..][0..DK] else k_all[(t * NK + (h - NK)) * DK ..][0..DK];
+                    for (dst, xs) |*o, x| {
+                        const r = host.round(dt, host.mul(x, inv));
+                        o.* = host.round(dt, .{ .v = scale * r.v, .e = @abs(scale) * r.e });
+                    }
+                }
+                @memcpy(pk_out[(b * TL + t) * NK * DK ..][0 .. NK * DK], k_all[t * NK * DK ..][0 .. NK * DK]);
+                @memcpy(pv_out[(b * TL + t) * VD ..][0..VD], act[t * CH + 2 * NK * DK ..][0..VD]);
+                for (0..NV) |hv| {
+                    const beta_v = host.mlxSig(dt, .exact(self.b_in[(b * TL + t) * NV + hv]));
+                    const g_v = self.gateOf(self.a_in[(b * TL + t) * NV + hv], self.dtb[hv], self.alog[hv]);
+                    g_all[t * NV + hv] = g_v;
+                    b_all[t * NV + hv] = beta_v;
+                    pg_out[((b * TL + t) * NV + hv) * 2] = g_v;
+                    pg_out[((b * TL + t) * NV + hv) * 2 + 1] = beta_v;
+                }
+            }
+            for (0..NV) |hv| {
+                const hk = hv / (NV / NK);
+                for (0..DV) |dv| {
+                    const row = (b * NV + hv) * DV * DK + dv * DK;
+                    for (st, self.s0[row..][0..DK]) |*o, x| o.* = .exact(x);
+                    for (0..TL) |t| {
+                        const v_val = act[t * CH + 2 * NK * DK + hv * DV + dv];
+                        const y = step(st, k_all[(t * NK + hk) * DK ..][0..DK], q_all[(t * NK + hk) * DK ..][0..DK], v_val, g_all[t * NV + hv ..][0..1], b_all[t * NV + hv], 9, acc, order, terms);
+                        y_buf[t * VD + hv * DV + dv] = host.round(dt, y);
+                        if (t + 1 < TL) {
+                            for (st) |*s_val| s_val.* = host.round(c.st, s_val.*);
+                        }
+                    }
+                }
+                for (0..TL) |t| {
+                    const ys = y_buf[t * VD + hv * DV ..][0..DV];
+                    const inv = rmsInv(ys, 1.0 / @as(f64, DV), self.eps, acc, order, terms);
+                    for (gated_out[(b * TL + t) * VD + hv * DV ..][0..DV], ys, 0..) |*o, x, i| {
+                        const r = host.round(dt, host.mul(x, inv));
+                        const w = self.nw[i];
+                        const normed = host.round(dt, .{ .v = w * r.v, .e = @abs(w) * r.e });
+                        const zv = Val.exact(self.z[(b * TL + t) * VD + hv * DV + i]);
+                        const sig = host.mlxSig(dt, zv);
+                        o.* = if (c.swish) host.round(dt, host.mul(host.round(dt, host.mul(zv, sig)), normed)) else host.round(dt, host.mul(normed, sig));
+                    }
+                }
+            }
+        }
+
+        const outs = [_][]const Val{ gated_out, pk_out, pv_out, pg_out, conv_in_out };
+        var at: usize = 0;
+        for (outs, 0..) |buf, i| if (c.readsIdx(i)) {
+            for (buf) |v| {
+                want[at] = v.v;
+                if (mag) |m| m[at] = host.allowance(v.e);
+                at += 1;
+            }
+        };
+        std.debug.assert(at == want.len);
+    }
+
+    pub fn reference(self: *const BatchedVerify, want: []f64, mag: []f64) !void {
+        try self.emit(want, mag, null, .sequential);
+    }
+
+    pub fn simulate(self: *const BatchedVerify, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        try self.emit(out, null, acc, order);
+    }
+};
+
+fn addBatchedVerify(set: *kc.Set, comptime name: []const u8, comptime c: BatchedVerifyCfg, comptime served: []const usize) !void {
+    const sums: spec.Sums = if (c.st == .float16)
+        .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "fp16 state rounds below the fp16/bf16 sum threshold" }
+    else
+        .{ .exact = false };
+    try set.add(BatchedVerify, .init(set.a, c), .{
+        .name = name,
+        .accum = .f32,
+        .depth = host.depthOne,
+        .out = c.outElem(),
+        .served = tokens(served),
+        .sums = sums,
+    }, null);
+}
+
+fn registerBatchedVerify(set: *kc.Set) !void {
+    const f32s = mlx.mlx_dtype.float32;
+    const f16s = mlx.mlx_dtype.float16;
+    try addBatchedVerify(set, "gdn_verify_batched bf16 sigmoid tl4, f32 state (gated, conv)", .{ .st = f32s, .tl = 4, .reads = .act }, &.{ 1, 2, 4 });
+    try addBatchedVerify(set, "gdn_verify_batched bf16 sigmoid tl4, f32 state (prework)", .{ .st = f32s, .tl = 4, .reads = .wide }, &.{ 1, 2, 4 });
+    try addBatchedVerify(set, "gdn_verify_batched bf16 sigmoid tl8 strided, f32 state (gated, conv)", .{ .st = f32s, .tl = 8, .reads = .act, .strided = true }, &.{2});
+    try addBatchedVerify(set, "gdn_verify_batched bf16 sigmoid tl4, f16 state (gated, conv)", .{ .st = f16s, .tl = 4, .reads = .act, .alog_f32 = true }, &.{ 1, 2 });
+    try addBatchedVerify(set, "gdn_verify_batched bf16 swish tl2, bf16 state (gated, conv)", .{ .st = .bfloat16, .tl = 2, .reads = .act, .swish = true }, &.{2});
+    try addBatchedVerify(set, "gdn_verify_batched f16 swish tl2 strided, f32 state (gated, conv)", .{ .dt = f16s, .st = f32s, .tl = 2, .reads = .act, .swish = true, .strided = true }, &.{2});
+}
+
+const BatchedCommitCfg = struct {
+    dt: mlx.mlx_dtype = .bfloat16,
+    st: mlx.mlx_dtype = .float32,
+    tl: c_int = 4,
+    reads: Reads = .wide,
+
+    fn outElem(c: BatchedCommitCfg) spec.Elem {
+        const dt = if (c.reads == .wide) c.st else c.dt;
+        return switch (dt) {
+            .bfloat16 => .bf16,
+            .float16 => .f16,
+            .float32 => .f32,
+            else => unreachable,
+        };
+    }
+
+    fn readsIdx(c: BatchedCommitCfg, i: usize) bool {
+        return switch (c.reads) {
+            .all => true,
+            .act => i == 1,
+            .wide => i == 0,
+        };
+    }
+};
+
+const batched_commit_launch = metal.Launch{
+    .name = "msv_gdn_commit_batched",
+    .inputs = &.{ "state_in", "pk", "pv", "pg", "conv_in", "steps", "tl_arr" },
+    .outputs = &.{ "state_out", "conv_out" },
+    .source = dec.COMMIT_BATCHED_SOURCE,
+    .header = "",
+    .tg_bytes = 0,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const BatchedCommit = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    cfg: BatchedCommitCfg,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    s0: []f64 = &.{},
+    pk: []f64 = &.{},
+    pv: []f64 = &.{},
+    pg: []f64 = &.{},
+    ci: []f64 = &.{},
+    steps_i: []i32 = &.{},
+    args: [7]mlx.mlx_array = undefined,
+
+    fn init(a: std.mem.Allocator, cfg: BatchedCommitCfg) BatchedCommit {
+        return .{ .rig = metal.Rig.init(a), .launch = &batched_commit_launch, .cfg = cfg, .arena = .init(a) };
+    }
+
+    pub fn deinit(self: *BatchedCommit) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    pub fn geometry(self: *const BatchedCommit, shape: Shape) ?metal.Geometry {
+        if (shape.rows < 1) return null;
+        const B: c_int = @intCast(shape.rows);
+        const c = self.cfg;
+        var g = metal.Geometry{ .grid = .{ NV * 256, B, 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{ B, NV, DV, DK }, c.st);
+        g.out(&.{ B, 3, CH }, c.dt);
+        g.unread = switch (c.reads) {
+            .all => 0,
+            .act => 0b01,
+            .wide => 0b10,
+        };
+        g.dtype("T", c.dt);
+        g.dtype("StT", c.st);
+        g.int("HK", NK);
+        g.int("HV", NV);
+        g.int("DK", DK);
+        g.int("DV", DV);
+        g.int("C", CH);
+        return g;
+    }
+
+    pub fn prepare(self: *BatchedCommit, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        const B = shape.rows;
+        const c = self.cfg;
+        const TL: usize = @intCast(c.tl);
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+
+        self.s0 = try host.uniform(a, rng, B * PLANE, -0.5, 0.5, c.st);
+        self.pk = try host.uniform(a, rng, B * TL * NK * DK, -0.25, 0.25, .float32);
+        self.pv = try host.uniform(a, rng, B * TL * VD, -1.0, 1.0, .float32);
+        self.pg = try a.alloc(f64, B * TL * NV * 2);
+        for (0..B * TL * NV) |idx| {
+            self.pg[idx * 2] = host.rt(.float32, 0.2 + 0.7 * rng.float(f64));
+            self.pg[idx * 2 + 1] = host.rt(.float32, 0.1 + 0.8 * rng.float(f64));
+        }
+        self.ci = try host.uniform(a, rng, B * (3 + TL) * CH, -2, 2, c.dt);
+        self.steps_i = try a.alloc(i32, B);
+        for (self.steps_i, 0..) |*sv, bi| {
+            sv.* = if (B == 1) c.tl else @intCast(@mod(bi, TL + 1));
+        }
+        switch (fill) {
+            .random => {},
+            .nonfinite => {
+                // Plant non-finite values in BOTH b=0 (steps==0 passthrough) AND active rows (steps>0)
+                // so Gate 1 exercises every recurrence op and non-zero conv_out slice.
+                self.s0[(9 * DV + 3) * DK + 17] = std.math.nan(f64);
+                self.ci[3] = std.math.nan(f64);
+                const b1: usize = if (B > 1) 1 else 0;
+                const b2: usize = if (B > 2) 2 else b1;
+                self.s0[b1 * PLANE + (2 * DV + 1) * DK + 5] = std.math.nan(f64);
+                self.pk[(b1 * TL) * NK * DK + 5] = std.math.inf(f64);
+                self.pv[(b1 * TL) * VD + 7] = -std.math.inf(f64);
+                self.pg[(b1 * TL * NV + 1) * 2] = std.math.nan(f64);
+                const st1: usize = @intCast(self.steps_i[b1]);
+                self.ci[(b1 * (3 + TL) + st1) * CH + 11] = std.math.nan(f64);
+                self.pk[(b2 * TL) * NK * DK + DK + 3] = std.math.inf(f64);
+                self.pk[(b2 * TL) * NK * DK + DK + 4] = -std.math.inf(f64);
+                self.pv[(b2 * TL) * VD + DV + 9] = std.math.inf(f64);
+            },
+            .stress => {
+                @memset(self.pk, 0.125);
+                @memset(self.pv, 16.0);
+                for (0..B * TL * NV) |idx| {
+                    self.pg[idx * 2] = 1.0;
+                    self.pg[idx * 2 + 1] = 1.0;
+                }
+                const lim: i32 = if (c.st == .float16) 7 else 255;
+                const mul: i32 = if (c.st == .float16) 16 else 256;
+                for (self.s0) |*x| x.* = @floatFromInt(rng.intRangeAtMost(i32, 1, lim) * mul);
+            },
+        }
+        const steps_f = try a.alloc(f64, B);
+        for (self.steps_i, steps_f) |sv, *fv| fv.* = @floatFromInt(sv);
+        const tl_f = [_]f64{@floatFromInt(c.tl)};
+
+        const rig = &self.rig;
+        rig.reset();
+        const Bi: c_int = @intCast(B);
+        self.args = .{
+            try rig.input(c.st, &.{ Bi, NV, DV, DK }, self.s0),
+            try rig.input(.float32, &.{ Bi, c.tl, NK, DK }, self.pk),
+            try rig.input(.float32, &.{ Bi, c.tl, NV, DV }, self.pv),
+            try rig.input(.float32, &.{ Bi, c.tl, NV, 2 }, self.pg),
+            try rig.input(c.dt, &.{ Bi, 3 + c.tl, CH }, self.ci),
+            try rig.input(.int32, &.{Bi}, steps_f),
+            try rig.input(.int32, &.{1}, &tl_f),
+        };
+        return true;
+    }
+
+    pub fn run(self: *BatchedCommit) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const BatchedCommit) usize {
+        const B = self.shape.rows;
+        var n: usize = 0;
+        if (self.cfg.readsIdx(0)) n += B * PLANE;
+        if (self.cfg.readsIdx(1)) n += B * 3 * CH;
+        return n;
+    }
+
+    fn emit(self: *const BatchedCommit, want: []f64, mag: ?[]f64, acc: ?spec.Accum, order: spec.Order) !void {
+        var arena = std.heap.ArenaAllocator.init(self.rig.a);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const B = self.shape.rows;
+        const c = self.cfg;
+        const TL: usize = @intCast(c.tl);
+
+        const state_out = try a.alloc(Val, B * PLANE);
+        const conv_out = try a.alloc(Val, B * 3 * CH);
+        const st = try a.alloc(Val, DK);
+        const k_v = try a.alloc(Val, DK);
+        const q_z = try a.alloc(Val, DK);
+        @memset(q_z, .exact(0));
+        const terms = try a.alloc(f64, DK);
+
+        for (0..B) |b| {
+            const n_steps: usize = @intCast(std.math.clamp(self.steps_i[b], 0, c.tl));
+            for (0..3) |j| for (0..CH) |ch| {
+                conv_out[(b * 3 + j) * CH + ch] = .exact(self.ci[(b * (3 + TL) + (n_steps + j)) * CH + ch]);
+            };
+            for (0..NV) |hv| {
+                const hk = hv / (NV / NK);
+                for (0..DV) |dv| {
+                    const row = (b * NV + hv) * DV * DK + dv * DK;
+                    for (st, self.s0[row..][0..DK]) |*o, x| o.* = .exact(x);
+                    for (0..n_steps) |t| {
+                        const pk_off = ((b * TL + t) * NK + hk) * DK;
+                        for (k_v, self.pk[pk_off..][0..DK]) |*o, x| o.* = .exact(x);
+                        const pg_off = ((b * TL + t) * NV + hv) * 2;
+                        const gv = [_]Val{.exact(self.pg[pg_off])};
+                        const bv = Val.exact(self.pg[pg_off + 1]);
+                        const vv = Val.exact(self.pv[((b * TL + t) * NV + hv) * DV + dv]);
+                        _ = step(st, k_v, q_z, vv, &gv, bv, 9, acc, order, terms);
+                        for (st) |*s_val| s_val.* = host.round(c.st, s_val.*);
+                    }
+                    for (st, state_out[row..][0..DK]) |s_val, *o| o.* = host.round(c.st, s_val);
+                }
+            }
+        }
+
+        const outs = [_][]const Val{ state_out, conv_out };
+        var at: usize = 0;
+        for (outs, 0..) |buf, i| if (c.readsIdx(i)) {
+            for (buf) |v| {
+                want[at] = v.v;
+                if (mag) |m| m[at] = host.allowance(v.e);
+                at += 1;
+            }
+        };
+        std.debug.assert(at == want.len);
+    }
+
+    pub fn reference(self: *const BatchedCommit, want: []f64, mag: []f64) !void {
+        try self.emit(want, mag, null, .sequential);
+    }
+
+    pub fn simulate(self: *const BatchedCommit, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        try self.emit(out, null, acc, order);
+    }
+};
+
+fn addBatchedCommit(set: *kc.Set, comptime name: []const u8, comptime c: BatchedCommitCfg, comptime served: []const usize) !void {
+    const sums: spec.Sums = if (c.st == .float16)
+        .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "fp16 state rounds below the fp16/bf16 sum threshold" }
+    else
+        .{ .exact = false };
+    try set.add(BatchedCommit, .init(set.a, c), .{
+        .name = name,
+        .accum = if (c.reads == .act) .none else .f32,
+        .depth = host.depthOne,
+        .out = c.outElem(),
+        .served = tokens(served),
+        .sums = sums,
+    }, null);
+}
+
+fn registerBatchedCommit(set: *kc.Set) !void {
+    const f32s = mlx.mlx_dtype.float32;
+    const f16s = mlx.mlx_dtype.float16;
+    try addBatchedCommit(set, "gdn_commit_batched bf16, f32 state (state)", .{ .st = f32s, .reads = .wide }, &.{ 1, 2, 4 });
+    try addBatchedCommit(set, "gdn_commit_batched bf16, f32 state (conv)", .{ .st = f32s, .reads = .act }, &.{ 1, 2, 4 });
+    try addBatchedCommit(set, "gdn_commit_batched bf16, f16 state (state)", .{ .st = f16s, .reads = .wide }, &.{ 1, 2 });
+    try addBatchedCommit(set, "gdn_commit_batched bf16, bf16 state", .{ .st = .bfloat16, .reads = .all }, &.{ 1, 2 });
+    try addBatchedCommit(set, "gdn_commit_batched f16, f32 state (state)", .{ .dt = f16s, .st = f32s, .reads = .wide }, &.{2});
 }
 
 pub fn register(set: *kc.Set) !void {
@@ -1836,8 +2512,72 @@ fn batchedStepDrift(t: *BatchedStep, name: []const u8, shape: Shape) !void {
     for (theirs, 0..) |x, i| try expectSame(name, i, t.rig.output(i), x, 0, s);
 }
 
+fn batchedVerifyDrift(t: *BatchedVerify, name: []const u8, shape: Shape) !void {
+    try std.testing.expect(try t.prepare(shape, .random, 7));
+    var g = t.geometry(shape).?;
+    g.unread = 0;
+    try t.rig.launch(t.launch, g, &t.args);
+    const s = t.rig.stream();
+    const B: c_int = @intCast(shape.rows);
+    const all_stride: c_int = CH + VD + 2 * NV;
+    const args = t.args;
+    var r = (try dec.batchedVerifyReadOnly(geo_dec, .{
+        .qkv = args[0],
+        .qkv_off = 0,
+        .qkv_stride = if (t.cfg.strided) all_stride else CH,
+        .z = args[1],
+        .z_off = if (t.cfg.strided) CH else 0,
+        .z_stride = if (t.cfg.strided) all_stride else VD,
+        .a = args[2],
+        .a_off = if (t.cfg.strided) CH + VD else 0,
+        .a_stride = if (t.cfg.strided) all_stride else NV,
+        .b = args[3],
+        .b_off = if (t.cfg.strided) CH + VD + NV else 0,
+        .b_stride = if (t.cfg.strided) all_stride else NV,
+        .conv_state = args[4],
+        .ssm_state = args[5],
+        .conv_w = args[6],
+        .A_log = args[7],
+        .dt_bias = args[8],
+        .q_scale = args[9],
+        .k_scale = args[10],
+        .norm_w = args[11],
+        .eps = args[12],
+        .batch = B,
+        .tl = t.cfg.tl,
+        .swish = t.cfg.swish,
+    }, s)) orelse return error.WrapperDeclined;
+    defer r.deinit();
+    const theirs = [_]mlx.mlx_array{ r.gated, r.pk, r.pv, r.pg, r.conv_in };
+    for (theirs, 0..) |x, i| try expectSame(name, i, t.rig.output(i), x, 0, s);
+}
+
+fn batchedCommitDrift(t: *BatchedCommit, name: []const u8, shape: Shape) !void {
+    try std.testing.expect(try t.prepare(shape, .random, 7));
+    var g = t.geometry(shape).?;
+    g.unread = 0;
+    try t.rig.launch(t.launch, g, &t.args);
+    const s = t.rig.stream();
+    const B: c_int = @intCast(shape.rows);
+    const args = t.args;
+    const r = (try dec.batchedCommit(geo_dec, .{
+        .state_in = args[0],
+        .pk = args[1],
+        .pv = args[2],
+        .pg = args[3],
+        .conv_in = args[4],
+        .steps = args[5],
+        .tl_arr = args[6],
+        .batch = B,
+        .tl = t.cfg.tl,
+    }, s)) orelse return error.WrapperDeclined;
+    const theirs = [_]mlx.mlx_array{ r.ssm_state, r.conv_state };
+    defer freeAll(&theirs);
+    for (theirs, 0..) |x, i| try expectSame(name, i, t.rig.output(i), x, 0, s);
+}
+
 test "kernel contract gdn: each declared launch is the shipped wrapper's, byte for byte" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or mlx.cudaAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
     var set = kc.Set.init(a);
     defer set.deinit();
@@ -1848,6 +2588,23 @@ test "kernel contract gdn: each declared launch is the shipped wrapper's, byte f
             try recurDrift(@ptrCast(@alignCast(k.ctx)), k.spec.name, shape);
         } else if (std.mem.startsWith(u8, k.spec.name, "gdn_decode_fused_step")) {
             try batchedStepDrift(@ptrCast(@alignCast(k.ctx)), k.spec.name, shape);
+        } else if (std.mem.startsWith(u8, k.spec.name, "gdn_verify_batched")) {
+            try batchedVerifyDrift(@ptrCast(@alignCast(k.ctx)), k.spec.name, shape);
+        } else if (std.mem.startsWith(u8, k.spec.name, "gdn_commit_batched")) {
+            try batchedCommitDrift(@ptrCast(@alignCast(k.ctx)), k.spec.name, shape);
         } else try decDrift(@ptrCast(@alignCast(k.ctx)), k.spec.name, shape);
     }
+}
+
+test "kernel contract gdn: batched verify and commit pass gates 1-4" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or mlx.cudaAvailable()) return error.SkipZigTest;
+    const gates = @import("../../testing/kernel_contract/gates.zig");
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try registerBatchedVerify(&set);
+    try registerBatchedCommit(&set);
+    var t: gates.Tally = .{};
+    try gates.runAll(a, set.kernels.items, 0xc0de, &t);
+    try std.testing.expectEqual(@as(usize, 0), t.problems());
 }

@@ -41,13 +41,39 @@ pub fn materializedOwnedCopy(s: mlx.mlx_stream, x: mlx.mlx_array) !mlx.mlx_array
     return out;
 }
 
-pub fn concatAxis0(s: mlx.mlx_stream, parts: []const mlx.mlx_array) !mlx.mlx_array {
-    const vec = mlx.mlx_vector_array_new_data(parts.ptr, parts.len);
+fn concatAxisChunked(s: mlx.mlx_stream, parts: []const mlx.mlx_array, axis: c_int) !mlx.mlx_array {
+    const CHUNK: usize = 64;
+    if (parts.len <= CHUNK) {
+        const vec = mlx.mlx_vector_array_new_data(parts.ptr, parts.len);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_concatenate_axis(&out, vec, axis, s));
+        return out;
+    }
+    var chunks: [16]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (&chunks) |*c| if (c.ctx != null) {
+        _ = mlx.mlx_array_free(c.*);
+        c.* = .{ .ctx = null };
+    };
+    const span: usize = @max(CHUNK, (parts.len + chunks.len - 1) / chunks.len);
+    var n_chunks: usize = 0;
+    var start: usize = 0;
+    while (start < parts.len) : (start += span) {
+        const end = @min(start + span, parts.len);
+        chunks[n_chunks] = try concatAxisChunked(s, parts[start..end], axis);
+        n_chunks += 1;
+    }
+    const vec = mlx.mlx_vector_array_new_data(&chunks, n_chunks);
     defer _ = mlx.mlx_vector_array_free(vec);
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_concatenate_axis(&out, vec, 0, s));
+    try mlx.check(mlx.mlx_concatenate_axis(&out, vec, axis, s));
     return out;
+}
+
+pub fn concatAxis0(s: mlx.mlx_stream, parts: []const mlx.mlx_array) !mlx.mlx_array {
+    return concatAxisChunked(s, parts, 0);
 }
 
 /// Index `i` of `arr` along `axis` as an owned view handle (the axis keeps size 1).
@@ -66,12 +92,7 @@ pub fn axisView(s: mlx.mlx_stream, arr: mlx.mlx_array, axis: usize, i: usize) !m
 }
 
 pub fn concatAxis1(s: mlx.mlx_stream, parts: []const mlx.mlx_array) !mlx.mlx_array {
-    const vec = mlx.mlx_vector_array_new_data(parts.ptr, parts.len);
-    defer _ = mlx.mlx_vector_array_free(vec);
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_concatenate_axis(&out, vec, 1, s));
-    return out;
+    return concatAxisChunked(s, parts, 1);
 }
 
 pub fn concatRows(parts: []const mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {

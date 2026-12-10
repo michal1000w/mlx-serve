@@ -20,11 +20,14 @@ const slotUncachedTail = @import("../prefill_interleave.zig").slotUncachedTail;
 
 /// The most uncached tokens a slot brings to a group: one prefill chunk.
 pub const GROUP_MAX_TAIL: usize = 2048;
+/// Total uncached tokens across one joined `prefill_rows` group: allows 64 warm-suffix 32k agents to pack
+/// into a single forward pass while bounding peak activation memory on cold 2048-token prompts.
+pub const GROUP_MAX_TOTAL_TOKENS: usize = 4096;
 /// The fewest rows that forward as one: a pair prefills one by one, so its first row decodes (and warms its MTP head)
 /// while the second prefills, which is worth more than one shared forward.
 pub const GROUP_MIN_ROWS: usize = 3;
 
-pub const Fact = struct { model: usize, eligible: bool };
+pub const Fact = struct { model: usize, eligible: bool, tail_tokens: usize = 0 };
 
 /// True when a slot's DFlash sidecar blocks it from joining a batched prefill group.
 /// Sparse MoE targets yield DFlash to company (`prefill_interleave.yieldsToCompany`), so they join a
@@ -37,11 +40,12 @@ pub fn dflashBlocksGroup(enable_drafter: bool, has_dflash: bool, is_moe: bool) b
 pub fn factOf(slot: *Slot, no_batched_decode: bool) Fact {
     const xfm = slot.model.transformer orelse return .{ .model = 0, .eligible = false };
     const dflash_blocks = dflashBlocksGroup(slot.enable_drafter, slot.dflash != null, xfm.config.isMoe());
+    const tail = slotUncachedTail(slot);
     const eligible = !no_batched_decode and (intree.inner(xfm) != null or joinsPrefill(xfm, slot)) and !slot.warm and
         slot.vision_embeddings == null and slot.mrope_pos == null and slot.media.len == 0 and
         !slot.prompt_logprobs and slot.speech == null and !dflash_blocks and
-        !(slot.enable_drafter and slot.drafter != null) and slotUncachedTail(slot) <= GROUP_MAX_TAIL;
-    return .{ .model = @intFromPtr(slot.model), .eligible = eligible };
+        !(slot.enable_drafter and slot.drafter != null) and tail <= GROUP_MAX_TAIL;
+    return .{ .model = @intFromPtr(slot.model), .eligible = eligible, .tail_tokens = tail };
 }
 
 /// A served model that takes several prompts in one prefill forward (`Caps.prefill_rows`), for a request that
@@ -59,9 +63,13 @@ pub fn groupOrder(facts: []const Fact, order: []usize) usize {
         if (f.eligible) break f.model;
     } else return 0;
     var n: usize = 0;
+    var group_tokens: usize = 0;
     for (facts, 0..) |f, i| if (f.eligible and f.model == lead and n < MAX_BATCH_ROWS) {
+        const add = @max(f.tail_tokens, 1);
+        if (n >= 1 and group_tokens + add > GROUP_MAX_TOTAL_TOKENS) continue;
         order[n] = i;
         n += 1;
+        group_tokens += add;
     };
     var k = n;
     for (facts, 0..) |_, i| if (std.mem.indexOfScalar(usize, order[0..n], i) == null) {
@@ -284,6 +292,19 @@ test "groupOrder: the first eligible slot's model leads, others keep their order
     many[0].eligible = false;
     try testing.expectEqual(@as(usize, MAX_BATCH_ROWS), groupOrder(&many, &wide));
     try testing.expectEqual(@as(usize, 0), wide[MAX_BATCH_ROWS]);
+
+    // Token budget: 64 warm 50-tok suffixes pack into 1 group (3200 <= 4096); 1024-tok pack 4; 2048-tok cap at 2.
+    var warm64: [64]Fact = @splat(.{ .model = 9, .eligible = true, .tail_tokens = 50 });
+    var warm_ord: [64]usize = undefined;
+    try testing.expectEqual(@as(usize, 64), groupOrder(&warm64, &warm_ord));
+
+    var med16: [16]Fact = @splat(.{ .model = 9, .eligible = true, .tail_tokens = 1024 });
+    var med_ord: [16]usize = undefined;
+    try testing.expectEqual(@as(usize, 4), groupOrder(&med16, &med_ord));
+
+    var cold16: [16]Fact = @splat(.{ .model = 9, .eligible = true, .tail_tokens = 2048 });
+    var cold_ord: [16]usize = undefined;
+    try testing.expectEqual(@as(usize, 2), groupOrder(&cold16, &cold_ord));
 }
 
 test "Row.take: spans in order, captures filled, a wrong width refused, the ctx released after the last" {

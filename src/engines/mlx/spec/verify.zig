@@ -34,6 +34,17 @@ pub const CommittedArgmax = struct {
         const data = mlx.mlx_array_data_int32(self.arr) orelse return error.MlxArrayDataNull;
         return data[0..len];
     }
+
+    /// A `[1, len]` row view sliced from a joined `[1, total]` committed argmax.
+    pub fn sliceRow(self: CommittedArgmax, off: c_int, len: c_int, s: mlx.mlx_stream) !CommittedArgmax {
+        if (self.arr.ctx == null) return error.MlxArrayDataNull;
+        const sh = mlx.getShape(self.arr);
+        if (sh.len != 2 or sh[0] != 1 or off < 0 or len < 0 or len > sh[1] or off > sh[1] - len) return error.InvalidShape;
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_slice(&out, self.arr, &[_]c_int{ 0, off }, 2, &[_]c_int{ 1, off + len }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        return .{ .arr = out };
+    }
 };
 
 /// The greedy spec-verify argmax, over the reserved-id mask when the model has
@@ -99,6 +110,39 @@ test "capAcceptedForTokenBudget keeps speculative commits inside max_tokens" {
     try std.testing.expectEqual(@as(u32, 0), capAcceptedForTokenBudget(15, 399, 400));
     try std.testing.expectEqual(@as(u32, 0), capAcceptedForTokenBudget(15, 400, 400));
     try std.testing.expectEqual(@as(u32, 0), capAcceptedForTokenBudget(15, 401, 400));
+}
+
+test "CommittedArgmax.sliceRow: joined verifyArgmax sliced per row matches per-row verifyArgmax with and without suppress_mask" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    // 5 total positions across two rows (lengths 2 and 3), vocab = 4.
+    const data = [_]f32{
+        1, 9, 2, 0, // pos 0 -> 1 (or 2 if id 1 masked)
+        5, 1, 8, 3, // pos 1 -> 2
+        0, 0, 1, 7, // pos 2 -> 3
+        4, 9, 3, 2, // pos 3 -> 1 (or 0 if id 1 masked)
+        6, 2, 1, 5, // pos 4 -> 0
+    };
+    const joined = mlx.mlx_array_new_data(&data, &[_]c_int{ 1, 5, 4 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(joined);
+    const mask_data = [_]bool{ false, true, false, false };
+    const mask = mlx.mlx_array_new_data(&mask_data, &[_]c_int{4}, 1, .bool_);
+    defer _ = mlx.mlx_array_free(mask);
+
+    for ([_]?mlx.mlx_array{ null, mask }) |m| {
+        var ja = try verifyArgmax(joined, m, s);
+        defer ja.deinit();
+        var r0 = try ja.sliceRow(0, 2, s);
+        defer r0.deinit();
+        var r1 = try ja.sliceRow(2, 3, s);
+        defer r1.deinit();
+        try mlx.check(mlx.mlx_array_eval(r0.lazy()));
+        try mlx.check(mlx.mlx_array_eval(r1.lazy()));
+        const expected0: []const i32 = if (m == null) &.{ 1, 2 } else &.{ 2, 2 };
+        const expected1: []const i32 = if (m == null) &.{ 3, 1, 0 } else &.{ 3, 0, 0 };
+        try testing.expectEqualSlices(i32, expected0, try r0.ids(2));
+        try testing.expectEqualSlices(i32, expected1, try r1.ids(3));
+    }
 }
 
 test "dsparkCopyLen copies only a long agreement that outruns the stage block" {

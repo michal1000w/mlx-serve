@@ -446,6 +446,9 @@ pub fn logitsStepProposal(logits: mlx.mlx_array, sampling: SamplingParams, s: ml
     return .{ .id = try sampleFromProbsLazy(q, sampling, s), .q = q };
 }
 
+const MTP_GROUP_ROWS_MAX = @import("../spec/mtp/round.zig").MTP_GROUP_ROWS_MAX;
+const concatAxis0 = @import("../../../mlx/array.zig").concatAxis0;
+
 /// `shortlistProposal` for K rows at once: ONE filtered block over the
 /// stacked `[K, 32]` logits and ONE categorical (the kernels are launch-bound,
 /// so rows are nearly free and a per-row loop is not). Requires one shared
@@ -455,19 +458,19 @@ pub fn shortlistProposalRows(
     shortlists: []const mtp_mod.Shortlist,
     rows: []const usize,
     sampling: SamplingParams,
+    out_ids: []mlx.mlx_array,
+    out_qs: []mlx.mlx_array,
     s: mlx.mlx_stream,
-) !struct {
-    ids: [32]mlx.mlx_array,
-    qs: [32]mlx.mlx_array,
-} {
+) !void {
     const K = rows.len;
-    std.debug.assert(K > 0 and K <= 32);
+    std.debug.assert(K > 0 and K <= MTP_GROUP_ROWS_MAX);
+    std.debug.assert(out_ids.len >= K and out_qs.len >= K);
     const n = mlx.getShape(shortlists[rows[0]].exact)[mlx.getShape(shortlists[rows[0]].exact).len - 1];
 
     // [K, 32] f32, for the same reason as the single-row proposal.
     var block = mlx.mlx_array_new();
     {
-        var parts: [32]mlx.mlx_array = @splat(.{ .ctx = null });
+        var parts: [MTP_GROUP_ROWS_MAX]mlx.mlx_array = @splat(.{ .ctx = null });
         defer for (parts[0..K]) |a| {
             if (a.ctx != null) _ = mlx.mlx_array_free(a);
         };
@@ -475,11 +478,8 @@ pub fn shortlistProposalRows(
             parts[j] = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_reshape(&parts[j], shortlists[row].exact, &[_]c_int{ 1, n }, 2, s));
         }
-        const vec = mlx.mlx_vector_array_new_data(parts[0..K].ptr, K);
-        defer _ = mlx.mlx_vector_array_free(vec);
-        var cat = mlx.mlx_array_new();
+        const cat = try concatAxis0(s, parts[0..K]);
         defer _ = mlx.mlx_array_free(cat);
-        try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 0, s));
         errdefer _ = mlx.mlx_array_free(block);
         try mlx.check(mlx.mlx_astype(&block, cat, .float32, s));
     }
@@ -501,12 +501,16 @@ pub fn shortlistProposalRows(
         try mlx.check(mlx.mlx_random_categorical(&picks, logq, -1, null_key, s));
     }
 
-    var ids: [32]mlx.mlx_array = @splat(.{ .ctx = null });
-    var qs: [32]mlx.mlx_array = @splat(.{ .ctx = null });
+    for (out_ids[0..K], out_qs[0..K]) |*id, *q| {
+        id.* = .{ .ctx = null };
+        q.* = .{ .ctx = null };
+    }
     var done: usize = 0;
     errdefer for (0..done) |j| {
-        if (ids[j].ctx != null) _ = mlx.mlx_array_free(ids[j]);
-        if (qs[j].ctx != null) _ = mlx.mlx_array_free(qs[j]);
+        if (out_ids[j].ctx != null) _ = mlx.mlx_array_free(out_ids[j]);
+        if (out_qs[j].ctx != null) _ = mlx.mlx_array_free(out_qs[j]);
+        out_ids[j] = .{ .ctx = null };
+        out_qs[j] = .{ .ctx = null };
     };
     for (rows, 0..) |row, j| {
         const j_c: c_int = @intCast(j);
@@ -516,16 +520,15 @@ pub fn shortlistProposalRows(
         var picked = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(picked);
         try mlx.check(mlx.mlx_take_axis(&picked, shortlists[row].cands, pick, 0, s));
-        ids[j] = mlx.mlx_array_new();
+        out_ids[j] = mlx.mlx_array_new();
         done = j + 1;
-        try mlx.check(mlx.mlx_astype(&ids[j], picked, .int32, s));
+        try mlx.check(mlx.mlx_astype(&out_ids[j], picked, .int32, s));
 
         var q_row = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(q_row);
         try mlx.check(mlx.mlx_slice(&q_row, q_block, &[_]c_int{ j_c, 0 }, 2, &[_]c_int{ j_c + 1, n }, 2, &[_]c_int{ 1, 1 }, 2, s));
-        qs[j] = try scatterShortlistQ(shortlists[row], q_row, s);
+        out_qs[j] = try scatterShortlistQ(shortlists[row], q_row, s);
     }
-    return .{ .ids = ids, .qs = qs };
 }
 
 /// One row's `[1, 32]` shortlist density as the dense `[1, V]` q the verify
@@ -751,14 +754,16 @@ test "shortlistProposalRows: every row's q belongs to that row's own shortlist" 
 
     const sampling = Generator.mtpDraftSamplingFor(.{ .temperature = 1.0 }, false, Generator.MTP_DRAFT_TEMP);
     const rows = [_]usize{ 0, 1, 2 };
-    const out = try shortlistProposalRows(&sl, &rows, sampling, s);
+    var out_ids: [N]mlx.mlx_array = undefined;
+    var out_qs: [N]mlx.mlx_array = undefined;
+    try shortlistProposalRows(&sl, &rows, sampling, &out_ids, &out_qs, s);
     defer for (0..N) |j| {
-        _ = mlx.mlx_array_free(out.ids[j]);
-        _ = mlx.mlx_array_free(out.qs[j]);
+        _ = mlx.mlx_array_free(out_ids[j]);
+        _ = mlx.mlx_array_free(out_qs[j]);
     };
 
     for (0..N) |r| {
-        const q = try proposalTestRead(allocator, out.qs[r], @intCast(V), s);
+        const q = try proposalTestRead(allocator, out_qs[r], @intCast(V), s);
         defer allocator.free(q);
         var sum: f64 = 0;
         var peak: usize = 0;
@@ -769,9 +774,58 @@ test "shortlistProposalRows: every row's q belongs to that row's own shortlist" 
         }
         try testing.expect(@abs(sum - 1.0) < 1e-4);
         try testing.expectEqual(ids[r][(r * 7 + 3) % M], @as(u32, @intCast(peak)));
-        const drawn = try proposalTestRead(allocator, out.ids[r], 1, s);
+        const drawn = try proposalTestRead(allocator, out_ids[r], 1, s);
         defer allocator.free(drawn);
         try testing.expect(std.mem.indexOfScalar(u32, &ids[r], @intFromFloat(drawn[0])) != null);
+    }
+}
+
+test "shortlistProposalRows: wide batch K=72 (> 64 chunked concat) stays row-independent" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const allocator = testing.allocator;
+    const V: c_int = 4096;
+    const N: usize = 72;
+    const M: usize = 32;
+
+    var ids: [N][M]u32 = undefined;
+    var logits: [N][M]f32 = undefined;
+    var sl: [N]mtp_mod.Shortlist = undefined;
+    var rows: [N]usize = undefined;
+    for (0..N) |r| {
+        rows[r] = r;
+        const peak_idx = (r * 5 + 1) % M;
+        for (0..M) |i| {
+            ids[r][i] = @intCast((r * 53 + i * 113) % @as(usize, @intCast(V)));
+            logits[r][i] = if (i == peak_idx) 8.0 else -2.0;
+        }
+        const id_shape = [_]c_int{@intCast(M)};
+        const ex_shape = [_]c_int{ 1, 1, @intCast(M) };
+        sl[r] = .{
+            .cands = mlx.mlx_array_new_data(&ids[r], &id_shape, 1, .uint32),
+            .exact = mlx.mlx_array_new_data(&logits[r], &ex_shape, 3, .float32),
+            .rows = V,
+        };
+    }
+    defer for (&sl) |*x| x.deinit();
+
+    const sampling = Generator.mtpDraftSamplingFor(.{ .temperature = 1.0 }, false, Generator.MTP_DRAFT_TEMP);
+    var out_ids: [N]mlx.mlx_array = undefined;
+    var out_qs: [N]mlx.mlx_array = undefined;
+    try shortlistProposalRows(&sl, &rows, sampling, &out_ids, &out_qs, s);
+    defer for (0..N) |j| {
+        _ = mlx.mlx_array_free(out_ids[j]);
+        _ = mlx.mlx_array_free(out_qs[j]);
+    };
+
+    for ([_]usize{ 0, 31, 32, 63, 64, 71 }) |r| {
+        const q = try proposalTestRead(allocator, out_qs[r], @intCast(V), s);
+        defer allocator.free(q);
+        var peak: usize = 0;
+        for (q, 0..) |v, i| if (v > q[peak]) {
+            peak = i;
+        };
+        try testing.expectEqual(ids[r][(r * 5 + 1) % M], @as(u32, @intCast(peak)));
     }
 }
 

@@ -37,6 +37,7 @@ const Scheduler = @import("scheduler.zig").Scheduler;
 const promiseMaterialized = @import("scheduler/params.zig").promiseMaterialized;
 const Slot = @import("slot.zig").Slot;
 const prefill_rows = @import("batched/prefill_rows.zig");
+const PREFILL_ADMIT_MAX = @import("../../host/gpu_thread/scheduler.zig").PREFILL_ADMIT_MAX;
 const MAX_BATCH_ROWS = @import("batched/layered.zig").MAX_BATCH_ROWS;
 const publishFirstToken = @import("spec/wiring.zig").publishFirstToken;
 const hasWorkPendingLocked = @import("runtime/loop.zig").hasWorkPendingLocked;
@@ -177,14 +178,14 @@ const HELD_DRAIN_AFTER_NS: u64 = 10 * std.time.ns_per_s;
 /// takes the rest back with it, so it cannot be starved. The first `n_group` slots of `buf[0..len]`, with what joins
 /// them from `pending` up to `GROUP_MIN_ROWS`, prefill as one batched prefill when that many, (`batched/prefill_rows.zig`), which takes in the requests that `joins` admits from `pending` while
 /// it is open; `buf` holds them. Returns whether any slot advanced.
-fn prefillBatch(sch: *Scheduler, buf: []*Slot, len: usize, comptime prefill: fn (*Scheduler, *Slot) AdmitOutcome, comptime joins: fn (*Scheduler, *Slot, *Slot) bool, drain_after_ns: u64, n_group: usize) bool {
+fn prefillBatch(sch: *Scheduler, buf: []*Slot, len: usize, comptime prefill: fn (*Scheduler, *Slot) AdmitOutcome, comptime joins: fn (*Scheduler, *Slot, *Slot, usize) ?usize, drain_after_ns: u64, n_group: usize, initial_group_tokens: usize) bool {
     defer {
         sch.queue_mu.lockUncancelable(sch.io);
         sch.prefilling_from = 0;
         sch.n_prefilling = 0;
         sch.queue_mu.unlock(sch.io);
     }
-    var run: BatchRun = .{ .sch = sch, .buf = buf, .len = len, .prefill = &prefill, .joins = &joins, .drain_after_ns = drain_after_ns, .n_group = n_group, .end = n_group };
+    var run: BatchRun = .{ .sch = sch, .buf = buf, .len = len, .prefill = &prefill, .joins = &joins, .drain_after_ns = drain_after_ns, .n_group = n_group, .group_tokens = initial_group_tokens, .end = n_group };
     if (n_group > 0) {
         var group: prefill_rows.Group = .{ .members = buf[0..n_group], .rest = BatchRun.resume_, .rest_ctx = &run };
         defer group.deinit();
@@ -202,11 +203,14 @@ fn prefillBatch(sch: *Scheduler, buf: []*Slot, len: usize, comptime prefill: fn 
     return run.ran;
 }
 
-/// Whether a pending `slot` joins the batched prefill `lead` opened.
-fn joinsGroup(sch: *Scheduler, lead: *Slot, slot: *Slot) bool {
-    if (slot.cancelled.load(.acquire) or slotSingleFlight(sch.no_batched_decode, slot) or warm_requests.liveSlot(sch) != null) return false;
+/// Whether a pending `slot` joins the batched prefill `lead` opened; returns the token cost to add, or null.
+fn joinsGroup(sch: *Scheduler, lead: *Slot, slot: *Slot, group_tokens: usize) ?usize {
+    if (slot.cancelled.load(.acquire) or slotSingleFlight(sch.no_batched_decode, slot) or warm_requests.liveSlot(sch) != null) return null;
     const f = prefill_rows.factOf(slot, sch.no_batched_decode);
-    return f.eligible and f.model == @intFromPtr(lead.model);
+    if (!f.eligible or f.model != @intFromPtr(lead.model)) return null;
+    const add = @max(f.tail_tokens, 1);
+    if (group_tokens + add > prefill_rows.GROUP_MAX_TOTAL_TOKENS) return null;
+    return add;
 }
 
 /// The slots of one admitted batch, prefilled from `next` up to `end`. A batched prefill's slot resumes it from
@@ -216,9 +220,10 @@ const BatchRun = struct {
     buf: []*Slot,
     len: usize,
     prefill: *const fn (*Scheduler, *Slot) AdmitOutcome,
-    joins: *const fn (*Scheduler, *Slot, *Slot) bool,
+    joins: *const fn (*Scheduler, *Slot, *Slot, usize) ?usize,
     drain_after_ns: u64,
     n_group: usize,
+    group_tokens: usize = 0,
     end: usize,
     group: ?*prefill_rows.Group = null,
     next: usize = 0,
@@ -250,8 +255,12 @@ const BatchRun = struct {
         defer sch.queue_mu.unlock(sch.io);
         // Past the slots this pass held back, which head `pending`.
         const from = @min(run.n_held, sch.pending.items.len);
+        var add_tokens: usize = 0;
         const i = for (sch.pending.items[from..], from..) |s, i| {
-            if (run.joins(sch, run.buf[0], s)) break i;
+            if (run.joins(sch, run.buf[0], s, run.group_tokens)) |tok| {
+                add_tokens = tok;
+                break i;
+            }
         } else return false;
         const slot = sch.pending.orderedRemove(i);
         _ = slot.in_pass.fetchAdd(1, .acq_rel);
@@ -262,6 +271,7 @@ const BatchRun = struct {
         @memcpy(sch.prefilling[at..run.len], run.buf[at..run.len]);
         sch.n_prefilling = run.len;
         run.n_group += 1;
+        run.group_tokens += add_tokens;
         run.end = run.n_group;
         g.members = run.buf[0..run.n_group];
         return true;
@@ -318,7 +328,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     //    run prefills outside the lock.
     if (mode == .main) _ = followMemoryPressure(sch);
     var ran = mode == .yield and drainSideQueues(sch);
-    var to_prefill: [16]*Slot = undefined;
+    var to_prefill: [PREFILL_ADMIT_MAX]*Slot = undefined;
     var n_prefill: usize = 0;
     {
         sch.queue_mu.lockUncancelable(sch.io);
@@ -343,7 +353,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
         // condition above never blocks while `pending` is non-empty,
         // so a held slot admits on the first tick after the active one
         // is culled (step 5, same mutex).
-        var live_buf: [32]AdmitCand = undefined;
+        var live_buf: [PREFILL_ADMIT_MAX]AdmitCand = undefined;
         var n_live: usize = 0;
         for (sch.decoding.items) |s| {
             if (s.cancelled.load(.acquire) or s.finished or s.error_code != null) continue;
@@ -352,7 +362,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
             live_buf[n_live] = .{ .model = @intFromPtr(s.model), .exclusive = true };
             n_live += 1;
         }
-        var cand_buf: [32]AdmitCand = undefined;
+        var cand_buf: [PREFILL_ADMIT_MAX * 2]AdmitCand = undefined;
         const n_cands = @min(sch.pending.items.len, cand_buf.len);
         for (sch.pending.items[0..n_cands], 0..) |s, i| {
             cand_buf[i] = .{ .model = @intFromPtr(s.model), .exclusive = slotSingleFlight(sch.no_batched_decode, s) };
@@ -410,12 +420,14 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
 
     // Prompts that can prefill as one go first (`batched/prefill_rows.zig`).
     var n_group: usize = 0;
+    var group_tokens: usize = 0;
     if (n_prefill > 0) {
         var facts: [to_prefill.len]prefill_rows.Fact = undefined;
         for (to_prefill[0..n_prefill], 0..) |s, i| facts[i] = prefill_rows.factOf(s, sch.no_batched_decode);
         var order: [to_prefill.len]usize = undefined;
         n_group = prefill_rows.groupOrder(facts[0..n_prefill], order[0..n_prefill]);
         if (n_group > 0) {
+            for (order[0..n_group]) |src| group_tokens += @max(facts[src].tail_tokens, 1);
             var sorted: [to_prefill.len]*Slot = undefined;
             for (order[0..n_prefill], 0..) |src, i| sorted[i] = to_prefill[src];
             @memcpy(to_prefill[0..n_prefill], sorted[0..n_prefill]);
@@ -428,7 +440,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     // 2. Prefill each pending slot (heavy; mlx ops on this thread).
     //    The inference thread is the sole mlx caller post-cleanup, so
     //    no per-tick stream rebind / mutex coexistence is needed.
-    if (n_prefill > 0 and prefillBatch(sch, &to_prefill, n_prefill, prefillAdmitted, joinsGroup, HELD_DRAIN_AFTER_NS, n_group)) ran = true;
+    if (n_prefill > 0 and prefillBatch(sch, &to_prefill, n_prefill, prefillAdmitted, joinsGroup, HELD_DRAIN_AFTER_NS, n_group, group_tokens)) ran = true;
 
     // 3. Build active-list snapshot (skip cancelled / finished / errored).
     var active: std.ArrayList(*Slot) = .empty;
@@ -721,7 +733,7 @@ test "a slot held for memory does not hold back the rest of its batch" {
     Stub.held = .{ warm_a, warm_c };
     Stub.n = 0;
 
-    try testing.expect(prefillBatch(&sch, &batch, batch.len, Stub.prefill, joinsNone, HELD_DRAIN_AFTER_NS, 0));
+    try testing.expect(prefillBatch(&sch, &batch, batch.len, Stub.prefill, joinsNone, HELD_DRAIN_AFTER_NS, 0, 0));
     try testing.expectEqualSlices(*Slot, &.{small}, Stub.prefilled[0..Stub.n]);
     try testing.expectEqualSlices(*Slot, &.{ warm_a, warm_c, queued }, sch.pending.items);
     for (batch) |s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
@@ -757,15 +769,15 @@ test "a batched prefill's members all reach the joint forward before any finishe
     sch.prefilling_from = 0;
     sch.n_prefilling = batch.len;
 
-    try testing.expect(prefillBatch(&sch, &batch, batch.len, Stub.prefill, joinsNone, HELD_DRAIN_AFTER_NS, 3));
+    try testing.expect(prefillBatch(&sch, &batch, batch.len, Stub.prefill, joinsNone, HELD_DRAIN_AFTER_NS, 3, 0));
     try testing.expectEqualSlices(*Slot, &batch, Stub.started[0..Stub.n_started]);
     try testing.expectEqualSlices(*Slot, &.{ &slots[2], &slots[1], &slots[0], &slots[3] }, Stub.finished[0..Stub.n_finished]);
     for (batch) |s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
     try testing.expect(prefill_rows.active == null);
 }
 
-fn joinsNone(_: *Scheduler, _: *Slot, _: *Slot) bool {
-    return false;
+fn joinsNone(_: *Scheduler, _: *Slot, _: *Slot, _: usize) ?usize {
+    return null;
 }
 
 const RecruitStub = struct {
@@ -797,9 +809,9 @@ const RecruitStub = struct {
         n_finished += 1;
         return .decoding;
     }
-    fn joins(_: *Scheduler, _: *Slot, s: *Slot) bool {
+    fn joins(_: *Scheduler, _: *Slot, s: *Slot, _: usize) ?usize {
         joins_asked += 1;
-        return s != other;
+        return if (s != other) @as(?usize, 1) else null;
     }
 };
 
@@ -830,7 +842,7 @@ test "a lone request takes the requests queued behind it into its batched prefil
     defer sch.pending.deinit(testing.allocator);
     try sch.pending.appendSlice(testing.allocator, &.{ &slots[1], &slots[2], &slots[3] });
 
-    try testing.expect(prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1));
+    try testing.expect(prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1, 0));
     try testing.expectEqualSlices(*Slot, &.{ &slots[0], &slots[1], &slots[2], &slots[3] }, RecruitStub.started[0..RecruitStub.n_started]);
     try testing.expectEqualSlices(*Slot, &.{ &slots[3], &slots[2], &slots[1], &slots[0] }, RecruitStub.finished[0..RecruitStub.n_finished]);
     try testing.expectEqual(@as(usize, 4), RecruitStub.widest);
@@ -855,7 +867,7 @@ test "a lone request with nothing to take prefills alone; one it took and was he
     recruitTestScheduler(&sch, buf[0..1]);
     defer sch.pending.deinit(testing.allocator);
 
-    try testing.expect(prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1));
+    try testing.expect(prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1, 0));
     try testing.expectEqualSlices(*Slot, &.{&slots[0]}, RecruitStub.started[0..RecruitStub.n_started]);
     try testing.expectEqual(@as(usize, 0), RecruitStub.joins_asked);
 
@@ -866,7 +878,7 @@ test "a lone request with nothing to take prefills alone; one it took and was he
     _ = slots[0].in_pass.fetchAdd(1, .acq_rel);
     recruitTestScheduler(&sch, buf[0..1]);
     try sch.pending.appendSlice(testing.allocator, &.{ &slots[2], &slots[1] });
-    _ = prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1);
+    _ = prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1, 0);
     try testing.expectEqualSlices(*Slot, &.{ &slots[0], &slots[1] }, RecruitStub.started[0..RecruitStub.n_started]);
     try testing.expectEqualSlices(*Slot, &.{ &slots[1], &slots[2] }, sch.pending.items);
     for (&slots) |*s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
@@ -888,7 +900,7 @@ test "a lone request with one queued behind it prefills both one by one, as an u
     defer sch.pending.deinit(testing.allocator);
     try sch.pending.append(testing.allocator, &slots[1]);
 
-    try testing.expect(prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1));
+    try testing.expect(prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1, 0));
     try testing.expectEqualSlices(*Slot, &.{ &slots[0], &slots[1] }, RecruitStub.finished[0..RecruitStub.n_finished]);
     try testing.expectEqual(@as(usize, 0), RecruitStub.widest);
     try testing.expectEqual(@as(usize, 0), sch.pending.items.len);
@@ -928,7 +940,7 @@ test "a held slot that leaves `pending` mid-batch does not misplace the next one
     Stub.gone = &slots[0];
     Stub.held = .{ &slots[0], &slots[2] };
 
-    _ = prefillBatch(&sch, &batch, batch.len, Stub.prefill, joinsNone, HELD_DRAIN_AFTER_NS, 0);
+    _ = prefillBatch(&sch, &batch, batch.len, Stub.prefill, joinsNone, HELD_DRAIN_AFTER_NS, 0, 0);
     try testing.expectEqualSlices(*Slot, &.{&slots[2]}, sch.pending.items);
 }
 
@@ -973,7 +985,7 @@ test "a slot held past the bound runs although small requests keep arriving" {
         }
         sch.prefilling_from = 0;
         sch.n_prefilling = batch.len;
-        _ = prefillBatch(&sch, &batch, batch.len, Stub.prefill, joinsNone, 0, 0);
+        _ = prefillBatch(&sch, &batch, batch.len, Stub.prefill, joinsNone, 0, 0, 0);
         sch.pending.clearRetainingCapacity(); // the next admission takes them again
         Stub.live -|= 1;
     }

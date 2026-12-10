@@ -567,7 +567,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
 
     var re_new_hidden = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(re_new_hidden);
-    if (gdn_captured or xfm.config.caps().verify_truncates) {
+    if (st.wide_gdn_deferred or gdn_captured or xfm.config.caps().verify_truncates) {
         const accepted_len: usize = 1 + @as(usize, accepted);
         // `truncate` overwrites cache.step with its length arg. On a GDN
         // trunk cache.step is a stale counter the model never reads
@@ -575,8 +575,12 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         // (same rule as nextPld); MiMo's attention trunk keeps a LIVE step,
         // which truncate leaves where the re-forward fallback would.
         try self.ctx.cache.truncate(moe_seq_offset_snap + accepted_len, s);
-        if (gdn_captured) self.ctx.cache.step = kv_step_snap;
-        if (gdn_captured) try self.rollbackSsmFromCapture(self.ctx.ssm_entries.?, accepted, st.verify_len, s);
+        if (st.wide_gdn_deferred or gdn_captured) self.ctx.cache.step = kv_step_snap;
+        if (st.wide_gdn_deferred) {
+            if (self.ctx.ssm_entries) |entries| try self.rollbackSsmQsaOnly(entries, accepted, st.verify_len, s);
+        } else if (gdn_captured) {
+            try self.rollbackSsmFromCapture(self.ctx.ssm_entries.?, accepted, st.verify_len, s);
+        }
         self.ctx.moe_seq_offset.* = moe_seq_offset_snap + accepted_len;
 
         const vh_shape = mlx.getShape(verify_hidden_all);

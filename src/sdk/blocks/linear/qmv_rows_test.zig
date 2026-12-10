@@ -57,7 +57,7 @@ test "msv_qmv_rows is mlx_equal per row to stock M=1 qmv at every head shape, wi
         .{ 2560, 640 },
         .{ 2560, 248320 },
     };
-    const bitss = [_]u32{ 3, 4, 5, 6, 8 };
+    const bitss = [_]u32{ 2, 3, 4, 5, 6, 8 };
     const ns = [_]c_int{ 2, 4, 8, 16 };
     for ([_]u32{ 64, 128 }) |gs| for (bitss) |bits| {
         for (shapes) |kn| {

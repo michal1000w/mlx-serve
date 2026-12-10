@@ -5,11 +5,13 @@
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
+const concatAxis1 = @import("../../../mlx/array.zig").concatAxis1;
 const io_util = @import("../../../sdk/util/io_util.zig");
 const layered = @import("../../../engines/mlx/batched/layered.zig");
 const ple = @import("../ple.zig");
 const VerifyRollback = @import("../../../engines/mlx/batched/row_axis_verify.zig").VerifyRollback;
 const ssmFreeSpecCapture = @import("../../../engines/mlx/ssm/entry.zig").ssmFreeSpecCapture;
+const SsmMergeKind = @import("../../../engines/mlx/ssm/group.zig").SsmMergeKind;
 const log = @import("../../../sdk/util/log.zig");
 const verify_projection = @import("../../../sdk/blocks/linear/verify_projection.zig");
 const LinearAttnWeights = @import("../../../sdk/blocks/gdn/gated_delta_net.zig").LinearAttnWeights;
@@ -26,13 +28,13 @@ pub const AttnVerifyInputs = struct {
     k: mlx.mlx_array = .{},
     v: mlx.mlx_array = .{},
 
-    fn deinit(self: *AttnVerifyInputs) void {
+    pub fn deinit(self: *AttnVerifyInputs) void {
         inline for (.{ "q", "k", "v" }) |name| {
             if (@field(self, name).ctx != null) _ = mlx.mlx_array_free(@field(self, name));
         }
     }
 
-    fn slice(self: *const AttnVerifyInputs, s: mlx.mlx_stream, start: c_int, width: c_int) !AttnVerifyInputs {
+    pub fn slice(self: *const AttnVerifyInputs, s: mlx.mlx_stream, start: c_int, width: c_int) !AttnVerifyInputs {
         var result: AttnVerifyInputs = .{};
         errdefer result.deinit();
         inline for (.{ "q", "k", "v" }) |name| {
@@ -44,6 +46,73 @@ pub const AttnVerifyInputs = struct {
 };
 
 pub const VerifyRowsKind = enum { attention, gdn };
+
+/// Weight-shared joined GDN or QSA attention over `[1, total, H]` (`widths` per slot): projects Q/K/V (or QKV/Z/A/B)
+/// and O/out ONCE across all slots, running each slot's mixer over its own slice and recurrent/KV state.
+/// Shared by wide batched verify (`inputs.len > 8`) and joined prefill (`forwardQwen4PrefillRows`).
+pub fn joinedLayerOp(
+    self: *Trunk,
+    comptime kind: VerifyRowsKind,
+    joined_x: mlx.mlx_array,
+    widths: []const c_int,
+    entries: []const *SSMCacheEntry,
+    ctxs: []const *ForwardCtx,
+    generations: []const u64,
+    layer: usize,
+    w: switch (kind) {
+        .attention => *const FullAttnWeights,
+        .gdn => *const LinearAttnWeights,
+    },
+) !mlx.mlx_array {
+    const n = widths.len;
+    const hidden = mlx.getShape(joined_x)[2];
+    var projections: switch (kind) {
+        .attention => AttnVerifyInputs,
+        .gdn => GdnVerifyInputs,
+    } = .{};
+    defer projections.deinit();
+    inline for (switch (kind) {
+        .attention => .{ "q", "k", "v" },
+        .gdn => .{ "qkv", "z", "a", "b" },
+    }) |name| {
+        @field(projections, name) = switch (kind) {
+            .attention => try self.attnProj(joined_x, @field(w, name ++ "_w"), @field(w, name ++ "_s"), @field(w, name ++ "_b"), false, @intCast(layer)),
+            .gdn => try self.qmatmul(joined_x, @field(w, name ++ "_w"), @field(w, name ++ "_s"), @field(w, name ++ "_b")),
+        };
+    }
+    var flat: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{});
+    defer for (flat[0..n]) |value| {
+        if (value.ctx != null) _ = mlx.mlx_array_free(value);
+    };
+    var offset: c_int = 0;
+    for (0..n) |i| {
+        var x_i = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_i);
+        try mlx.check(mlx.mlx_slice(&x_i, joined_x, &.{ 0, offset, 0 }, 3, &.{ 1, offset + widths[i], hidden }, 3, &.{ 1, 1, 1 }, 3, self.s));
+        flat[i] = switch (kind) {
+            .attention => blk: {
+                var values = try projections.slice(self.s, offset, widths[i]);
+                defer values.deinit();
+                self.fwd_gen = generations[i];
+                const ctx = ctxs[i];
+                break :blk try self.qwen4AttnProjected(ctx, x_i, w, entries[i], @intCast(layer), @intCast(ctx.moe_seq_offset.*), 0, 1, widths[i], true, &values, true);
+            },
+            .gdn => blk: {
+                // gatedDeltaNetProjected takes ownership of GdnVerifyInputs by value.
+                const values = try projections.slice(self.s, offset, widths[i]);
+                self.fwd_gen = generations[i];
+                break :blk try self.gatedDeltaNetProjected(x_i, w, entries[i], layer, 1, widths[i], true, values, true);
+            },
+        };
+        offset += widths[i];
+    }
+    const joined_flat = try concatAxis1(self.s, flat[0..n]);
+    defer _ = mlx.mlx_array_free(joined_flat);
+    return switch (kind) {
+        .attention => try self.attnProj(joined_flat, w.o_w, w.o_s, w.o_b, false, @intCast(layer)),
+        .gdn => try self.qmatmul(joined_flat, w.out_w, w.out_s, w.out_b),
+    };
+}
 
 pub fn verifyRowsJoined(
     self: *Trunk,
@@ -60,14 +129,42 @@ pub fn verifyRowsJoined(
 ) !?[]mlx.mlx_array {
     // The joined projections read affine rows; an outside plugin's linears run per row.
     if (self.outside != null) return null;
-    if (inputs.len < 2 or inputs.len > 8) return null;
+    if (inputs.len < 2 or inputs.len > MAX_BATCH_ROWS) return null;
+    const wide = inputs.len > 8;
     var widths: [MAX_BATCH_ROWS]c_int = undefined;
     var total: c_int = 0;
     for (inputs, 0..) |input, i| {
         const shape = mlx.getShape(input);
-        if (shape.len != 3 or shape[0] != 1 or shape[2] != self.config.hidden_size or shape[1] < 2 or shape[1] > 6) return null;
+        if (shape.len != 3 or shape[0] != 1 or shape[2] != self.config.hidden_size) return null;
+        if (wide) {
+            if (shape[1] < 1) return null;
+        } else {
+            if (shape[1] < 2 or shape[1] > 6) return null;
+        }
         widths[i] = shape[1];
         total += shape[1];
+    }
+    if (wide) {
+        const joined = try concatAxis1(self.s, inputs);
+        defer _ = mlx.mlx_array_free(joined);
+        const out_joined = try self.joinedLayerOp(kind, joined, widths[0..inputs.len], entries, ctxs, generations, layer, w);
+        defer _ = mlx.mlx_array_free(out_joined);
+        const out_dim = mlx.getShape(out_joined)[2];
+        const result = try self.allocator.alloc(mlx.mlx_array, inputs.len);
+        var built: usize = 0;
+        errdefer {
+            for (result[0..built]) |value| _ = mlx.mlx_array_free(value);
+            self.allocator.free(result);
+        }
+        var offset: c_int = 0;
+        for (0..inputs.len) |i| {
+            result[i] = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(result[i]);
+            try mlx.check(mlx.mlx_slice(&result[i], out_joined, &.{ 0, offset, 0 }, 3, &.{ 1, offset + widths[i], out_dim }, 3, &.{ 1, 1, 1 }, 3, self.s));
+            built += 1;
+            offset += widths[i];
+        }
+        return result;
     }
     if (total > 12) return null;
     const vec = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
@@ -227,6 +324,7 @@ pub fn forwardRowAxisVerify(
         layered.row_axis_verify_logged = true;
         log.info("[batched] row-axis mtp verify engaged (slots={d}, width={d})\n", .{ token_rows.len, mlx.getShape(token_rows[0])[1] });
     }
+    self.abortWideVerify();
     if (row_ns) |ns| @memset(ns[0..token_rows.len], 0);
     self.verify_laps = .{};
     if (self.verify_joined_logits.ctx != null) {
@@ -237,6 +335,28 @@ pub fn forwardRowAxisVerify(
     var n_rollback: usize = 0;
     defer for (rollback[0..n_rollback]) |*saved| saved.deinit();
     errdefer for (rollback[0..n_rollback]) |*saved| saved.restore();
+    if (self.qwen4WideVerifyEligible(token_rows, ctxs)) {
+        if (self.group_kv_qsa.live) try self.group_kv_qsa.flushAll(self);
+        const kinds = try self.allocator.alloc(SsmMergeKind, self.moe_layers.len);
+        defer self.allocator.free(kinds);
+        for (self.moe_layers, 0..) |*lw, l| kinds[l] = .{ .linear = lw.is_linear, .ple = lw.ple != null };
+        for (ctxs, 0..) |ctx, i| {
+            var snapshot_lap = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
+            rollback[i] = try VerifyRollback.captureKvQsa(self.allocator, &self.fwd_gen, ctx, kinds);
+            n_rollback += 1;
+            if (row_ns) |ns| ns[i] = snapshot_lap.read();
+        }
+        try self.forwardQwen4WideVerify(token_rows, ctxs, out_logits, out_last, out_all);
+        if (row_ns) |ns| {
+            for (ns[0..token_rows.len]) |*value| value.* += self.verify_laps.build_ns;
+            ns[0] += self.verify_laps.ple_ns;
+        }
+        if (rollback_out) |out| {
+            @memcpy(out[0..n_rollback], rollback[0..n_rollback]);
+            n_rollback = 0;
+        }
+        return;
+    }
     if (token_rows.len > 1) {
         if (token_rows.len > MAX_BATCH_ROWS) return error.MtpBatchTooWide;
         for (ctxs) |ctx| try self.ssmGroupRelease(ctx);

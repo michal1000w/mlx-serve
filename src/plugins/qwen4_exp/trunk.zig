@@ -27,6 +27,39 @@ const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 const Outside = @import("outside.zig").Outside;
 const outside_quant = @import("../../sdk/quant/outside.zig");
 
+pub const WideVerifyGdnLayer = struct {
+    pk: mlx.mlx_array = .{ .ctx = null },
+    pv: mlx.mlx_array = .{ .ctx = null },
+    pg: mlx.mlx_array = .{ .ctx = null },
+    conv_in: mlx.mlx_array = .{ .ctx = null },
+
+    pub fn deinit(self: *WideVerifyGdnLayer) void {
+        inline for (.{ &self.pk, &self.pv, &self.pg, &self.conv_in }) |a| {
+            if (a.ctx != null) {
+                _ = mlx.mlx_array_free(a.*);
+                a.* = .{ .ctx = null };
+            }
+        }
+    }
+};
+
+pub const WideVerifyStash = struct {
+    n: usize,
+    seq_len: c_int,
+    layers: []WideVerifyGdnLayer,
+    ple_layer: ?usize = null,
+    saved_ple_aux: mlx.mlx_array = .{ .ctx = null },
+    ple_spec_input: mlx.mlx_array = .{ .ctx = null },
+    ple_state_len: c_int = 0,
+
+    pub fn deinit(self: *WideVerifyStash, allocator: std.mem.Allocator) void {
+        for (self.layers) |*l| l.deinit();
+        allocator.free(self.layers);
+        if (self.saved_ple_aux.ctx != null) _ = mlx.mlx_array_free(self.saved_ple_aux);
+        if (self.ple_spec_input.ctx != null) _ = mlx.mlx_array_free(self.ple_spec_input);
+    }
+};
+
 pub const Trunk = struct {
     /// Borrowed: its owner (the plugin's model, or the engine's legacy shell) frees it after the trunk.
     config: model.ModelConfig,
@@ -95,7 +128,10 @@ pub const Trunk = struct {
     /// Decode-only int8/nvfp4 copies of dense attention projections, by the weight's pointer (null = ineligible).
     attn_dq: std.AutoHashMapUnmanaged(usize, ?AttnDqCopy) = .empty,
     qk_angle_cache: [2]QkAngleSlot = .{ .{}, .{} },
-    batch_qk_angles: struct { gen: u64 = 0, rd: c_int = 0, batch: c_int = 0, arr: mlx.mlx_array = .{ .ctx = null } } = .{},
+    batch_qk_angles: struct { gen: u64 = 0, rope_family: usize = 0, rd: c_int = 0, batch: c_int = 0, seq_len: c_int = 0, arr: mlx.mlx_array = .{ .ctx = null } } = .{},
+    /// Pending wide-batched verify GDN/PLE prework awaiting atomic commit after per-slot acceptance.
+    wide_verify: ?WideVerifyStash = null,
+    wide_verify_active: bool = false,
     /// The round-cost tracer's per-forward arm bits.
     cost_trace_active: bool = false,
     cost_attention: u8 = 0,
@@ -306,6 +342,7 @@ pub const Trunk = struct {
     pub const moeRoutingUncompiled = @import("trunk/moe.zig").moeRoutingUncompiled;
     pub const compileMoeRouting = @import("trunk/moe.zig").compileMoeRouting;
     // trunk/verify.zig
+    pub const joinedLayerOp = @import("trunk/verify.zig").joinedLayerOp;
     pub const verifyRowsJoined = @import("trunk/verify.zig").verifyRowsJoined;
     pub const attnVerifyRows = @import("trunk/verify.zig").attnVerifyRows;
     pub const gdnVerifyRows = @import("trunk/verify.zig").gdnVerifyRows;
@@ -315,6 +352,11 @@ pub const Trunk = struct {
     pub const forwardMoeBatchedDecode = @import("trunk/batched.zig").forwardMoeBatchedDecode;
     pub const forwardMoeBatchedVerify = @import("trunk/batched.zig").forwardMoeBatchedVerify;
     pub const forwardMoeBatchedRows = @import("trunk/batched.zig").forwardMoeBatchedRows;
+    pub const wideVerifyModelEligible = @import("trunk/batched.zig").wideVerifyModelEligible;
+    pub const qwen4WideVerifyEligible = @import("trunk/batched.zig").qwen4WideVerifyEligible;
+    pub const forwardQwen4WideVerify = @import("trunk/batched.zig").forwardQwen4WideVerify;
+    pub const commitWideVerify = @import("trunk/batched.zig").commitWideVerify;
+    pub const abortWideVerify = @import("trunk/batched.zig").abortWideVerify;
     pub const batchedGdnReady = @import("trunk/batched.zig").batchedGdnReady;
     pub const ssmGroupRelease = @import("trunk/batched.zig").ssmGroupRelease;
     pub const ssmGroupDrop = @import("trunk/batched.zig").ssmGroupDrop;
@@ -418,6 +460,7 @@ pub const Trunk = struct {
             if (slot.arr.ctx != null) _ = mlx.mlx_array_free(slot.arr);
         }
         if (self.batch_qk_angles.arr.ctx != null) _ = mlx.mlx_array_free(self.batch_qk_angles.arr);
+        self.abortWideVerify();
         self.group_kv_qsa.deinit();
         self.ssm_group.deinit();
         self.allocator.free(self.moe_layers);

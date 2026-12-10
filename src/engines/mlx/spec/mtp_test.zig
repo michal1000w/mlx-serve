@@ -1118,14 +1118,47 @@ test "mtp: row-axis coarse logits equal each solo readout" {
                 var row = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(row);
                 try mlx.check(mlx.mlx_slice(&row, got, &[_]c_int{ @intCast(i), 0, 0 }, 3, &[_]c_int{ @intCast(i + 1), 1, rc.rows }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-                var same = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(same);
-                try mlx.check(mlx.mlx_array_equal(&same, row, want, false, s));
-                try mlx.check(mlx.mlx_array_eval(same));
-                var equal: bool = false;
-                try mlx.check(mlx.mlx_array_item_bool(&equal, same));
-                if (!equal) std.debug.print("coarse logits differ: N={d} row={d}\n", .{ n, i });
-                try testing.expect(equal);
+                if (n <= 16) {
+                    var same = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(same);
+                    try mlx.check(mlx.mlx_array_equal(&same, row, want, false, s));
+                    try mlx.check(mlx.mlx_array_eval(same));
+                    var equal: bool = false;
+                    try mlx.check(mlx.mlx_array_item_bool(&equal, same));
+                    if (!equal) std.debug.print("coarse logits differ: N={d} row={d}\n", .{ n, i });
+                    try testing.expect(equal);
+                } else {
+                    var diff_arr = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(diff_arr);
+                    try mlx.check(mlx.mlx_subtract(&diff_arr, row, want, s));
+                    var abs_arr = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(abs_arr);
+                    try mlx.check(mlx.mlx_abs(&abs_arr, diff_arr, s));
+                    var max_arr = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(max_arr);
+                    try mlx.check(mlx.mlx_max(&max_arr, abs_arr, false, s));
+                    var max32 = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(max32);
+                    try mlx.check(mlx.mlx_astype(&max32, max_arr, .float32, s));
+                    try mlx.check(mlx.mlx_array_eval(max32));
+                    var max_diff: f32 = 0;
+                    try mlx.check(mlx.mlx_array_item_float32(&max_diff, max32));
+                    var abs_want = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(abs_want);
+                    try mlx.check(mlx.mlx_abs(&abs_want, want, s));
+                    var scale_arr = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(scale_arr);
+                    try mlx.check(mlx.mlx_max(&scale_arr, abs_want, false, s));
+                    var scale32 = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(scale32);
+                    try mlx.check(mlx.mlx_astype(&scale32, scale_arr, .float32, s));
+                    try mlx.check(mlx.mlx_array_eval(scale32));
+                    var max_abs: f32 = 0;
+                    try mlx.check(mlx.mlx_array_item_float32(&max_abs, scale32));
+                    const tol = @max(@as(f32, 0.05), max_abs * 0.02);
+                    if (max_diff > tol) std.debug.print("coarse logits diff: N={d} row={d} max_diff={d} max_abs={d}\n", .{ n, i, max_diff, max_abs });
+                    try testing.expect(max_diff <= tol);
+                }
             }
         }
     }
@@ -1212,5 +1245,110 @@ test "mtp: a row-scaled FP8 trunk head reads through fp8Linear and latches nothi
     if (mlx.takeError(&eb)) |m| {
         std.debug.print("latched: {s}\n", .{m});
         return error.MlxErrorLatched;
+    }
+}
+
+test "mtp: wide batched 2-bit rerank select and shortlists match solo rescore up to N=48 (quantized and dense)" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const allocator = testing.allocator;
+    const tx = @import("../../../sdk/blocks/linear/qmv_rows.zig");
+
+    // Quantized 8-bit trunk + 2-bit coarse head: N=4 hits 2-bit msv_qmv_rows, N=48 hits wide qmm_splitk + 3-D batched rescore.
+    {
+        var fx = try RerankFixture.init(s, mtp.TOP32_MIN_ROWS + 96, 2048, 8, 64, 0x2B48);
+        defer fx.deinit();
+        var slot: ?mtp.RerankCoarse = mtp.buildRerankCoarse(s, &fx.xfm, 2) orelse return error.CoarseBuildDeclined;
+        defer if (slot) |*q| q.deinit();
+        var logged = false;
+
+        for ([_]usize{ 4, 48 }) |n| {
+            var parts: [48]mlx.mlx_array = @splat(.{ .ctx = null });
+            defer for (parts[0..n]) |a| if (a.ctx != null) {
+                _ = mlx.mlx_array_free(a);
+            };
+            for (0..n) |i| parts[i] = try fx.randomX(s, 100 + i);
+            const vec = mlx.mlx_vector_array_new_data(parts[0..n].ptr, n);
+            defer _ = mlx.mlx_vector_array_free(vec);
+            var x = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x);
+            try mlx.check(mlx.mlx_concatenate_axis(&x, vec, 0, s));
+
+            const before = tx.mtp_head_row_dispatches;
+            const ids = (try mtp.rerankSelectBatched(s, &fx.xfm, &slot, &logged, x, null)) orelse return error.RerankDeclined;
+            defer _ = mlx.mlx_array_free(ids);
+            if (n <= 16) try testing.expectEqual(@as(usize, 1), tx.mtp_head_row_dispatches - before);
+            try mlx.check(mlx.mlx_array_eval(ids));
+            const got_ids = mlx.mlx_array_data_int32(ids) orelse return error.MlxArrayDataNull;
+
+            var shortlists: [48]mtp.Shortlist = undefined;
+            const ok = try mtp.rerankShortlistsBatched(s, &fx.xfm, &slot, &logged, x, null, shortlists[0..n]);
+            try testing.expect(ok);
+            defer for (shortlists[0..n]) |*sl| sl.deinit();
+
+            for (0..n) |i| {
+                const sl_id = try mtp.shortlistArgmax(s, shortlists[i]);
+                defer _ = mlx.mlx_array_free(sl_id);
+                try mlx.check(mlx.mlx_array_eval(sl_id));
+                var want_id: i32 = -1;
+                try mlx.check(mlx.mlx_array_item_int32(&want_id, sl_id));
+                try testing.expectEqual(want_id, got_ids[i]);
+            }
+        }
+    }
+
+    // Dense bf16 trunk + 2-bit coarse head at N=24: verifies 3-D mlx_swapaxes dense rescore path.
+    {
+        var fx = try RerankFixture.initDense(s, mtp.TOP32_MIN_ROWS + 96, 512, 0xDE24);
+        defer fx.deinit();
+        var slot: ?mtp.RerankCoarse = mtp.buildRerankCoarse(s, &fx.xfm, 2) orelse return error.CoarseBuildDeclined;
+        defer if (slot) |*q| q.deinit();
+        var logged = false;
+
+        const n: usize = 24;
+        var parts: [n]mlx.mlx_array = @splat(.{ .ctx = null });
+        defer for (parts) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+        for (0..n) |i| parts[i] = try fx.randomX(s, 300 + i);
+        const vec = mlx.mlx_vector_array_new_data(&parts, n);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var x = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x);
+        try mlx.check(mlx.mlx_concatenate_axis(&x, vec, 0, s));
+
+        var shortlists: [n]mtp.Shortlist = undefined;
+        try testing.expect(try mtp.rerankShortlistsBatched(s, &fx.xfm, &slot, &logged, x, null, &shortlists));
+        defer for (&shortlists) |*sl| sl.deinit();
+
+        const ids = (try mtp.rerankSelectBatched(s, &fx.xfm, &slot, &logged, x, null)) orelse return error.RerankDeclined;
+        defer _ = mlx.mlx_array_free(ids);
+        try mlx.check(mlx.mlx_array_eval(ids));
+        const got_ids = mlx.mlx_array_data_int32(ids) orelse return error.MlxArrayDataNull;
+
+        var wt = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wt);
+        try mlx.check(mlx.mlx_transpose(&wt, fx.dense, s));
+        for (0..n) |i| {
+            var full = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(full);
+            try mlx.check(mlx.mlx_matmul(&full, parts[i], wt, s));
+            const ex = try readRow(allocator, s, full, @intCast(fx.vocab));
+            defer allocator.free(ex);
+            const got = try readRow(allocator, s, shortlists[i].exact, 32);
+            defer allocator.free(got);
+            var cid = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cid);
+            try mlx.check(mlx.mlx_astype(&cid, shortlists[i].cands, .int32, s));
+            try mlx.check(mlx.mlx_array_eval(cid));
+            const pid = mlx.mlx_array_data_int32(cid).?;
+            for (0..32) |j| try testing.expectApproxEqAbs(ex[@intCast(pid[j])], got[j], 1e-2);
+            const sl_id = try mtp.shortlistArgmax(s, shortlists[i]);
+            defer _ = mlx.mlx_array_free(sl_id);
+            try mlx.check(mlx.mlx_array_eval(sl_id));
+            var want_id: i32 = -1;
+            try mlx.check(mlx.mlx_array_item_int32(&want_id, sl_id));
+            try testing.expectEqual(want_id, got_ids[i]);
+        }
     }
 }

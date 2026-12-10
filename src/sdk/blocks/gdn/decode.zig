@@ -7,6 +7,7 @@
 //! for out_proj. Bit-identical to the composed chain.
 const std = @import("std");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
+const KernelCfgCache = @import("../../../mlx/kernel_cache.zig").KernelCfgCache;
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../util/log.zig");
 const rht = @import("../../quant/hadamard/rht.zig");
@@ -21,6 +22,8 @@ pub fn gateDtype(act: mlx.mlx_dtype, state: mlx.mlx_dtype) mlx.mlx_dtype {
 }
 
 pub const FUSED_STEP_SOURCE = kernelSource("kernels/gdn/gdn_decode_fused_step.metal");
+pub const VERIFY_BATCHED_SOURCE = kernelSource("kernels/gdn/gdn_verify_batched.metal");
+pub const COMMIT_BATCHED_SOURCE = kernelSource("kernels/gdn/gdn_commit_batched.metal");
 
 pub const K1_SOURCE = kernelSource("kernels/gdn/decode_k1.metal");
 
@@ -780,4 +783,694 @@ pub fn batchedDecodeStep(g: Geometry, in: BatchedStepArgs, s: mlx.mlx_stream) !?
     try mlx.check(mlx.mlx_vector_array_get(&conv_out, o, 1));
     try mlx.check(mlx.mlx_vector_array_get(&state_out, o, 2));
     return .{ .gated = gated, .conv_state = conv_out, .ssm_state = state_out };
+}
+
+pub const VERIFY_BATCHED_MAX_TL: c_int = 8;
+
+pub const BatchedVerifyResult = struct {
+    gated: mlx.mlx_array,
+    pk: mlx.mlx_array,
+    pv: mlx.mlx_array,
+    pg: mlx.mlx_array,
+    conv_in: mlx.mlx_array,
+
+    pub fn deinit(self: *BatchedVerifyResult) void {
+        inline for (.{ &self.gated, &self.pk, &self.pv, &self.pg, &self.conv_in }) |p| {
+            if (p.ctx != null) _ = mlx.mlx_array_free(p.*);
+            p.* = .{ .ctx = null };
+        }
+    }
+};
+
+pub const BatchedVerifyArgs = struct {
+    qkv: mlx.mlx_array,
+    qkv_off: c_int,
+    qkv_stride: c_int,
+    z: mlx.mlx_array,
+    z_off: c_int,
+    z_stride: c_int,
+    a: mlx.mlx_array,
+    a_off: c_int,
+    a_stride: c_int,
+    b: mlx.mlx_array,
+    b_off: c_int,
+    b_stride: c_int,
+    conv_state: mlx.mlx_array,
+    ssm_state: mlx.mlx_array,
+    conv_w: mlx.mlx_array,
+    A_log: mlx.mlx_array,
+    dt_bias: mlx.mlx_array,
+    q_scale: mlx.mlx_array,
+    k_scale: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    eps: mlx.mlx_array,
+    batch: c_int,
+    tl: c_int,
+    swish: bool,
+};
+
+const BatchedVerifyKey = struct {
+    g: Geometry,
+    dt: mlx.mlx_dtype,
+    st: mlx.mlx_dtype,
+    batch: c_int,
+    tl: c_int,
+    qs: c_int,
+    qo: c_int,
+    zs: c_int,
+    zo: c_int,
+    as: c_int,
+    ao: c_int,
+    bs: c_int,
+    bo: c_int,
+    swish: bool,
+};
+
+var verify_batched_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var verify_batched_cfgs = KernelCfgCache(BatchedVerifyKey, 1, 16){};
+pub var batched_verify_engaged: bool = false;
+
+/// Single-dispatch read-only batched verify GDN step (`[B, TL]`, `TL = 1..8`): runs conv1d + SiLU +
+/// Q/K RMS norm + gate + read-only delta-rule recurrence + norm-gate epilogue in one 256-thread TG
+/// per `(hv, b)`, emitting `gated` plus compact prework (`pk`, `pv`, `pg`, `conv_in`) for lazy commit.
+pub fn batchedVerifyReadOnly(g: Geometry, in: BatchedVerifyArgs, s: mlx.mlx_stream) !?BatchedVerifyResult {
+    if (!mlx.streamIsGpu(s) or mlx.cudaAvailable()) return null;
+    if (in.batch < 1 or in.tl < 1 or in.tl > VERIFY_BATCHED_MAX_TL) return null;
+    if (g.dk != 128 or g.dv != 128 or g.hk < 1 or g.hv < 1 or @rem(g.hv, g.hk) != 0) return null;
+    for ([_]mlx.mlx_array{ in.qkv, in.z, in.a, in.b, in.conv_state, in.ssm_state, in.conv_w, in.A_log, in.dt_bias, in.q_scale, in.k_scale, in.norm_w, in.eps }) |arr|
+        if (arr.ctx == null) return null;
+    const dt = mlx.mlx_array_dtype(in.qkv);
+    if (dt != .bfloat16 and dt != .float16) return null;
+    for ([_]mlx.mlx_array{ in.z, in.a, in.b, in.conv_state, in.conv_w, in.dt_bias, in.q_scale, in.k_scale, in.norm_w }) |arr|
+        if (mlx.mlx_array_dtype(arr) != dt) return null;
+    const a_dt = mlx.mlx_array_dtype(in.A_log);
+    if (a_dt != dt and a_dt != .float32) return null;
+    if (mlx.mlx_array_dtype(in.eps) != .float32) return null;
+    const st = mlx.mlx_array_dtype(in.ssm_state);
+    if (st != .float32 and st != .float16 and st != .bfloat16) return null;
+
+    const c_dim: c_int = 2 * g.hk * g.dk + g.hv * g.dv;
+    const vd: c_int = g.hv * g.dv;
+    if (in.qkv_off < 0 or in.qkv_off + c_dim > in.qkv_stride) return null;
+    if (in.z_off < 0 or in.z_off + vd > in.z_stride) return null;
+    if (@rem(in.z_stride, 4) != 0 or @rem(in.z_off, 4) != 0) return null;
+    if (in.a_off < 0 or in.a_off + g.hv > in.a_stride) return null;
+    if (in.b_off < 0 or in.b_off + g.hv > in.b_stride) return null;
+
+    const b_u: usize = @intCast(in.batch);
+    const tl_u: usize = @intCast(in.tl);
+    const bt_u: usize = b_u * tl_u;
+    if (mlx.mlx_array_size(in.qkv) != bt_u * @as(usize, @intCast(in.qkv_stride))) return null;
+    if (mlx.mlx_array_size(in.z) != bt_u * @as(usize, @intCast(in.z_stride))) return null;
+    if (mlx.mlx_array_size(in.a) != bt_u * @as(usize, @intCast(in.a_stride))) return null;
+    if (mlx.mlx_array_size(in.b) != bt_u * @as(usize, @intCast(in.b_stride))) return null;
+    if (mlx.mlx_array_size(in.conv_state) != b_u * 3 * @as(usize, @intCast(c_dim))) return null;
+    if (mlx.mlx_array_size(in.ssm_state) != b_u * @as(usize, @intCast(g.hv * g.dv * g.dk))) return null;
+    if (mlx.mlx_array_size(in.conv_w) != @as(usize, @intCast(c_dim * 4))) return null;
+    if (mlx.mlx_array_size(in.A_log) != @as(usize, @intCast(g.hv)) or mlx.mlx_array_size(in.dt_bias) != @as(usize, @intCast(g.hv))) return null;
+    if (mlx.mlx_array_ndim(in.q_scale) != 0 or mlx.mlx_array_ndim(in.k_scale) != 0 or mlx.mlx_array_ndim(in.eps) != 0) return null;
+    if (mlx.mlx_array_size(in.norm_w) != @as(usize, @intCast(g.dv))) return null;
+
+    if (verify_batched_kernel == null) {
+        verify_batched_kernel = try makeKernel(
+            "msv_gdn_verify_batched",
+            &.{ "qkv", "z", "a_in", "b_in", "conv_state", "state_in", "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "norm_w", "eps" },
+            &.{ "gated", "pk", "pv", "pg", "conv_in" },
+            VERIFY_BATCHED_SOURCE,
+            HEADER,
+        );
+    }
+
+    const key = BatchedVerifyKey{
+        .g = g,
+        .dt = dt,
+        .st = st,
+        .batch = in.batch,
+        .tl = in.tl,
+        .qs = in.qkv_stride,
+        .qo = in.qkv_off,
+        .zs = in.z_stride,
+        .zo = in.z_off,
+        .as = in.a_stride,
+        .ao = in.a_off,
+        .bs = in.b_stride,
+        .bo = in.b_off,
+        .swish = in.swish,
+    };
+    const cfg = if (verify_batched_cfgs.get(key)) |hit| hit[0] else blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ in.batch, in.tl, vd }, 3, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ in.batch, in.tl, g.hk, g.dk }, 4, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ in.batch, in.tl, g.hv, g.dv }, 4, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ in.batch, in.tl, g.hv, 2 }, 4, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ in.batch, 3 + in.tl, c_dim }, 3, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, g.hv * 256, in.batch, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "StT", st));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "GT", gateDtype(dt, st)));
+        inline for (.{
+            .{ "HK", g.hk },
+            .{ "HV", g.hv },
+            .{ "DK", g.dk },
+            .{ "DV", g.dv },
+            .{ "C", c_dim },
+            .{ "TL", in.tl },
+            .{ "QS", in.qkv_stride },
+            .{ "QO", in.qkv_off },
+            .{ "ZS", in.z_stride },
+            .{ "ZO", in.z_off },
+            .{ "AS", in.a_stride },
+            .{ "AO", in.a_off },
+            .{ "BS", in.b_stride },
+            .{ "BO", in.b_off },
+            .{ "SWISH", @as(c_int, @intFromBool(in.swish)) },
+        }) |kv| {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, kv[0], kv[1]));
+        }
+        verify_batched_cfgs.put(key, .{c});
+        break :blk c;
+    };
+
+    const inputs = [_]mlx.mlx_array{
+        in.qkv,    in.z,       in.a,       in.b,       in.conv_state, in.ssm_state,
+        in.conv_w, in.A_log,   in.dt_bias, in.q_scale, in.k_scale,    in.norm_w,
+        in.eps,
+    };
+    const v = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(v);
+    var o = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(o);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&o, verify_batched_kernel.?, v, cfg, s));
+    var out: [5]mlx.mlx_array = @splat(.{ .ctx = null });
+    errdefer for (out) |a| if (a.ctx != null) {
+        _ = mlx.mlx_array_free(a);
+    };
+    for (&out, 0..) |*a, i| {
+        a.* = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(a, o, i));
+    }
+    return .{ .gated = out[0], .pk = out[1], .pv = out[2], .pg = out[3], .conv_in = out[4] };
+}
+
+pub const BatchedCommitArgs = struct {
+    state_in: mlx.mlx_array,
+    pk: mlx.mlx_array,
+    pv: mlx.mlx_array,
+    pg: mlx.mlx_array,
+    conv_in: mlx.mlx_array,
+    steps: mlx.mlx_array, // [B] int32, each in 0..tl
+    tl_arr: mlx.mlx_array, // [1] int32 = tl
+    batch: c_int,
+    tl: c_int,
+};
+
+const BatchedCommitKey = struct {
+    g: Geometry,
+    dt: mlx.mlx_dtype,
+    st: mlx.mlx_dtype,
+    batch: c_int,
+};
+
+var commit_batched_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var commit_batched_cfgs = KernelCfgCache(BatchedCommitKey, 1, 16){};
+
+/// Single-dispatch lazy batched GDN commit: advances each slot `b` by `steps[b]` (`0..tl`) from
+/// `state_in` using `batchedVerifyReadOnly`'s compact prework and slices `conv_in[b, steps[b]..+3]`.
+pub fn batchedCommit(g: Geometry, in: BatchedCommitArgs, s: mlx.mlx_stream) !?Commit {
+    if (!mlx.streamIsGpu(s) or mlx.cudaAvailable()) return null;
+    if (in.batch < 1 or in.tl < 1 or in.tl > VERIFY_BATCHED_MAX_TL) return null;
+    if (g.dk != 128 or g.dv != 128 or g.hk < 1 or g.hv < 1 or @rem(g.hv, g.hk) != 0) return null;
+    for ([_]mlx.mlx_array{ in.state_in, in.pk, in.pv, in.pg, in.conv_in, in.steps, in.tl_arr }) |arr|
+        if (arr.ctx == null) return null;
+    const dt = mlx.mlx_array_dtype(in.conv_in);
+    if (dt != .bfloat16 and dt != .float16) return null;
+    const st = mlx.mlx_array_dtype(in.state_in);
+    if (st != .float32 and st != .float16 and st != .bfloat16) return null;
+    if (mlx.mlx_array_dtype(in.pk) != .float32 or mlx.mlx_array_dtype(in.pv) != .float32 or mlx.mlx_array_dtype(in.pg) != .float32) return null;
+    if (mlx.mlx_array_dtype(in.steps) != .int32 or mlx.mlx_array_dtype(in.tl_arr) != .int32) return null;
+
+    const c_dim: c_int = 2 * g.hk * g.dk + g.hv * g.dv;
+    const b_u: usize = @intCast(in.batch);
+    const tl_u: usize = @intCast(in.tl);
+    if (mlx.mlx_array_size(in.state_in) != b_u * @as(usize, @intCast(g.hv * g.dv * g.dk))) return null;
+    if (mlx.mlx_array_size(in.pk) != b_u * tl_u * @as(usize, @intCast(g.hk * g.dk))) return null;
+    if (mlx.mlx_array_size(in.pv) != b_u * tl_u * @as(usize, @intCast(g.hv * g.dv))) return null;
+    if (mlx.mlx_array_size(in.pg) != b_u * tl_u * @as(usize, @intCast(g.hv * 2))) return null;
+    if (mlx.mlx_array_size(in.conv_in) != b_u * (3 + tl_u) * @as(usize, @intCast(c_dim))) return null;
+    if (mlx.mlx_array_size(in.steps) != b_u or mlx.mlx_array_size(in.tl_arr) != 1) return null;
+
+    if (commit_batched_kernel == null) {
+        commit_batched_kernel = try makeKernel(
+            "msv_gdn_commit_batched",
+            &.{ "state_in", "pk", "pv", "pg", "conv_in", "steps", "tl_arr" },
+            &.{ "state_out", "conv_out" },
+            COMMIT_BATCHED_SOURCE,
+            "",
+        );
+    }
+
+    const key = BatchedCommitKey{ .g = g, .dt = dt, .st = st, .batch = in.batch };
+    const cfg = if (commit_batched_cfgs.get(key)) |hit| hit[0] else blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ in.batch, g.hv, g.dv, g.dk }, 4, st));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ in.batch, 3, c_dim }, 3, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, g.hv * 256, in.batch, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "StT", st));
+        inline for (.{
+            .{ "HK", g.hk },
+            .{ "HV", g.hv },
+            .{ "DK", g.dk },
+            .{ "DV", g.dv },
+            .{ "C", c_dim },
+        }) |kv| {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, kv[0], kv[1]));
+        }
+        commit_batched_cfgs.put(key, .{c});
+        break :blk c;
+    };
+
+    const inputs = [_]mlx.mlx_array{ in.state_in, in.pk, in.pv, in.pg, in.conv_in, in.steps, in.tl_arr };
+    const v = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(v);
+    var o = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(o);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&o, commit_batched_kernel.?, v, cfg, s));
+    var st_out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(st_out);
+    try mlx.check(mlx.mlx_vector_array_get(&st_out, o, 0));
+    var conv_out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(conv_out);
+    try mlx.check(mlx.mlx_vector_array_get(&conv_out, o, 1));
+    return .{ .ssm_state = st_out, .conv_state = conv_out };
+}
+
+fn testReadBytes(a: std.mem.Allocator, x: mlx.mlx_array, s: mlx.mlx_stream) ![]u8 {
+    var c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(c);
+    try mlx.check(mlx.mlx_contiguous(&c, x, false, s));
+    try mlx.check(mlx.mlx_array_eval(c));
+    const p = mlx.mlx_array_data_uint8(c) orelse return error.NoData;
+    return a.dupe(u8, p[0 .. mlx.mlx_array_size(c) * mlx.mlx_array_itemsize(c)]);
+}
+
+fn testRandArr(a: std.mem.Allocator, rng: std.Random, shape: []const c_int, dt: mlx.mlx_dtype, lo: f32, hi: f32, s: mlx.mlx_stream) !mlx.mlx_array {
+    var n: usize = 1;
+    for (shape) |d| n *= @intCast(d);
+    const buf = try a.alloc(f32, n);
+    defer a.free(buf);
+    for (buf) |*v| v.* = lo + (hi - lo) * rng.float(f32);
+    const f32_arr = mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .float32);
+    defer _ = mlx.mlx_array_free(f32_arr);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_astype(&out, f32_arr, dt, s));
+    return out;
+}
+
+test "batchedVerifyReadOnly + batchedCommit: bit-exact vs recurSeqFold + rollback on f32 state" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or mlx.cudaAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0xB47C);
+    const rng = prng.random();
+    const g = Geometry{ .hk = 2, .hv = 4, .dk = 128, .dv = 128 };
+    const c_dim: c_int = 2 * g.hk * g.dk + g.hv * g.dv;
+    const vd: c_int = g.hv * g.dv;
+    const B: c_int = 4;
+    const TL: c_int = 4;
+    const steps_host = [_]i32{ 0, 1, 2, 4 };
+    const tl_host = [_]i32{TL};
+
+    for ([_]struct { dt: mlx.mlx_dtype, swish: bool, joined: bool }{
+        .{ .dt = .bfloat16, .swish = false, .joined = false },
+        .{ .dt = .bfloat16, .swish = true, .joined = true },
+        .{ .dt = .float16, .swish = false, .joined = true },
+    }) |tc| {
+        const qkv = try testRandArr(a, rng, &.{ B, TL, c_dim }, tc.dt, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(qkv);
+        const z = try testRandArr(a, rng, &.{ B, TL, vd }, tc.dt, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(z);
+        const a_in = try testRandArr(a, rng, &.{ B, TL, g.hv }, tc.dt, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(a_in);
+        const b_in = try testRandArr(a, rng, &.{ B, TL, g.hv }, tc.dt, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(b_in);
+        const cs = try testRandArr(a, rng, &.{ B, 3, c_dim }, tc.dt, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(cs);
+        const st0 = try testRandArr(a, rng, &.{ B, g.hv, g.dv, g.dk }, .float32, -0.25, 0.25, s);
+        defer _ = mlx.mlx_array_free(st0);
+        const cw = try testRandArr(a, rng, &.{ c_dim, 4, 1 }, tc.dt, -0.25, 0.25, s);
+        defer _ = mlx.mlx_array_free(cw);
+        const alog = try testRandArr(a, rng, &.{g.hv}, tc.dt, -2.0, -0.1, s);
+        defer _ = mlx.mlx_array_free(alog);
+        const dtb = try testRandArr(a, rng, &.{g.hv}, tc.dt, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(dtb);
+        const nw = try testRandArr(a, rng, &.{g.dv}, tc.dt, 0.5, 1.5, s);
+        defer _ = mlx.mlx_array_free(nw);
+        const qsc_f = mlx.mlx_array_new_float(1.0 / 128.0);
+        defer _ = mlx.mlx_array_free(qsc_f);
+        var qsc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qsc);
+        try mlx.check(mlx.mlx_astype(&qsc, qsc_f, tc.dt, s));
+        const ksc_f = mlx.mlx_array_new_float(1.0 / @sqrt(128.0));
+        defer _ = mlx.mlx_array_free(ksc_f);
+        var ksc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ksc);
+        try mlx.check(mlx.mlx_astype(&ksc, ksc_f, tc.dt, s));
+        const eps = mlx.mlx_array_new_float(1e-6);
+        defer _ = mlx.mlx_array_free(eps);
+
+        var joined_arr = mlx.mlx_array{ .ctx = null };
+        defer if (joined_arr.ctx != null) {
+            _ = mlx.mlx_array_free(joined_arr);
+        };
+        const all_stride = c_dim + vd + 2 * g.hv;
+        if (tc.joined) {
+            const parts = [_]mlx.mlx_array{ qkv, z, a_in, b_in };
+            const pv = mlx.mlx_vector_array_new_data(&parts, parts.len);
+            defer _ = mlx.mlx_vector_array_free(pv);
+            joined_arr = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_concatenate_axis(&joined_arr, pv, 2, s));
+        }
+
+        var vr = (try batchedVerifyReadOnly(g, .{
+            .qkv = if (tc.joined) joined_arr else qkv,
+            .qkv_off = 0,
+            .qkv_stride = if (tc.joined) all_stride else c_dim,
+            .z = if (tc.joined) joined_arr else z,
+            .z_off = if (tc.joined) c_dim else 0,
+            .z_stride = if (tc.joined) all_stride else vd,
+            .a = if (tc.joined) joined_arr else a_in,
+            .a_off = if (tc.joined) c_dim + vd else 0,
+            .a_stride = if (tc.joined) all_stride else g.hv,
+            .b = if (tc.joined) joined_arr else b_in,
+            .b_off = if (tc.joined) c_dim + vd + g.hv else 0,
+            .b_stride = if (tc.joined) all_stride else g.hv,
+            .conv_state = cs,
+            .ssm_state = st0,
+            .conv_w = cw,
+            .A_log = alog,
+            .dt_bias = dtb,
+            .q_scale = qsc,
+            .k_scale = ksc,
+            .norm_w = nw,
+            .eps = eps,
+            .batch = B,
+            .tl = TL,
+            .swish = tc.swish,
+        }, s)) orelse return error.BatchedVerifyDeclined;
+        defer vr.deinit();
+
+        const steps_arr = mlx.mlx_array_new_data(&steps_host, &.{B}, 1, .int32);
+        defer _ = mlx.mlx_array_free(steps_arr);
+        const tl_arr = mlx.mlx_array_new_data(&tl_host, &.{1}, 1, .int32);
+        defer _ = mlx.mlx_array_free(tl_arr);
+        const cr = (try batchedCommit(g, .{
+            .state_in = st0,
+            .pk = vr.pk,
+            .pv = vr.pv,
+            .pg = vr.pg,
+            .conv_in = vr.conv_in,
+            .steps = steps_arr,
+            .tl_arr = tl_arr,
+            .batch = B,
+            .tl = TL,
+        }, s)) orelse return error.BatchedCommitDeclined;
+        defer _ = mlx.mlx_array_free(cr.ssm_state);
+        defer _ = mlx.mlx_array_free(cr.conv_state);
+
+        // Compare every batch row byte-for-byte against solo recurSeqFold + rollback slice.
+        for (0..@intCast(B)) |bi| {
+            const b_c: c_int = @intCast(bi);
+            var qkv_b = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(qkv_b);
+            var z_b = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(z_b);
+            var a_b = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(a_b);
+            var b_b = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(b_b);
+            var cs_b = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cs_b);
+            var st_b = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(st_b);
+            try mlx.check(mlx.mlx_slice(&qkv_b, qkv, &.{ b_c, 0, 0 }, 3, &.{ b_c + 1, TL, c_dim }, 3, &.{ 1, 1, 1 }, 3, s));
+            try mlx.check(mlx.mlx_slice(&z_b, z, &.{ b_c, 0, 0 }, 3, &.{ b_c + 1, TL, vd }, 3, &.{ 1, 1, 1 }, 3, s));
+            try mlx.check(mlx.mlx_slice(&a_b, a_in, &.{ b_c, 0, 0 }, 3, &.{ b_c + 1, TL, g.hv }, 3, &.{ 1, 1, 1 }, 3, s));
+            try mlx.check(mlx.mlx_slice(&b_b, b_in, &.{ b_c, 0, 0 }, 3, &.{ b_c + 1, TL, g.hv }, 3, &.{ 1, 1, 1 }, 3, s));
+            try mlx.check(mlx.mlx_slice(&cs_b, cs, &.{ b_c, 0, 0 }, 3, &.{ b_c + 1, 3, c_dim }, 3, &.{ 1, 1, 1 }, 3, s));
+            try mlx.check(mlx.mlx_slice(&st_b, st0, &.{ b_c, 0, 0, 0 }, 4, &.{ b_c + 1, g.hv, g.dv, g.dk }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+
+            const ref = (try recurSeqFold(g, TL, .{
+                .qkv = qkv_b,
+                .z = z_b,
+                .a = a_b,
+                .b = b_b,
+                .conv_state = cs_b,
+                .ssm_state = st_b,
+                .conv_w = cw,
+                .A_log = alog,
+                .dt_bias = dtb,
+                .q_scale = qsc,
+                .k_scale = ksc,
+                .norm_w = nw,
+                .eps = eps,
+                .signs = .{ .ctx = null },
+            }, tc.swish, s)) orelse return error.SkipZigTest;
+            defer {
+                _ = mlx.mlx_array_free(ref.gated);
+                _ = mlx.mlx_array_free(ref.conv_state);
+                _ = mlx.mlx_array_free(ref.ssm_state);
+                _ = mlx.mlx_array_free(ref.state_seq);
+                _ = mlx.mlx_array_free(ref.conv_input);
+            }
+
+            var got_g = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got_g);
+            try mlx.check(mlx.mlx_slice(&got_g, vr.gated, &.{ b_c, 0, 0 }, 3, &.{ b_c + 1, TL, vd }, 3, &.{ 1, 1, 1 }, 3, s));
+            const got_gb = try testReadBytes(a, got_g, s);
+            defer a.free(got_gb);
+            const ref_gb = try testReadBytes(a, ref.gated, s);
+            defer a.free(ref_gb);
+            try std.testing.expectEqualSlices(u8, ref_gb, got_gb);
+
+            var got_st = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got_st);
+            try mlx.check(mlx.mlx_slice(&got_st, cr.ssm_state, &.{ b_c, 0, 0, 0 }, 4, &.{ b_c + 1, g.hv, g.dv, g.dk }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+            var got_cs = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got_cs);
+            try mlx.check(mlx.mlx_slice(&got_cs, cr.conv_state, &.{ b_c, 0, 0 }, 3, &.{ b_c + 1, 3, c_dim }, 3, &.{ 1, 1, 1 }, 3, s));
+
+            const st_step = steps_host[bi];
+            var want_st = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(want_st);
+            var want_cs = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(want_cs);
+            if (st_step == 0) {
+                try mlx.check(mlx.mlx_array_set(&want_st, st_b));
+                try mlx.check(mlx.mlx_array_set(&want_cs, cs_b));
+            } else if (st_step == TL) {
+                try mlx.check(mlx.mlx_array_set(&want_st, ref.ssm_state));
+                try mlx.check(mlx.mlx_array_set(&want_cs, ref.conv_state));
+            } else {
+                var sl = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(sl);
+                try mlx.check(mlx.mlx_slice(&sl, ref.state_seq, &.{ st_step - 1, 0, 0, 0, 0 }, 5, &.{ st_step, 1, g.hv, g.dv, g.dk }, 5, &.{ 1, 1, 1, 1, 1 }, 5, s));
+                try mlx.check(mlx.mlx_reshape(&want_st, sl, &.{ 1, g.hv, g.dv, g.dk }, 4, s));
+                try mlx.check(mlx.mlx_slice(&want_cs, ref.conv_input, &.{ 0, st_step, 0 }, 3, &.{ 1, st_step + 3, c_dim }, 3, &.{ 1, 1, 1 }, 3, s));
+            }
+            const got_stb = try testReadBytes(a, got_st, s);
+            defer a.free(got_stb);
+            const want_stb = try testReadBytes(a, want_st, s);
+            defer a.free(want_stb);
+            try std.testing.expectEqualSlices(u8, want_stb, got_stb);
+
+            const got_csb = try testReadBytes(a, got_cs, s);
+            defer a.free(got_csb);
+            const want_csb = try testReadBytes(a, want_cs, s);
+            defer a.free(want_csb);
+            try std.testing.expectEqualSlices(u8, want_csb, got_csb);
+        }
+    }
+}
+
+test "batchedVerifyReadOnly + batchedCommit: 16-bit state bit-exact vs batchedDecodeStep and self-consistent across multi-step commit" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or mlx.cudaAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x16B1);
+    const rng = prng.random();
+    const g = Geometry{ .hk = 2, .hv = 4, .dk = 128, .dv = 128 };
+    const c_dim: c_int = 2 * g.hk * g.dk + g.hv * g.dv;
+    const vd: c_int = g.hv * g.dv;
+    const B: c_int = 2;
+
+    for ([_]mlx.mlx_dtype{ .float16, .bfloat16 }) |st_dt| {
+        const dt: mlx.mlx_dtype = .bfloat16;
+        const qkv1 = try testRandArr(a, rng, &.{ B, 1, c_dim }, dt, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(qkv1);
+        const z1 = try testRandArr(a, rng, &.{ B, 1, vd }, dt, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(z1);
+        const a1 = try testRandArr(a, rng, &.{ B, 1, g.hv }, dt, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(a1);
+        const b1 = try testRandArr(a, rng, &.{ B, 1, g.hv }, dt, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(b1);
+        const cs = try testRandArr(a, rng, &.{ B, 3, c_dim }, dt, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(cs);
+        const st0 = try testRandArr(a, rng, &.{ B, g.hv, g.dv, g.dk }, st_dt, -0.25, 0.25, s);
+        defer _ = mlx.mlx_array_free(st0);
+        const cw = try testRandArr(a, rng, &.{ c_dim, 4, 1 }, dt, -0.25, 0.25, s);
+        defer _ = mlx.mlx_array_free(cw);
+        const alog = try testRandArr(a, rng, &.{g.hv}, .float32, -2.0, -0.1, s);
+        defer _ = mlx.mlx_array_free(alog);
+        const dtb = try testRandArr(a, rng, &.{g.hv}, dt, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(dtb);
+        const nw = try testRandArr(a, rng, &.{g.dv}, dt, 0.5, 1.5, s);
+        defer _ = mlx.mlx_array_free(nw);
+        const qsc_f = mlx.mlx_array_new_float(1.0 / 128.0);
+        defer _ = mlx.mlx_array_free(qsc_f);
+        var qsc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qsc);
+        try mlx.check(mlx.mlx_astype(&qsc, qsc_f, dt, s));
+        const ksc_f = mlx.mlx_array_new_float(1.0 / @sqrt(128.0));
+        defer _ = mlx.mlx_array_free(ksc_f);
+        var ksc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ksc);
+        try mlx.check(mlx.mlx_astype(&ksc, ksc_f, dt, s));
+        const eps = mlx.mlx_array_new_float(1e-6);
+        defer _ = mlx.mlx_array_free(eps);
+
+        // TL=1 must be bit-identical to batchedDecodeStep (gdn_decode_fused_step).
+        const step_ref = (try batchedDecodeStep(g, .{
+            .qkv = qkv1, .qkv_off = 0, .qkv_stride = c_dim,
+            .z = z1, .z_off = 0, .z_stride = vd,
+            .a = a1, .a_off = 0, .a_stride = g.hv,
+            .b = b1, .b_off = 0, .b_stride = g.hv,
+            .conv_state = cs, .ssm_state = st0, .conv_w = cw, .A_log = alog, .dt_bias = dtb,
+            .q_scale = qsc, .k_scale = ksc, .norm_w = nw, .eps = eps, .batch = B, .swish = false,
+        }, s)) orelse return error.DecodeStepDeclined;
+        defer {
+            _ = mlx.mlx_array_free(step_ref.gated);
+            _ = mlx.mlx_array_free(step_ref.conv_state);
+            _ = mlx.mlx_array_free(step_ref.ssm_state);
+        }
+
+        var vr1 = (try batchedVerifyReadOnly(g, .{
+            .qkv = qkv1, .qkv_off = 0, .qkv_stride = c_dim,
+            .z = z1, .z_off = 0, .z_stride = vd,
+            .a = a1, .a_off = 0, .a_stride = g.hv,
+            .b = b1, .b_off = 0, .b_stride = g.hv,
+            .conv_state = cs, .ssm_state = st0, .conv_w = cw, .A_log = alog, .dt_bias = dtb,
+            .q_scale = qsc, .k_scale = ksc, .norm_w = nw, .eps = eps, .batch = B, .tl = 1, .swish = false,
+        }, s)) orelse return error.BatchedVerifyDeclined;
+        defer vr1.deinit();
+
+        const steps1 = mlx.mlx_array_new_data(&[_]i32{ 1, 1 }, &.{B}, 1, .int32);
+        defer _ = mlx.mlx_array_free(steps1);
+        const tl1 = mlx.mlx_array_new_data(&[_]i32{1}, &.{1}, 1, .int32);
+        defer _ = mlx.mlx_array_free(tl1);
+        const cr1 = (try batchedCommit(g, .{
+            .state_in = st0, .pk = vr1.pk, .pv = vr1.pv, .pg = vr1.pg, .conv_in = vr1.conv_in,
+            .steps = steps1, .tl_arr = tl1, .batch = B, .tl = 1,
+        }, s)) orelse return error.BatchedCommitDeclined;
+        defer _ = mlx.mlx_array_free(cr1.ssm_state);
+        defer _ = mlx.mlx_array_free(cr1.conv_state);
+
+        inline for (.{ .{ step_ref.gated, vr1.gated }, .{ step_ref.conv_state, cr1.conv_state }, .{ step_ref.ssm_state, cr1.ssm_state } }) |pair| {
+            const rb = try testReadBytes(a, pair[0], s);
+            defer a.free(rb);
+            const gb = try testReadBytes(a, pair[1], s);
+            defer a.free(gb);
+            try std.testing.expectEqualSlices(u8, rb, gb);
+        }
+
+        // Self-consistency: verify TL=4 vs (verify TL=2 -> commit 2 -> verify TL=2).
+        const qkv4 = try testRandArr(a, rng, &.{ B, 4, c_dim }, dt, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(qkv4);
+        const z4 = try testRandArr(a, rng, &.{ B, 4, vd }, dt, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(z4);
+        const a4 = try testRandArr(a, rng, &.{ B, 4, g.hv }, dt, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(a4);
+        const b4 = try testRandArr(a, rng, &.{ B, 4, g.hv }, dt, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(b4);
+
+        var vr4 = (try batchedVerifyReadOnly(g, .{
+            .qkv = qkv4, .qkv_off = 0, .qkv_stride = c_dim,
+            .z = z4, .z_off = 0, .z_stride = vd,
+            .a = a4, .a_off = 0, .a_stride = g.hv,
+            .b = b4, .b_off = 0, .b_stride = g.hv,
+            .conv_state = cs, .ssm_state = st0, .conv_w = cw, .A_log = alog, .dt_bias = dtb,
+            .q_scale = qsc, .k_scale = ksc, .norm_w = nw, .eps = eps, .batch = B, .tl = 4, .swish = false,
+        }, s)) orelse return error.BatchedVerifyDeclined;
+        defer vr4.deinit();
+
+        var qkv_lo = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qkv_lo);
+        var qkv_hi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qkv_hi);
+        var z_lo = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(z_lo);
+        var z_hi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(z_hi);
+        var a_lo = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(a_lo);
+        var a_hi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(a_hi);
+        var b_lo = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(b_lo);
+        var b_hi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(b_hi);
+        try mlx.check(mlx.mlx_slice(&qkv_lo, qkv4, &.{ 0, 0, 0 }, 3, &.{ B, 2, c_dim }, 3, &.{ 1, 1, 1 }, 3, s));
+        try mlx.check(mlx.mlx_slice(&qkv_hi, qkv4, &.{ 0, 2, 0 }, 3, &.{ B, 4, c_dim }, 3, &.{ 1, 1, 1 }, 3, s));
+        try mlx.check(mlx.mlx_slice(&z_lo, z4, &.{ 0, 0, 0 }, 3, &.{ B, 2, vd }, 3, &.{ 1, 1, 1 }, 3, s));
+        try mlx.check(mlx.mlx_slice(&z_hi, z4, &.{ 0, 2, 0 }, 3, &.{ B, 4, vd }, 3, &.{ 1, 1, 1 }, 3, s));
+        try mlx.check(mlx.mlx_slice(&a_lo, a4, &.{ 0, 0, 0 }, 3, &.{ B, 2, g.hv }, 3, &.{ 1, 1, 1 }, 3, s));
+        try mlx.check(mlx.mlx_slice(&a_hi, a4, &.{ 0, 2, 0 }, 3, &.{ B, 4, g.hv }, 3, &.{ 1, 1, 1 }, 3, s));
+        try mlx.check(mlx.mlx_slice(&b_lo, b4, &.{ 0, 0, 0 }, 3, &.{ B, 2, g.hv }, 3, &.{ 1, 1, 1 }, 3, s));
+        try mlx.check(mlx.mlx_slice(&b_hi, b4, &.{ 0, 2, 0 }, 3, &.{ B, 4, g.hv }, 3, &.{ 1, 1, 1 }, 3, s));
+
+        var vr_lo = (try batchedVerifyReadOnly(g, .{
+            .qkv = qkv_lo, .qkv_off = 0, .qkv_stride = c_dim,
+            .z = z_lo, .z_off = 0, .z_stride = vd,
+            .a = a_lo, .a_off = 0, .a_stride = g.hv,
+            .b = b_lo, .b_off = 0, .b_stride = g.hv,
+            .conv_state = cs, .ssm_state = st0, .conv_w = cw, .A_log = alog, .dt_bias = dtb,
+            .q_scale = qsc, .k_scale = ksc, .norm_w = nw, .eps = eps, .batch = B, .tl = 2, .swish = false,
+        }, s)) orelse return error.BatchedVerifyDeclined;
+        defer vr_lo.deinit();
+
+        const steps2 = mlx.mlx_array_new_data(&[_]i32{ 2, 2 }, &.{B}, 1, .int32);
+        defer _ = mlx.mlx_array_free(steps2);
+        const tl2 = mlx.mlx_array_new_data(&[_]i32{2}, &.{1}, 1, .int32);
+        defer _ = mlx.mlx_array_free(tl2);
+        const cr_mid = (try batchedCommit(g, .{
+            .state_in = st0, .pk = vr_lo.pk, .pv = vr_lo.pv, .pg = vr_lo.pg, .conv_in = vr_lo.conv_in,
+            .steps = steps2, .tl_arr = tl2, .batch = B, .tl = 2,
+        }, s)) orelse return error.BatchedCommitDeclined;
+        defer _ = mlx.mlx_array_free(cr_mid.ssm_state);
+        defer _ = mlx.mlx_array_free(cr_mid.conv_state);
+
+        var vr_hi = (try batchedVerifyReadOnly(g, .{
+            .qkv = qkv_hi, .qkv_off = 0, .qkv_stride = c_dim,
+            .z = z_hi, .z_off = 0, .z_stride = vd,
+            .a = a_hi, .a_off = 0, .a_stride = g.hv,
+            .b = b_hi, .b_off = 0, .b_stride = g.hv,
+            .conv_state = cr_mid.conv_state, .ssm_state = cr_mid.ssm_state, .conv_w = cw, .A_log = alog, .dt_bias = dtb,
+            .q_scale = qsc, .k_scale = ksc, .norm_w = nw, .eps = eps, .batch = B, .tl = 2, .swish = false,
+        }, s)) orelse return error.BatchedVerifyDeclined;
+        defer vr_hi.deinit();
+
+        var vr4_hi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(vr4_hi);
+        try mlx.check(mlx.mlx_slice(&vr4_hi, vr4.gated, &.{ 0, 2, 0 }, 3, &.{ B, 4, vd }, 3, &.{ 1, 1, 1 }, 3, s));
+        const b_ref = try testReadBytes(a, vr4_hi, s);
+        defer a.free(b_ref);
+        const b_got = try testReadBytes(a, vr_hi.gated, s);
+        defer a.free(b_got);
+        try std.testing.expectEqualSlices(u8, b_ref, b_got);
+    }
 }

@@ -118,6 +118,9 @@ pub fn gatedDeltaNetProjected(
     };
     const can_batched_step = batch >= 2 and seq_len == 1 and projected == null and
         !self.spec_capture_ssm and ssm.initialized and ssm.ssm_state.ctx != null and kernel == 4 and gdnDecodeRecurEnabled();
+    const can_batched_verify = self.wide_verify_active and batch >= 2 and seq_len >= 2 and seq_len <= 8 and projected == null and
+        !la.combined_proj and ssm.initialized and ssm.ssm_state.ctx != null and kernel == 4 and gdnDecodeRecurEnabled();
+    const read_in_place = can_batched_step or can_batched_verify;
     if (projected) |values| {
         qkv = values.qkv;
         z_proj = values.z;
@@ -204,7 +207,7 @@ pub fn gatedDeltaNetProjected(
     } else if (la.in.w.ctx != null and self.rowGroupServesBatch(batch, seq_len)) {
         const all = try self.qmatmul(x, la.in.w, la.in.s, la.in.b);
         in_all = all;
-        if (!can_batched_step) {
+        if (!read_in_place) {
             qkv = mlx.mlx_array_new();
             z_proj = mlx.mlx_array_new();
             a_proj = mlx.mlx_array_new();
@@ -217,7 +220,7 @@ pub fn gatedDeltaNetProjected(
     } else {
         if (la.in_qz.w.ctx != null and self.rowGroupServesBatch(batch, seq_len)) {
             in_qz = try self.qmatmul(x, la.in_qz.w, la.in_qz.s, la.in_qz.b);
-            if (!can_batched_step) {
+            if (!read_in_place) {
                 qkv = mlx.mlx_array_new();
                 z_proj = mlx.mlx_array_new();
                 try la.in_qz.part(&qkv, in_qz, 0, self.s);
@@ -230,7 +233,7 @@ pub fn gatedDeltaNetProjected(
         }
         if (la.in_ab.w.ctx != null and self.rowGroupServesBatch(batch, seq_len)) {
             in_ab = try self.qmatmul(x, la.in_ab.w, la.in_ab.s, la.in_ab.b);
-            if (!can_batched_step) {
+            if (!read_in_place) {
                 a_proj = mlx.mlx_array_new();
                 b_proj = mlx.mlx_array_new();
                 try la.in_ab.part(&a_proj, in_ab, 0, self.s);
@@ -252,6 +255,60 @@ pub fn gatedDeltaNetProjected(
     }
     const inv_scale_sq = self.gdn_q_scale.?;
     const inv_sqrt_sc = self.gdn_k_scale.?;
+
+    // Wide-batched MTP verify: read-only GDN over `ssm_group`, stashing compact prework for atomic commit.
+    // Never falls through to mutating `ssm_group` on decline so rollback stays O(1).
+    if (self.wide_verify_active) {
+        if (!can_batched_verify) return error.WideVerifyGdnDeclined;
+        if (self.gdn_eps == null) self.gdn_eps = mlx.mlx_array_new_float(cfg.rms_norm_eps);
+        const all_stride = conv_dim + value_dim + 2 * num_v_heads;
+        const qz_stride = conv_dim + value_dim;
+        const ab_stride = 2 * num_v_heads;
+        var r = (try gdn_decode.batchedVerifyReadOnly(.{ .hk = num_k_heads, .hv = num_v_heads, .dk = dk, .dv = dv }, .{
+            .qkv = if (in_all.ctx != null) in_all else if (in_qz.ctx != null) in_qz else qkv,
+            .qkv_off = 0,
+            .qkv_stride = if (in_all.ctx != null) all_stride else if (in_qz.ctx != null) qz_stride else conv_dim,
+            .z = if (in_all.ctx != null) in_all else if (in_qz.ctx != null) in_qz else z_proj,
+            .z_off = if (in_all.ctx != null or in_qz.ctx != null) conv_dim else 0,
+            .z_stride = if (in_all.ctx != null) all_stride else if (in_qz.ctx != null) qz_stride else value_dim,
+            .a = if (in_all.ctx != null) in_all else if (in_ab.ctx != null) in_ab else a_proj,
+            .a_off = if (in_all.ctx != null) conv_dim + value_dim else 0,
+            .a_stride = if (in_all.ctx != null) all_stride else if (in_ab.ctx != null) ab_stride else num_v_heads,
+            .b = if (in_all.ctx != null) in_all else if (in_ab.ctx != null) in_ab else b_proj,
+            .b_off = if (in_all.ctx != null) conv_dim + value_dim + num_v_heads else if (in_ab.ctx != null) num_v_heads else 0,
+            .b_stride = if (in_all.ctx != null) all_stride else if (in_ab.ctx != null) ab_stride else num_v_heads,
+            .conv_state = ssm.conv_state,
+            .ssm_state = ssm.ssm_state,
+            .conv_w = la.conv1d_w,
+            .A_log = la.A_log,
+            .dt_bias = la.dt_bias,
+            .q_scale = inv_scale_sq,
+            .k_scale = inv_sqrt_sc,
+            .norm_w = la.norm_w,
+            .eps = self.gdn_eps.?,
+            .batch = batch,
+            .tl = seq_len,
+            .swish = false,
+        }, self.s)) orelse return error.WideVerifyGdnDeclined;
+        errdefer r.deinit();
+        const stash = &(self.wide_verify orelse return error.WideVerifyGdnDeclined);
+        if (layer_idx >= stash.layers.len) return error.WideVerifyGdnDeclined;
+        stash.layers[layer_idx].deinit();
+        stash.layers[layer_idx] = .{ .pk = r.pk, .pv = r.pv, .pg = r.pg, .conv_in = r.conv_in };
+        r.pk = .{ .ctx = null };
+        r.pv = .{ .ctx = null };
+        r.pg = .{ .ctx = null };
+        r.conv_in = .{ .ctx = null };
+        const gated = r.gated;
+        r.gated = .{ .ctx = null };
+        if (!gdn_decode.batched_verify_engaged) {
+            gdn_decode.batched_verify_engaged = true;
+            log.info("[gdn] batched fused verify engaged: B={d} TL={d} Hk={d} Hv={d} state={s}\n", .{ batch, seq_len, num_k_heads, num_v_heads, @tagName(mlx.mlx_array_dtype(ssm.ssm_state)) });
+        }
+        if (skip_output) return gated;
+        defer _ = mlx.mlx_array_free(gated);
+        return self.qmatmul(gated, la.out_w, la.out_s, la.out_b);
+    }
 
     // Batched S=1 decode: prework + vectorized streaming recurrence + norm-gate in ONE dispatch,
     // reading joined in_proj outputs directly in place when available.

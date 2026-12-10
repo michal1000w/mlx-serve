@@ -97,12 +97,17 @@ pub fn mtpProjectionRows(self: *Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc: m
     const n: usize = @intCast(sh[0]);
     var virtual_rows: c_int = 1;
     for (sh[1 .. sh.len - 1]) |d| virtual_rows *= d;
+    const no_outside = self.outsideLinear(if (lm_head) self.lm_head_w else w) == null;
     // An outside plugin's weight has no affine rows for the row kernel.
-    if (virtual_rows == 1 and self.outsideLinear(if (lm_head) self.lm_head_w else w) == null) {
+    if (virtual_rows == 1 and no_outside) {
         const qp = self.quantParamsHinted(w, sc, lastDim(x));
         if (qp.mode == .affine) {
             if (try msvQmvRows(self.s, x, w, sc, bi, qp.bits, qp.group_size)) |y| return y;
         }
+    }
+    // Keep N <= 4 on per-row projections (e.g. fc_hid [4, 1, 4, H]) so N <= 4 stays bit-exact against solo.
+    if (no_outside and (n > 16 or (n > 4 and n * @as(usize, @intCast(virtual_rows)) >= 16))) {
+        return if (lm_head) self.lmHeadProject(x) else self.qmatmul(x, w, sc, bi);
     }
     var parts: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
     defer for (parts[0..n]) |a| {
@@ -139,7 +144,7 @@ pub fn rowGroupServes(self: *const Trunk, rows: c_int) bool {
 /// Batched decode ticks past 16 slots also use the joined weight matrices (`la.in`, `fa.qkv`, `mw.shared_gu`)
 /// so a single GEMM replaces 2-4 separate projections per layer without altering small-batch or tape-pinned paths.
 pub fn rowGroupServesBatch(self: *const Trunk, batch: c_int, seq_len: c_int) bool {
-    return self.rowGroupServes(batch * seq_len) or (batch > 16 and seq_len == 1);
+    return self.rowGroupServes(batch * seq_len) or (batch > 16 and seq_len == 1) or self.wide_verify_active;
 }
 
 /// Attention projection with the decode-only requant (`batch == 1 and !is_prefill`: serial decode and verify).

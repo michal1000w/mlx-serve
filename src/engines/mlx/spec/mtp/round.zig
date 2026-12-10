@@ -4,6 +4,7 @@ const std = @import("std");
 const MtpAdaptive = @import("adaptive.zig").MtpAdaptive;
 const env = @import("../../../../env.zig");
 const mlx = @import("../../../../mlx/ffi.zig");
+const concatAxis1 = @import("../../../../mlx/array.zig").concatAxis1;
 const transformer_mod = @import("../../transformer.zig");
 const tokenizer_mod = @import("../../../../sdk/tokenizer/tokenizer.zig");
 const model_mod = @import("../../../../sdk/config/model.zig");
@@ -73,6 +74,8 @@ pub const MtpRoundState = struct {
     verify_len: u32,
     /// `c_n`: the positions this row committed, stamped by the finish.
     retained: u32 = 0,
+    /// True when wide-batched verify kept GDN & PLE GPU states read-only for atomic group commit.
+    wide_gdn_deferred: bool = false,
     verify_rollback: ?Transformer.VerifyRollback = null,
     verify_ctx: ?*ForwardCtx = null,
     verify_argmax: CommittedArgmax = .{},
@@ -152,7 +155,7 @@ pub fn mtpFullAccept(accepted: u32, m: u32, verify_len: u32) bool {
     return accepted == m and verify_len == 1 + m;
 }
 
-pub const MTP_GROUP_ROWS_MAX = 32;
+pub const MTP_GROUP_ROWS_MAX = 128;
 
 pub const MtpRoundOpen = struct {
     chain: MtpPreDraft,
@@ -554,8 +557,10 @@ pub fn mtpGroupVerify(gens: []const *Generator, states: []const *MtpRoundState) 
         if (st.tracing) tracing_any = true;
     }
     try xfm.forwardRowAxisVerify(rows[0..n], ctxs[0..n], out_logits[0..n], out_last[0..n], out_all[0..n], if (tracing_any) row_ns[0..n] else null, if (retain_rollback) rollback[0..n] else null);
+    const wide_deferred = xfm.hasPendingWideVerify();
     for (gens[0..n], states[0..n], 0..) |gen, st, i| {
         if (retain_rollback) st.verify_rollback = rollback[i];
+        st.wide_gdn_deferred = wide_deferred;
         st.verify_logits = out_logits[i];
         st.new_hidden = out_last[i];
         st.verify_hidden_all = out_all[i];
@@ -596,12 +601,45 @@ pub fn mtpGroupAccept(gens: []const *Generator, states: []const *MtpRoundState) 
         st.verify_argmax.deinit();
         st.releasePreparedAccept();
     };
+    var can_join_argmax = n > 1 and states[0].group_logits.ctx != null;
+    var joined_total: c_int = 0;
+    const mask0 = gens[0].sampling.suppress_mask;
+    if (can_join_argmax) {
+        const jsh = mlx.getShape(states[0].group_logits);
+        if (jsh.len != 3 or jsh[0] != 1) {
+            can_join_argmax = false;
+        } else {
+            for (gens[0..n], states[0..n]) |gen, st| {
+                const m = gen.sampling.suppress_mask;
+                const same_mask = (m == null) == (mask0 == null) and (m == null or m.?.ctx == mask0.?.ctx);
+                const rsh = mlx.getShape(st.verify_logits);
+                if (gen.sampling.temperature > 0.01 or !same_mask or rsh.len != 3 or rsh[0] != 1 or rsh[1] != @as(c_int, @intCast(st.verify_len))) {
+                    can_join_argmax = false;
+                    break;
+                }
+                joined_total += @intCast(st.verify_len);
+            }
+            if (can_join_argmax and jsh[1] != joined_total) can_join_argmax = false;
+        }
+    }
+    var joined_argmax: CommittedArgmax = .{};
+    defer joined_argmax.deinit();
+    if (can_join_argmax) {
+        joined_argmax = try verifyArgmax(states[0].group_logits, mask0, s);
+    }
+    var joined_off: c_int = 0;
     for (gens[0..n], states[0..n]) |gen, st| {
         for (st.chain.draft_arrs[0..st.chain.m]) |arr| _ = mlx.mlx_vector_array_append_value(eval_vec, arr);
         _ = mlx.mlx_vector_array_append_value(eval_vec, st.new_hidden);
         _ = mlx.mlx_vector_array_append_value(eval_vec, st.verify_hidden_all);
         if (gen.sampling.temperature > 0.01) continue;
-        st.verify_argmax = try verifyArgmax(st.verify_logits, gen.sampling.suppress_mask, s);
+        if (can_join_argmax) {
+            const len_c: c_int = @intCast(st.verify_len);
+            st.verify_argmax = try joined_argmax.sliceRow(joined_off, len_c, s);
+            joined_off += len_c;
+        } else {
+            st.verify_argmax = try verifyArgmax(st.verify_logits, gen.sampling.suppress_mask, s);
+        }
         _ = mlx.mlx_vector_array_append_value(eval_vec, st.verify_argmax.lazy());
     }
     try mtpGroupSampledAccept(gens[0..n], states[0..n], eval_vec, s);
@@ -660,9 +698,9 @@ pub fn mtpGroupSampledAccept(
     } else {
         var parts: [MTP_GROUP_ROWS_MAX]mlx.mlx_array = undefined;
         for (rows[0..k], 0..) |i, j| parts[j] = states[i].verify_logits;
-        const vec = mlx.mlx_vector_array_new_data(&parts, k);
-        defer _ = mlx.mlx_vector_array_free(vec);
-        try mlx.check(mlx.mlx_concatenate_axis(&block, vec, 1, s));
+        const cat = try concatAxis1(s, parts[0..k]);
+        _ = mlx.mlx_array_free(block);
+        block = cat;
     }
 
     const probs = try groupProbsBlock(block, params[0], s);

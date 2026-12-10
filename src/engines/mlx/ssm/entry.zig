@@ -6,7 +6,7 @@ const mlx = @import("../../../mlx/ffi.zig");
 const gdn_decode = @import("../../../sdk/blocks/gdn/decode.zig");
 const materializedOwnedCopy = @import("../../../mlx/array.zig").materializedOwnedCopy;
 const plePrevAfterAccept = @import("../../../plugins/qwen4_exp/ple.zig").plePrevAfterAccept;
-const qsaHistoryRows = @import("../../../plugins/qwen4_exp/qsa/checkpoint.zig").qsaHistoryRows;
+pub const qsaHistoryRows = @import("../../../plugins/qwen4_exp/qsa/checkpoint.zig").qsaHistoryRows;
 const qsaResliceToKeep = @import("../../../plugins/qwen4_exp/qsa/history.zig").qsaResliceToKeep;
 const ssmFreeQsaState = @import("../../../plugins/qwen4_exp/qsa/history.zig").ssmFreeQsaState;
 const truncatePooled = @import("../../../plugins/qwen4_exp/qsa/history.zig").truncatePooled;
@@ -478,5 +478,46 @@ pub fn ssmRollbackFromCapture(entry: *SSMCacheEntry, accepted: u32, verify_len: 
             .ssm = patch_ssm,
             .aux = patch_aux,
         });
+    }
+}
+
+/// Partial-accept rollback for wide-batched verify whose GDN & PLE GPU states are committed
+/// atomically in `commitWideVerify`: rolls back ONLY each slot's PLE host token history and QSA
+/// key/pooled history, leaving `conv_state`, `ssm_state`, and `ssm_group` untouched.
+pub fn ssmRollbackQsaOnly(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.mlx_stream) !void {
+    if (entry.spec_ple_len > 0 and entry.spec_ple_len >= verify_len) {
+        plePrevAfterAccept(entry, accepted, verify_len);
+        entry.spec_ple_len = 0;
+        return;
+    }
+    if (entry.conv_state.ctx == null and !entry.ple_prev_valid and (entry.aux_state.ctx != null or entry.qsa_pooled.ctx != null)) {
+        const hist = qsaHistoryRows(entry);
+        const keep: c_int = hist - @as(c_int, @intCast(verify_len)) + @as(c_int, @intCast(1 + accepted));
+        if (!try qsaResliceToKeep(entry, keep, s)) {
+            if (entry.aux_state.ctx == null) {
+                entry.qsa_hist_rows = keep;
+                try truncatePooled(&entry.qsa_pooled, keep, entry.qsa_ratio, s, true);
+            } else {
+                const ks = mlx.getShape(entry.aux_state);
+                const drop_tail = hist - keep;
+                if (drop_tail > ks[1]) return error.QsaRollbackBeyondRing;
+                const new_held = ks[1] - drop_tail;
+                const start = [_]c_int{ 0, 0, 0 };
+                const stop = [_]c_int{ ks[0], new_held, ks[2] };
+                const strides = [_]c_int{ 1, 1, 1 };
+                var view = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(view);
+                try mlx.check(mlx.mlx_slice(&view, entry.aux_state, &start, 3, &stop, 3, &strides, 3, s));
+                const owned = try materializedOwnedCopy(s, view);
+                const pooled = entry.qsa_pooled;
+                entry.qsa_pooled = .{ .ctx = null };
+                ssmFreeQsaState(entry);
+                entry.qsa_pooled = pooled;
+                entry.aux_state = owned;
+                entry.qsa_key_rows = new_held;
+                entry.qsa_hist_rows = keep;
+                try truncatePooled(&entry.qsa_pooled, keep, entry.qsa_ratio, s, true);
+            }
+        }
     }
 }

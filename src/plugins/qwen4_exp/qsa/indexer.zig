@@ -618,7 +618,7 @@ fn qsaMaskBatchedSparse(self: *Trunk, ctx: *ForwardCtx, slots: []const *ForwardC
 /// longest kv and stacked to `[N,1,1,kv_max]`. Null-ctx when no slot is
 /// past the budget (dense group — the plain batched mask suffices).
 pub fn qsaMaskBatched(self: *Trunk, ctx: *ForwardCtx, slots: []const *ForwardCtx, qk: mlx.mlx_array, fa: *const FullAttnWeights, layer: u32) !mlx.mlx_array {
-    if (self.group_kv_qsa.tick_active) {
+    if (self.group_kv_qsa.tick_active and layer < self.group_kv_qsa.layer_map.len) {
         try self.group_kv_qsa.stepQsa(self, layer, qk, fa.idx_k_norm);
         return mlx.mlx_array_new();
     }

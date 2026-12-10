@@ -3,6 +3,8 @@
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
+const concatAxis1 = @import("../../mlx/array.zig").concatAxis1;
+const MAX_BATCH_ROWS = @import("../../engines/mlx/batched/layered.zig").MAX_BATCH_ROWS;
 const log = @import("../../sdk/util/log.zig");
 const ple = @import("ple.zig");
 const verify_projection = @import("../../sdk/blocks/linear/verify_projection.zig");
@@ -198,7 +200,89 @@ pub fn addVerifyPle(self: *Trunk, row: anytype, pw: *const PleWeights, layer: us
 }
 
 pub fn hcReadVerifyRows(self: *Trunk, rows: anytype, w: *const HcWeights) !?[]HcRead {
-    if (self.qwen4 == null or self.config.hc_count != 4 or self.config.hidden_size == 0 or rows.len < 2 or rows.len > 8) return null;
+    if (self.qwen4 == null or self.config.hc_count != 4 or self.config.hidden_size == 0 or rows.len < 2 or rows.len > MAX_BATCH_ROWS) return null;
+    if (rows.len > 8) {
+        const n = rows.len;
+        const hc: c_int = @intCast(self.config.hc_count);
+        const hidden: c_int = @intCast(self.config.hidden_size);
+        var n_pending: usize = 0;
+        var total: c_int = 0;
+        for (rows) |row| {
+            if (row.pending != null) n_pending += 1;
+            total += row.seq;
+        }
+        if (n_pending > 0 and n_pending < n) {
+            for (rows) |*row| try self.hcFlush(&row.h, 1, row.seq, &row.pending);
+            n_pending = 0;
+        }
+        var h_parts: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
+        for (rows, 0..) |row, i| h_parts[i] = row.h;
+        var joined_h = try concatAxis1(self.s, h_parts[0..n]);
+        defer if (joined_h.ctx != null) {
+            _ = mlx.mlx_array_free(joined_h);
+        };
+        var joined_read: HcRead = undefined;
+        if (n_pending == n) {
+            var out_parts: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
+            var inj_parts: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
+            for (rows, 0..) |row, i| {
+                out_parts[i] = row.pending.?.out;
+                inj_parts[i] = row.pending.?.inj;
+            }
+            const joined_out = try concatAxis1(self.s, out_parts[0..n]);
+            const joined_inj = concatAxis1(self.s, inj_parts[0..n]) catch |e| {
+                _ = mlx.mlx_array_free(joined_out);
+                return e;
+            };
+            var joined_pend: ?HcPending = .{ .out = joined_out, .inj = joined_inj };
+            defer if (joined_pend) |*pd| pd.deinit();
+            joined_read = try self.hcReadPending(&joined_h, w, 1, total, &joined_pend);
+        } else {
+            joined_read = try self.hcRead(joined_h, w, 1, total);
+        }
+        defer joined_read.deinit();
+
+        const result = try self.allocator.alloc(HcRead, n);
+        var built: usize = 0;
+        errdefer {
+            for (result[0..built]) |*r| r.deinit();
+            self.allocator.free(result);
+        }
+        var new_hs: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
+        errdefer for (new_hs[0..n]) |a| {
+            if (a.ctx != null) _ = mlx.mlx_array_free(a);
+        };
+        var start: c_int = 0;
+        for (rows, 0..) |row, i| {
+            var mixed_i = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(mixed_i);
+            try mlx.check(mlx.mlx_slice(&mixed_i, joined_read.mixed, &.{ 0, start, 0 }, 3, &.{ 1, start + row.seq, hidden }, 3, &.{ 1, 1, 1 }, 3, self.s));
+            var inj_i: mlx.mlx_array = .{ .ctx = null };
+            errdefer if (inj_i.ctx != null) {
+                _ = mlx.mlx_array_free(inj_i);
+            };
+            if (joined_read.inj.ctx != null) {
+                inj_i = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_slice(&inj_i, joined_read.inj, &.{ 0, start, 0, 0 }, 4, &.{ 1, start + row.seq, hc, 1 }, 4, &.{ 1, 1, 1, 1 }, 4, self.s));
+            }
+            if (n_pending == n) {
+                new_hs[i] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_slice(&new_hs[i], joined_h, &.{ 0, start, 0 }, 3, &.{ 1, start + row.seq, hc * hidden }, 3, &.{ 1, 1, 1 }, 3, self.s));
+            }
+            result[i] = .{ .mixed = mixed_i, .inj = inj_i };
+            built = i + 1;
+            start += row.seq;
+        }
+        if (n_pending == n) {
+            for (rows, 0..) |*row, i| {
+                _ = mlx.mlx_array_free(row.h);
+                row.h = new_hs[i];
+                row.pending.?.deinit();
+                row.pending = null;
+            }
+        }
+        return result;
+    }
     const width = rows[0].seq;
     const has_pending = rows[0].pending != null;
     var inputs: [8]mlx.mlx_array = undefined;

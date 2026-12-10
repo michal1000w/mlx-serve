@@ -265,6 +265,13 @@ pub fn rollbackSsmFromCapture(self: *Generator, entries: []transformer_mod.SSMCa
     }
 }
 
+pub fn rollbackSsmQsaOnly(self: *Generator, entries: []transformer_mod.SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.mlx_stream) !void {
+    self.partial_rounds += 1;
+    for (entries) |*entry| {
+        try transformer_mod.ssmRollbackQsaOnly(entry, accepted, verify_len, s);
+    }
+}
+
 /// Keep the recurrent state this pipelined step starts from, dropping the oldest. Solo slots
 /// only: a live batched group's states are copies, and a model that writes its state in place keeps none.
 pub fn pushSsmLag(self: *Generator) void {

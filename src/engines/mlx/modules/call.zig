@@ -27,6 +27,9 @@ pub const fns = struct {
     pub const qwen4_draft_shortlists_batched = Trunk.qwen4DraftShortlistsBatched;
     pub const qwen4_build_draft_rerank = Trunk.qwen4BuildDraftRerank;
     pub const qwen4_row_axis_verify = Trunk.forwardRowAxisVerify;
+    pub const qwen4_wide_verify_model_eligible = Trunk.wideVerifyModelEligible;
+    pub const qwen4_commit_wide_verify = Trunk.commitWideVerify;
+    pub const qwen4_abort_wide_verify = Trunk.abortWideVerify;
     pub const qwen4_prefill_rows = Trunk.forwardQwen4PrefillRows;
     pub const qwen4_warmup_spec_verify = Trunk.warmupSpecVerify;
 };
