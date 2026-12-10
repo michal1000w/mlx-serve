@@ -1301,23 +1301,53 @@ pub const DflashModel = struct {
             return error.UnsupportedDflashCapture;
         }
         target.config.dflash_bound = true;
+        // Build the 4-bit rerank coarse head BEFORE `buildDraftHead` so non-NAX targets with
+        // >4-bit lm_heads (e.g. GLM-5.3 8-bit) avoid allocating a second duplicate 4-bit draft_head.
+        if (self.rerank_coarse) |*old_rc| {
+            old_rc.deinit();
+            self.rerank_coarse = null;
+        }
+        if (!(strict_head and draft_head_bits == 0) and self.own_lm_head == null and self.selector != null and
+            target.config.caps().dflash_policy and target.lm_head_w.ctx != null and target.lm_head_s.ctx != null and
+            target.lm_head_b.ctx != null and target.rht == null and target.config.draftVocab() == 0 and
+            self.config.output_multiplier == 1.0 and self.config.logit_softcap <= 0 and
+            self.config.selector_top_k > 0 and self.config.selector_top_k <= 32 and
+            target.config.vocab_size >= @as(u32, @intCast(mtp_mod.TOP32_MIN_ROWS)) and
+            mlx.getShape(target.lm_head_w)[0] == @as(c_int, @intCast(target.config.vocab_size)) and
+            mlx.mlx_array_dtype(target.lm_head_w) == .uint32 and
+            !fp8_rows.isRowScaledFp8(target.lm_head_w, target.lm_head_s) and
+            gguf_root.kernels.infoOf(target.lm_head_w, target.lm_head_s) == null)
+        {
+            const sel = &self.selector.?;
+            const s_dt = mlx.mlx_array_dtype(target.lm_head_s);
+            const dt_ok = (s_dt == .bfloat16 or s_dt == .float16) and
+                mlx.mlx_array_dtype(target.lm_head_b) == s_dt and
+                mlx.mlx_array_dtype(sel.pred_codebook) == s_dt and
+                mlx.mlx_array_dtype(sel.succ_codebook) == s_dt;
+            const head_qp = transformer_mod.computeQuantParams(.of(&target.config), target.lm_head_w, target.lm_head_s, target.config.hidden_size);
+            if (dt_ok and head_qp.mode == .affine and head_qp.bits > 4 and head_qp.group_size > 0 and
+                target.config.hidden_size % head_qp.group_size == 0 and
+                (target.config.hidden_size * head_qp.bits) % 32 == 0 and
+                target.config.hidden_size % mtp_mod.RERANK_COARSE_GROUP == 0)
+            {
+                self.rerank_coarse = mtp_mod.buildRerankCoarse(self.s, target, 4);
+                if (self.rerank_coarse) |rc| log.info("[dflash] coarse {d}-bit rerank head built for exact top-{d} selector rescoring\n", .{ rc.bits, RERANK_SHORTLIST_K });
+            }
+        }
         if (strict_head) {
             try self.buildDraftHead(target, draft_head_bits);
+        } else if (self.rerank_coarse != null) {
+            // `draftLogits` reuses the 4-bit `rerank_coarse` for sampled/fallback drafts.
+            if (self.draft_head) |*old| {
+                old.deinit();
+                self.draft_head = null;
+                self.draft_head_bits = 0;
+                self.draft_head_group = 0;
+            }
         } else {
             self.buildDraftHead(target, draft_head_bits) catch |err| {
                 log.warn("[dflash] draft lm_head build failed ({s}) — drafts use the trunk head\n", .{@errorName(err)});
             };
-        }
-        if (self.own_lm_head == null and self.selector != null and target.lm_head_s.ctx != null and target.rht == null and
-            self.config.output_multiplier == 1.0 and self.config.logit_softcap <= 0 and transformer_mod.naxAvailable() and
-            self.config.selector_top_k > 0 and self.config.selector_top_k <= 32)
-        {
-            const head_qp = transformer_mod.computeQuantParams(.of(&target.config), target.lm_head_w, target.lm_head_s, target.config.hidden_size);
-            if (head_qp.mode == .affine and head_qp.bits > 4 and target.lm_head_b.ctx != null) {
-                if (self.rerank_coarse) |*old_rc| old_rc.deinit();
-                self.rerank_coarse = mtp_mod.buildRerankCoarse(self.s, target, 4);
-                if (self.rerank_coarse != null) log.info("[dflash] coarse 4-bit rerank head built for exact top-32 selector rescoring\n", .{});
-            }
         }
     }
 
@@ -1400,6 +1430,12 @@ pub const DflashModel = struct {
             out = try head.apply(x, self.s);
         } else if (self.draft_head) |*dh| {
             out = try qmatmulBits(x, dh.w, dh.s, dh.b, self.draft_head_bits, self.draft_head_group, .affine, self.s);
+        } else if (self.rerank_coarse) |*rc| {
+            if (rc.bits >= 4) {
+                out = try qmatmulBits(x, rc.q.w, rc.q.s, rc.q.b, rc.bits, rc.group_size, .affine, self.s);
+            } else {
+                out = try target.lmHeadForDraft(x);
+            }
         } else if (target.config.draftVocab() > 0) {
             out = try target.lmHeadRowsForDraft(x, target.config.draftVocab());
         } else if (target.rht != null) {
@@ -2947,11 +2983,12 @@ pub fn rerankSelectApply(
     defer _ = mlx.mlx_vector_array_free(outs);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, rerank_select_kernel.?, in_vec, cfg, s));
     var out_ids = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out_ids);
     try mlx.check(mlx.mlx_vector_array_get(&out_ids, outs, 0));
     return out_ids;
 }
 
-/// Zero-sync GPU greedy selector: 4-bit NAX coarse lm_head -> top-32 shortlist ->
+/// Zero-sync GPU greedy selector: 4-bit coarse lm_head -> top-32 shortlist ->
 /// fused 1-launch exact trunk rescore + top-K + codebook edge dot + greedy path trace.
 pub fn selectPathLazyRerank(
     model: *const DflashModel,
@@ -2972,7 +3009,10 @@ pub fn selectPathLazyRerank(
     defer _ = mlx.mlx_array_free(hidden_rows);
     try mlx.check(mlx.mlx_slice(&hidden_rows, blk_hidden, &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ 1, 1 + @as(c_int, @intCast(m)), hidden }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
 
-    const coarse_logits = try qmatmulBits(hidden_rows, rc.q.w, rc.q.s, rc.q.b, rc.bits, rc.group_size, .affine, s);
+    const x_cast = try toDrafterDtype(hidden_rows, target.lm_head_s, s);
+    defer _ = mlx.mlx_array_free(x_cast);
+
+    const coarse_logits = try qmatmulBits(x_cast, rc.q.w, rc.q.s, rc.q.b, rc.bits, rc.group_size, .affine, s);
     defer _ = mlx.mlx_array_free(coarse_logits);
 
     const topk = (try topKRows(coarse_logits, RERANK_SHORTLIST_K, s)) orelse return error.TopKUnavailable;
@@ -2980,7 +3020,9 @@ pub fn selectPathLazyRerank(
     defer _ = mlx.mlx_array_free(cands);
     defer _ = mlx.mlx_array_free(topk[1]);
 
-    const hp = try sel.hidden_projection.apply(hidden_rows, s);
+    const hp_raw = try sel.hidden_projection.apply(hidden_rows, s);
+    defer _ = mlx.mlx_array_free(hp_raw);
+    const hp = try toDrafterDtype(hp_raw, target.lm_head_s, s);
     defer _ = mlx.mlx_array_free(hp);
     const rank: c_int = mlx.getShape(hp)[2];
 
@@ -2989,7 +3031,113 @@ pub fn selectPathLazyRerank(
     const aid_arr = mlx.mlx_array_new_data(&aid, &[_]c_int{1}, 1, .int32);
     defer _ = mlx.mlx_array_free(aid_arr);
 
-    return rerankSelectApply(hidden_rows, hp, cands, target.lm_head_w, target.lm_head_s, target.lm_head_b, sel.pred_codebook, sel.succ_codebook, aid_arr, m, k, RERANK_SHORTLIST_K, hidden, rank, head_qp.bits, head_qp.group_size, s);
+    return rerankSelectApply(x_cast, hp, cands, target.lm_head_w, target.lm_head_s, target.lm_head_b, sel.pred_codebook, sel.succ_codebook, aid_arr, m, k, RERANK_SHORTLIST_K, hidden, rank, head_qp.bits, head_qp.group_size, s);
+}
+
+pub const SELECTOR_TRACE_SOURCE = kernelSource("kernels/spec/dflash_selector_trace.metal");
+var selector_trace_kernel: ?mlx.mlx_fast_metal_kernel = null;
+const SelectorTraceKey = struct { m: c_int, k: c_int, rank: c_int, dt: mlx.mlx_dtype };
+var selector_trace_cfgs: std.AutoHashMapUnmanaged(SelectorTraceKey, mlx.mlx_fast_metal_kernel_config) = .{};
+
+/// Fused 1-launch codebook edge dot + greedy path trace over pre-computed top-K candidates
+/// (`cands` `[1, m, k]` i32, `vals` `[1, m, k]` f32), emitting `[1, m]` i32 on GPU.
+pub fn selectorTraceApply(
+    hp: mlx.mlx_array,
+    cands: mlx.mlx_array,
+    vals: mlx.mlx_array,
+    pred_cb: mlx.mlx_array,
+    succ_cb: mlx.mlx_array,
+    anchor: mlx.mlx_array,
+    m: usize,
+    k: usize,
+    rank: c_int,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    std.debug.assert(m >= 1 and k >= 1 and k <= 32 and rank >= 1);
+    std.debug.assert(mlx.mlx_array_ndim(anchor) == 1 and mlx.mlx_array_size(anchor) == 1);
+    if (selector_trace_kernel == null) {
+        const ins = [_][*:0]const u8{ "hp", "cands", "vals", "pred_cb", "succ_cb", "anchor" };
+        const outs = [_][*:0]const u8{"out_ids"};
+        const in_vec = mlx.mlx_vector_string_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_string_free(in_vec);
+        const out_vec = mlx.mlx_vector_string_new_data(&outs, outs.len);
+        defer _ = mlx.mlx_vector_string_free(out_vec);
+        const kern = mlx.mlx_fast_metal_kernel_new("msv_dflash_selector_trace", in_vec, out_vec, SELECTOR_TRACE_SOURCE, "", true, false);
+        if (kern.ctx == null) return error.MetalKernelCompileFailed;
+        selector_trace_kernel = kern;
+    }
+    const key = SelectorTraceKey{
+        .m = @intCast(m),
+        .k = @intCast(k),
+        .rank = rank,
+        .dt = mlx.mlx_array_dtype(hp),
+    };
+    const cfg = selector_trace_cfgs.get(key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, key.m }, 2, .int32));
+        const tg: c_int = key.k * 32;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, tg, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, tg, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", key.dt));
+        inline for (.{ .{ "M", key.m }, .{ "K", key.k }, .{ "RANK", key.rank } }) |kv|
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, kv[0], kv[1]));
+        try selector_trace_cfgs.put(std.heap.c_allocator, key, c);
+        break :blk c;
+    };
+    const ins = [_]mlx.mlx_array{ hp, cands, vals, pred_cb, succ_cb, anchor };
+    const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(in_vec);
+    var outs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, selector_trace_kernel.?, in_vec, cfg, s));
+    var out_ids = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out_ids);
+    try mlx.check(mlx.mlx_vector_array_get(&out_ids, outs, 0));
+    return out_ids;
+}
+
+/// Zero-sync GPU greedy selector over exact draft logits (no extra coarse head RAM):
+/// `draftLogits` (e.g. multi-row 4-bit `verifyQmm` or softcapped logits) -> `topKRows` ->
+/// fused 1-launch codebook edge dot + greedy path trace.
+pub fn selectPathLazyDirect(
+    model: *const DflashModel,
+    target: *const Transformer,
+    blk_hidden: mlx.mlx_array,
+    m_plan: u32,
+    anchor_id: u32,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    const sel = &model.selector.?;
+    const m: usize = m_plan;
+    const hsh = mlx.getShape(blk_hidden);
+    const hidden = hsh[2];
+    const k: usize = model.config.selector_top_k;
+
+    var hidden_rows = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(hidden_rows);
+    try mlx.check(mlx.mlx_slice(&hidden_rows, blk_hidden, &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ 1, 1 + @as(c_int, @intCast(m)), hidden }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+
+    const draft_logits = try model.draftLogits(target, hidden_rows);
+    defer _ = mlx.mlx_array_free(draft_logits);
+
+    const topk = (try topKRows(draft_logits, k, s)) orelse return error.TopKUnavailable;
+    const cands = topk[0];
+    const vals = topk[1];
+    defer _ = mlx.mlx_array_free(cands);
+    defer _ = mlx.mlx_array_free(vals);
+
+    const hp_raw = try sel.hidden_projection.apply(hidden_rows, s);
+    defer _ = mlx.mlx_array_free(hp_raw);
+    const hp = try toDrafterDtype(hp_raw, sel.pred_codebook, s);
+    defer _ = mlx.mlx_array_free(hp);
+    const rank: c_int = mlx.getShape(hp)[2];
+
+    const aid: i32 = @intCast(anchor_id);
+    const aid_arr = mlx.mlx_array_new_data(&aid, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(aid_arr);
+
+    return selectorTraceApply(hp, cands, vals, sel.pred_codebook, sel.succ_codebook, aid_arr, m, k, rank, s);
 }
 
 // ── Context append + block forward ──
@@ -5980,4 +6128,93 @@ test "dflash2 gguf: loadWeightsFromGguf reverses 3D shapes, casts F32/F16 to BF1
         defer gf.deinit();
         try testing.expectError(error.UnsupportedDflashQuant, loadWeightsFromGguf(a, &gf, s));
     }
+}
+
+test "dflash: selectorTraceApply matches synchronous selectPath greedy tokens identically" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    const m: usize = 5;
+    const k: usize = 16;
+    const rank: usize = 32;
+    const vocab: usize = 128;
+    const hidden: usize = 64;
+
+    var prng = std.Random.DefaultPrng.init(0xD1A5_7ACE);
+    const rnd = prng.random();
+    const mk = struct {
+        fn bf(r: std.Random, al: std.mem.Allocator, sh: []const c_int, st: mlx.mlx_stream) !mlx.mlx_array {
+            var n: usize = 1;
+            for (sh) |d| n *= @intCast(d);
+            const buf = try al.alloc(f32, n);
+            defer al.free(buf);
+            for (buf) |*v| v.* = r.floatNorm(f32) * 0.5;
+            const f = mlx.mlx_array_new_data(buf.ptr, sh.ptr, @intCast(sh.len), .float32);
+            defer _ = mlx.mlx_array_free(f);
+            var b = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_astype(&b, f, .bfloat16, st));
+            return b;
+        }
+    }.bf;
+
+    // Dense `DflashLinear` stores `[in, out]` = `[hidden, rank]` (pre-transposed for `mlx_matmul`).
+    var sel = Selector{
+        .hidden_projection = .{ .w = try mk(rnd, a, &.{ @intCast(hidden), @intCast(rank) }, s), .scales = .{ .ctx = null }, .biases = .{ .ctx = null } },
+        .pred_codebook = .{ .ctx = null },
+        .succ_codebook = .{ .ctx = null },
+    };
+    defer sel.deinit();
+    sel.pred_codebook = try mk(rnd, a, &.{ @intCast(vocab), @intCast(rank) }, s);
+    sel.succ_codebook = try mk(rnd, a, &.{ @intCast(vocab), @intCast(rank) }, s);
+
+    const blk_hidden = try mk(rnd, a, &.{ 1, @intCast(m + 1), @intCast(hidden) }, s);
+    defer _ = mlx.mlx_array_free(blk_hidden);
+    const draft_logits = try mk(rnd, a, &.{ 1, @intCast(m), @intCast(vocab) }, s);
+    defer _ = mlx.mlx_array_free(draft_logits);
+
+    const anchor: u32 = 17;
+    var sync_path = try selectPath(a, &sel, @intCast(k), blk_hidden, draft_logits, anchor, 0.0, rnd, s);
+    defer sync_path.deinit(a);
+
+    // Build top-k cands/vals directly via argsort on CPU to keep vocab tiny (128 < 256*k).
+    var lf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(lf);
+    try mlx.check(mlx.mlx_astype(&lf, draft_logits, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(lf));
+    const ld = mlx.mlx_array_data_float32(lf).?;
+    var cands_h: [m * k]i32 = undefined;
+    var vals_h: [m * k]f32 = undefined;
+    for (0..m) |t| {
+        var idx: [vocab]usize = undefined;
+        for (&idx, 0..) |*p, i| p.* = i;
+        const row: []const f32 = ld[t * vocab ..][0..vocab];
+        std.mem.sort(usize, &idx, row, struct {
+            fn lt(r: []const f32, lhs: usize, rhs: usize) bool {
+                return r[lhs] > r[rhs];
+            }
+        }.lt);
+        for (0..k) |j| {
+            cands_h[t * k + j] = @intCast(idx[j]);
+            vals_h[t * k + j] = row[idx[j]];
+        }
+    }
+    const cands = mlx.mlx_array_new_data(&cands_h, &[_]c_int{ 1, @intCast(m), @intCast(k) }, 3, .int32);
+    defer _ = mlx.mlx_array_free(cands);
+    const vals = mlx.mlx_array_new_data(&vals_h, &[_]c_int{ 1, @intCast(m), @intCast(k) }, 3, .float32);
+    defer _ = mlx.mlx_array_free(vals);
+
+    var hidden_rows = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(hidden_rows);
+    try mlx.check(mlx.mlx_slice(&hidden_rows, blk_hidden, &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ 1, @intCast(1 + m), @intCast(hidden) }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    const hp = try sel.hidden_projection.apply(hidden_rows, s);
+    defer _ = mlx.mlx_array_free(hp);
+    const aid: i32 = @intCast(anchor);
+    const aid_arr = mlx.mlx_array_new_data(&aid, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(aid_arr);
+
+    const got = try selectorTraceApply(hp, cands, vals, sel.pred_codebook, sel.succ_codebook, aid_arr, m, k, @intCast(rank), s);
+    defer _ = mlx.mlx_array_free(got);
+    try mlx.check(mlx.mlx_array_eval(got));
+    const gd = mlx.mlx_array_data_int32(got).?;
+    for (0..m) |t| try testing.expectEqual(@as(i32, @intCast(sync_path.ids[t])), gd[t]);
 }

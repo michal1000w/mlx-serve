@@ -57,6 +57,8 @@ pub fn qsaDumpEnabled() bool {
 
 pub const QSA_SCORE_SLOTS_MAX: usize = 24;
 pub const QSA_SCORE_SLOTS_SOURCE = kernelSource("plugins/qwen4_exp/kernels/qsa_score_slots.metal");
+pub const QSA_SCORE_NARROW_MAX_S: c_int = 8;
+pub const QSA_SCORE_NARROW_SOURCE = kernelSource("plugins/qwen4_exp/kernels/qsa_score_narrow.metal");
 pub const QSA_SCORE_SLOTS_INS = blk: {
     var nm: [2 + QSA_SCORE_SLOTS_MAX][*:0]const u8 = undefined;
     nm[0] = "q";
@@ -66,6 +68,55 @@ pub const QSA_SCORE_SLOTS_INS = blk: {
 };
 
 var qsa_score_slots_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var qsa_score_narrow_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+fn getQsaScoreNarrowKernel() !mlx.mlx_fast_metal_kernel {
+    if (qsa_score_narrow_kernel) |k| return k;
+    const ins = [_][*:0]const u8{ "q", "pooled" };
+    const outs = [_][*:0]const u8{"scores"};
+    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_string_free(iv);
+    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+    defer _ = mlx.mlx_vector_string_free(ov);
+    const k = mlx.mlx_fast_metal_kernel_new("msv_qsa_score_narrow", iv, ov, QSA_SCORE_NARROW_SOURCE, "", true, false);
+    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    qsa_score_narrow_kernel = k;
+    return k;
+}
+
+/// Portable SIMD QSA block scoring for narrow single-slot widths (`1 <= seq_len <= 8`):
+/// reads bf16 `q_rope` `[1, 4, S, 128]` and bf16 `pooled` `[1, nb, 128]` directly, emitting
+/// `[1, S, nb]` f32 while streaming `pooled` once across all `S` query rows.
+pub fn qsaScoreNarrow(
+    s: mlx.mlx_stream,
+    q_rope: mlx.mlx_array,
+    pooled: mlx.mlx_array,
+    seq_len: c_int,
+    nb: c_int,
+) !mlx.mlx_array {
+    std.debug.assert(seq_len >= 1 and seq_len <= QSA_SCORE_NARROW_MAX_S and nb > 0);
+    std.debug.assert(mlx.mlx_array_dtype(q_rope) == .bfloat16 and mlx.mlx_array_dtype(pooled) == .bfloat16);
+    std.debug.assert(mlx.getShape(q_rope)[2] == seq_len and mlx.getShape(pooled)[1] == nb);
+    const kern = try getQsaScoreNarrowKernel();
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, seq_len, nb }, 3, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "S", seq_len));
+    const tg_y: c_int = @divTrunc(nb + 31, 32);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 256, tg_y, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+
+    const vals = [_]mlx.mlx_array{ q_rope, pooled };
+    const iv = mlx.mlx_vector_array_new_data(&vals, vals.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+    return out;
+}
 
 fn getQsaScoreSlotsKernel() !mlx.mlx_fast_metal_kernel {
     if (qsa_score_slots_kernel) |k| return k;
@@ -468,3 +519,41 @@ test "qsa score fused: dump hook writes a parseable line" {
 
 /// The block geometry of the dump test.
 const blocks4: Blocks = .{ .size = 4, .top_k = 512 };
+
+test "qsa score narrow: matches composed f32 score sheet across S=1..8 and strided transposed q" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x5C0E_9A22);
+    const rnd = prng.random();
+    const nbs = [_]c_int{ 1, 31, 32, 33, 513 };
+    for ([_]c_int{ 1, 2, 4, 5, 8 }) |rows| {
+        for (nbs) |nb| {
+            // Produce q_rope [1, 4, S, 128] via transpose of [1, S, 4, 128] (strided, matching the indexer).
+            const q_pre = try attn256RandBf16(rnd, &[_]c_int{ 1, rows, 4, 128 }, s);
+            defer _ = mlx.mlx_array_free(q_pre);
+            var q_rope = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_rope);
+            try mlx.check(mlx.mlx_transpose_axes(&q_rope, q_pre, &[_]c_int{ 0, 2, 1, 3 }, 4, s));
+            const pooled = try attn256RandBf16(rnd, &[_]c_int{ 1, nb, 128 }, s);
+            defer _ = mlx.mlx_array_free(pooled);
+
+            const got = try qsaScoreNarrow(s, q_rope, pooled, rows, nb);
+            defer _ = mlx.mlx_array_free(got);
+
+            var k_r = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(k_r);
+            try mlx.check(mlx.mlx_reshape(&k_r, pooled, &[_]c_int{ 1, 1, nb, 128 }, 4, s));
+            var kt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(kt);
+            try mlx.check(mlx.mlx_transpose_axes(&kt, k_r, &[_]c_int{ 0, 1, 3, 2 }, 4, s));
+            var k32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(k32);
+            try mlx.check(mlx.mlx_astype(&k32, kt, .float32, s));
+            const want = try qsaScoreSheetComposed(s, q_rope, k32);
+            defer _ = mlx.mlx_array_free(want);
+
+            const diff = try attn256MaxDiff(got, want, s);
+            try testing.expect(diff < 1e-4);
+        }
+    }
+}

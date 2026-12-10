@@ -85,6 +85,19 @@ const rerank_select_launch: metal.Launch = .{
 
 const rerank_rule = "exact top-K by trunk unary logit (distinct slots; NaNs lose to finite values; ties break to lowest slot; all-NaN takes lowest unused slots), then greedy argmax over unary + codebook edge (NaNs lose; ties to lowest slot)";
 
+/// Threadgroup bytes: `sh_scores` [32] + `shared_prev`.
+const selector_trace_launch: metal.Launch = .{
+    .name = "msv_dflash_selector_trace",
+    .inputs = &.{ "hp", "cands", "vals", "pred_cb", "succ_cb", "anchor" },
+    .outputs = &.{"out_ids"},
+    .source = dflash.SELECTOR_TRACE_SOURCE,
+    .tg_bytes = (32 + 1) * 4,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const trace_rule = "greedy argmax over vals[t, j] + codebook edge dot(pred[prev], hp[t], succ[cands[t, j]]) (NaNs lose to finite values; ties break to lowest slot; all-NaN falls back to slot 0)";
+
 // ── grouped dynamic conv ──
 
 /// A shape's rows are the block rows L, `n` the hidden width, `k` the taps; channel groups of GS share a dynamic
@@ -696,6 +709,175 @@ const RerankSelect = struct {
     }
 };
 
+// ── DFlash2 fused direct codebook edge dot + greedy path trace ──
+
+/// A shape's `rows` are the draft positions M, `n` is K (candidates per step), `k` is RANK.
+const SelectorTrace = struct {
+    const V: usize = 64;
+
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    dt: mlx.mlx_dtype,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    hp: []f64 = &.{},
+    cands: []i32 = &.{},
+    vals: []f64 = &.{},
+    pred_cb: []f64 = &.{},
+    succ_cb: []f64 = &.{},
+    anchor: i32 = 0,
+    args: [6]mlx.mlx_array = undefined,
+    /// Planted control: shifts anchor by 1 so step 0 reads the wrong predecessor codebook row.
+    bad_anchor: bool = false,
+    msg: [160]u8 = undefined,
+
+    fn init(a: std.mem.Allocator, dt: mlx.mlx_dtype) SelectorTrace {
+        return .{ .rig = metal.Rig.init(a), .launch = &selector_trace_launch, .dt = dt, .arena = .init(a) };
+    }
+
+    pub fn deinit(self: *SelectorTrace) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    pub fn geometry(self: *const SelectorTrace, shape: Shape) ?metal.Geometry {
+        if (shape.rows == 0 or shape.n == 0 or shape.n > 32 or shape.k == 0) return null;
+        const m: c_int = @intCast(shape.rows);
+        const k: c_int = @intCast(shape.n);
+        const tg: c_int = k * 32;
+        var g = metal.Geometry{ .grid = .{ tg, 1, 1 }, .tg = .{ tg, 1, 1 } };
+        g.out(&.{ 1, m }, .int32);
+        g.dtype("T", self.dt);
+        g.int("M", shape.rows);
+        g.int("K", shape.n);
+        g.int("RANK", shape.k);
+        return g;
+    }
+
+    pub fn prepare(self: *SelectorTrace, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        const m = shape.rows;
+        const k = shape.n;
+        const rank = shape.k;
+
+        var prng = std.Random.DefaultPrng.init(seed ^ 0x5E1E_C702);
+        const rng = prng.random();
+        self.hp = try a.alloc(f64, m * rank);
+        self.vals = try a.alloc(f64, m * k);
+        self.pred_cb = try a.alloc(f64, V * rank);
+        self.succ_cb = try a.alloc(f64, V * rank);
+        self.cands = try a.alloc(i32, m * k);
+
+        for (self.hp) |*v| v.* = host.rt(self.dt, rng.floatNorm(f64) * 0.5);
+        for (self.pred_cb) |*v| v.* = host.rt(self.dt, rng.floatNorm(f64) * 0.8);
+        for (self.succ_cb) |*v| v.* = host.rt(self.dt, rng.floatNorm(f64) * 0.8);
+        for (self.vals) |*v| v.* = host.rt(.float32, rng.floatNorm(f64) * 0.5);
+
+        for (0..m) |t| {
+            var perm: [V]i32 = undefined;
+            for (&perm, 0..) |*p, i| p.* = @intCast(i);
+            rng.shuffle(i32, &perm);
+            @memcpy(self.cands[t * k ..][0..k], perm[0..k]);
+        }
+        self.anchor = @intCast(rng.uintLessThan(usize, V));
+
+        if (fill == .nonfinite) {
+            self.vals[0] = std.math.nan(f64);
+            if (k > 1) self.vals[1] = -std.math.inf(f64);
+            if (k > 2) self.vals[2] = std.math.inf(f64);
+            if (m > 1) {
+                // All-NaN step falls back to slot 0.
+                for (0..k) |j| self.vals[1 * k + j] = std.math.nan(f64);
+            }
+            if (m > 2 and k > 3) {
+                // Zero edges on step 2 + equal finite scores on slots 1 and 3: tie breaks to lowest slot (1).
+                for (0..rank) |d| self.hp[2 * rank + d] = 0.0;
+                for (0..k) |j| self.vals[2 * k + j] = -1.0;
+                self.vals[2 * k + 1] = 5.0;
+                self.vals[2 * k + 3] = 5.0;
+            }
+        }
+
+        self.rig.reset();
+        const cands_f = try a.alloc(f64, m * k);
+        for (cands_f, self.cands) |*dst, src| dst.* = @floatFromInt(src);
+        const anchor_in: i32 = if (self.bad_anchor) @mod(self.anchor + 1, @as(i32, @intCast(V))) else self.anchor;
+        self.args = .{
+            try self.rig.input(self.dt, &.{ 1, @intCast(m), @intCast(rank) }, self.hp),
+            try self.rig.input(.int32, &.{ 1, @intCast(m), @intCast(k) }, cands_f),
+            try self.rig.input(.float32, &.{ 1, @intCast(m), @intCast(k) }, self.vals),
+            try self.rig.input(self.dt, &.{ V, @intCast(rank) }, self.pred_cb),
+            try self.rig.input(self.dt, &.{ V, @intCast(rank) }, self.succ_cb),
+            try self.rig.input(.int32, &.{1}, &.{@floatFromInt(anchor_in)}),
+        };
+        return true;
+    }
+
+    pub fn run(self: *SelectorTrace) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const SelectorTrace) usize {
+        return self.shape.rows;
+    }
+
+    pub fn reference(_: *const SelectorTrace, _: []f64, _: []f64) !void {}
+
+    fn fail(self: *SelectorTrace, comptime fmt: []const u8, args: anytype) []const u8 {
+        return std.fmt.bufPrint(&self.msg, fmt, args) catch &self.msg;
+    }
+
+    pub fn check(self: *SelectorTrace, _: spec.Gate) !?[]const u8 {
+        const m = self.shape.rows;
+        const k = self.shape.n;
+        const rank = self.shape.k;
+        const out_ids = std.mem.bytesAsSlice(i32, self.rig.outputBytes());
+        var prev: usize = @intCast(self.anchor);
+        for (0..m) |t| {
+            var best_sc: f64 = -std.math.inf(f64);
+            var best_tok: i32 = self.cands[t * k];
+            var has_best = false;
+            var got_sc: f64 = -std.math.inf(f64);
+            var got_in = false;
+            for (0..k) |j| {
+                const cand = self.cands[t * k + j];
+                const cu: usize = @intCast(cand);
+                var edge: f64 = 0;
+                for (0..rank) |d| edge += self.pred_cb[prev * rank + d] * self.hp[t * rank + d] * self.succ_cb[cu * rank + d];
+                const sc = self.vals[t * k + j] + edge;
+                if (cand == out_ids[t]) {
+                    got_in = true;
+                    got_sc = sc;
+                }
+                if (!std.math.isNan(sc) and (!has_best or sc > best_sc)) {
+                    best_sc = sc;
+                    best_tok = cand;
+                    has_best = true;
+                }
+            }
+            if (!got_in) return self.fail("t={d}: got {d} outside candidates", .{ t, out_ids[t] });
+            if (has_best and out_ids[t] != best_tok and !(got_sc > best_sc - 1e-3))
+                return self.fail("t={d}: got {d} (sc={d:.4}) want {d} (sc={d:.4})", .{ t, out_ids[t], got_sc, best_tok, best_sc });
+            if (!has_best and out_ids[t] != self.cands[t * k])
+                return self.fail("t={d}: all-NaN got {d} want slot 0 ({d})", .{ t, out_ids[t], self.cands[t * k] });
+            prev = @intCast(out_ids[t]);
+        }
+        return null;
+    }
+
+    fn wrapper(self: *SelectorTrace) ![]const u8 {
+        const y = try dflash.selectorTraceApply(
+            self.args[0], self.args[1], self.args[2], self.args[3], self.args[4], self.args[5],
+            self.shape.rows, self.shape.n, @intCast(self.shape.k), self.rig.stream(),
+        );
+        defer _ = mlx.mlx_array_free(y);
+        return self.rig.bytesOf(&.{y});
+    }
+};
+
 pub fn register(set: *kc.Set) !void {
     const a = set.a;
     try set.add(DynConv, .init(a, 16), .{
@@ -716,11 +898,24 @@ pub fn register(set: *kc.Set) !void {
         .{ .rows = 1, .n = 2048, .k = 256 },
         .{ .rows = 3, .n = 2048, .k = 256 },
         .{ .rows = 7, .n = 2048, .k = 256 },
+        .{ .rows = 7, .n = 4096, .k = 256 },
     };
+    try set.add(RerankSelect, .init(a, .bfloat16, 4, 64), selection("dflash_rerank_select bf16 (4-bit g64)", rerank_rule, rerank_shapes), null);
     try set.add(RerankSelect, .init(a, .bfloat16, 5, 64), selection("dflash_rerank_select bf16 (5-bit g64)", rerank_rule, rerank_shapes), null);
     try set.add(RerankSelect, .init(a, .bfloat16, 6, 64), selection("dflash_rerank_select bf16 (6-bit g64)", rerank_rule, rerank_shapes), null);
     try set.add(RerankSelect, .init(a, .bfloat16, 8, 32), selection("dflash_rerank_select bf16 (8-bit g32)", rerank_rule, rerank_shapes), null);
     try set.add(RerankSelect, .init(a, .bfloat16, 8, 128), selection("dflash_rerank_select bf16 (8-bit g128)", rerank_rule, rerank_shapes), null);
+    const trace_shapes: []const Shape = &.{
+        .{ .rows = 1, .n = 16, .k = 24 },
+        .{ .rows = 3, .n = 16, .k = 40 },
+        .{ .rows = 7, .n = 16, .k = 256 },
+        .{ .rows = 7, .n = 32, .k = 256 },
+    };
+    try set.add(SelectorTrace, .init(a, .bfloat16), selection("dflash_selector_trace bf16", trace_rule, trace_shapes), null);
+    try set.add(SelectorTrace, .init(a, .float16), selection("dflash_selector_trace f16", trace_rule, trace_shapes), null);
+    var trace_ctrl = SelectorTrace.init(a, .bfloat16);
+    trace_ctrl.bad_anchor = true;
+    try set.add(SelectorTrace, trace_ctrl, selection("dflash_selector_trace control (wrong anchor)", trace_rule, trace_shapes[2..3]), .shapes);
 }
 
 // ── tests ──
@@ -793,7 +988,7 @@ test "kernel contract spec: each declared launch is the shipped wrapper's, byte 
     const ids = try mtp.draftTop32(p.rig.stream(), p.args[0], 248320);
     defer _ = mlx.mlx_array_free(ids);
     try std.testing.expectEqualSlices(u8, try f.rig.bytesOf(&.{ids}), ours);
-    for ([_][2]usize{ .{ 5, 64 }, .{ 6, 64 }, .{ 8, 32 }, .{ 8, 128 } }) |cfg_bg| {
+    for ([_][2]usize{ .{ 4, 64 }, .{ 5, 64 }, .{ 6, 64 }, .{ 8, 32 }, .{ 8, 128 } }) |cfg_bg| {
         var r = RerankSelect.init(a, .bfloat16, cfg_bg[0], cfg_bg[1]);
         defer r.deinit();
         try std.testing.expect(try r.prepare(.{ .rows = 7, .n = 2048, .k = 256 }, .nonfinite, 9 + cfg_bg[0]));
@@ -802,5 +997,15 @@ test "kernel contract spec: each declared launch is the shipped wrapper's, byte 
         const r_ours = try a.dupe(u8, r.rig.outputBytes());
         defer a.free(r_ours);
         try std.testing.expectEqualSlices(u8, try r.wrapper(), r_ours);
+    }
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
+        var st = SelectorTrace.init(a, dt);
+        defer st.deinit();
+        try std.testing.expect(try st.prepare(.{ .rows = 7, .n = 16, .k = 256 }, .nonfinite, 17));
+        try st.run();
+        if (try st.check(undefined)) |msg| return std.testing.expectEqualStrings("", msg);
+        const st_ours = try a.dupe(u8, st.rig.outputBytes());
+        defer a.free(st_ours);
+        try std.testing.expectEqualSlices(u8, try st.wrapper(), st_ours);
     }
 }

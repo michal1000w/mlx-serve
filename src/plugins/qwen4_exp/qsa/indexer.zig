@@ -32,6 +32,8 @@ const qsaPoolNormRopeFused = @import("pooled.zig").qsaPoolNormRopeFused;
 const qsaPooledTableEq = @import("pooled.zig").qsaPooledTableEq;
 const qsaDumpQsaBlocks = @import("score.zig").qsaDumpQsaBlocks;
 const qsaDumpEnabled = @import("score.zig").qsaDumpEnabled;
+const qsaScoreNarrow = @import("score.zig").qsaScoreNarrow;
+const QSA_SCORE_NARROW_MAX_S = @import("score.zig").QSA_SCORE_NARROW_MAX_S;
 const qsaScoreSlots = @import("score.zig").qsaScoreSlots;
 const QSA_SCORE_SLOTS_MAX = @import("score.zig").QSA_SCORE_SLOTS_MAX;
 const qsaScoreFusedEnabled = @import("../../../sdk/blocks/attention/sparse_block/score.zig").qsaScoreFusedEnabled;
@@ -783,13 +785,15 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
     // scale is dropped because it is monotone for the top-k. Borrowed from the entry.
     const fused = qsaScoreFusedEligibleFrom(q_rope, entry.qsa_pooled) and
         qsaPooledRowContiguous(entry.qsa_pooled) and mlx.streamIsGpu(self.s);
-    // On non-NAX GPUs, solo S=1 decode scores bf16 `qsa_pooled` directly through `msv_qsa_score_slots` (G=1),
-    // avoiding the f32 score bank allocation (~60 MB/slot at 32k).
-    const solo_simd_score = !fused and qsaScoreFusedEnabled() and batch == 1 and seq_len == 1 and
-        n_idx == 4 and idx_hd == 128 and nb > block_topk and mlx.streamIsGpu(self.s) and
+    // On non-NAX GPUs, solo narrow widths (S=1..8: decode, placed draft, MTP/DFlash2 verify) score
+    // bf16 `qsa_pooled` directly through `msv_qsa_score_narrow`, avoiding the f32 score bank (~60 MB/slot).
+    const solo_narrow_score = !fused and qsaScoreFusedEnabled() and batch == 1 and
+        seq_len >= 1 and seq_len <= QSA_SCORE_NARROW_MAX_S and
+        n_idx == 4 and idx_hd == 128 and nb > 0 and nb <= 262144 and mlx.streamIsGpu(self.s) and
         mlx.mlx_array_dtype(q_rope) == .bfloat16 and entry.qsa_pooled.ctx != null and
-        mlx.mlx_array_dtype(entry.qsa_pooled) == .bfloat16 and qsaPooledRowContiguous(entry.qsa_pooled);
-    const k32 = try self.qsaScoreOperand(entry, batch, nb, idx_hd, fused or solo_simd_score);
+        mlx.mlx_array_dtype(entry.qsa_pooled) == .bfloat16 and qsaPooledRowContiguous(entry.qsa_pooled) and
+        mlx.getShape(entry.qsa_pooled)[1] == nb;
+    const k32 = try self.qsaScoreOperand(entry, batch, nb, idx_hd, fused or solo_narrow_score);
 
     // Block selection (no dense mask) for prefill widths AND decode width:
     // at S==1 the same sorted single-row top-k feeds the decode gatherer
@@ -801,7 +805,6 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
     // the selection too: `qsaVerifyGatherAttn` reads the UNION of the
     // rows' selections instead of the whole cache. Its own kv floor is
     // higher than the prefill/decode one — the union is fixed-size.
-    // A placed draft row takes the mask arm: its dead rows are masked, which no gatherer reads.
     const want_blocks = qsaWantsBlocks(batch, kv, seq_len, ctx.cache.config.scheme == .affine) and ctx.head_place == null;
     // A solo decode row on dense KV hands its picks to `qsa_decode` at every kv; the mask arm needs none.
     const dec_row = solo and batch == 1 and seq_len == 1 and ctx.head_place == null and !ctx.cache.config.isQuant();
@@ -818,10 +821,22 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
         // Free before assign: a `defer` registered below a fallible call leaked a handle per tick.
         if (ctx.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(ctx.qsa_blocks);
         ctx.qsa_blocks = .{ .ctx = null };
-        if (solo_simd_score) {
-            const scores = try qsaScoreSlots(self.s, q_rope, &.{entry.qsa_pooled}, &.{nb}, &.{0}, nb);
+        if (solo_narrow_score) {
+            const scores = try qsaScoreNarrow(self.s, q_rope, entry.qsa_pooled, seq_len, nb);
             defer _ = mlx.mlx_array_free(scores);
-            ctx.qsa_blocks = try self.qsaChunkSelect(scores, .{ .ctx = null }, offset, 1, nb, ratio, block_topk, block_topk, qsaAllBlocksVisible(offset, nb, ratio));
+            const kb: c_int = @min(nb, block_topk);
+            var canonical = mlx.mlx_array{ .ctx = null };
+            defer if (canonical.ctx != null) {
+                _ = mlx.mlx_array_free(canonical);
+            };
+            if (nb <= block_topk) {
+                var ar = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(ar);
+                try mlx.check(mlx.mlx_arange(&ar, 0, @floatFromInt(nb), 1.0, .int32, self.s));
+                canonical = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_reshape(&canonical, ar, &[_]c_int{ 1, 1, nb }, 3, self.s));
+            }
+            ctx.qsa_blocks = try self.qsaChunkSelect(scores, canonical, offset, seq_len, nb, ratio, kb, block_topk, qsaAllBlocksVisible(offset, nb, ratio));
         } else {
             ctx.qsa_blocks = try self.qsaSelectBlocks(q_rope, k32, entry.qsa_pooled, offset, seq_len, nb, block_topk, fused);
         }
@@ -836,11 +851,48 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
         return mlx.mlx_array_new();
     }
 
-    const sheet = if (solo_simd_score)
-        try qsaScoreSlots(self.s, q_rope, &.{entry.qsa_pooled}, &.{nb}, &.{0}, nb)
+    const sheet = if (solo_narrow_score)
+        try qsaScoreNarrow(self.s, q_rope, entry.qsa_pooled, seq_len, nb)
     else
         try qsaScoreSheet(self.s, q_rope, entry.qsa_pooled, k32, fused);
     defer _ = mlx.mlx_array_free(sheet);
+
+    // Placed MTP draft rows on dense KV past the block budget select top-k over [0, floor(live_end/ratio))
+    // lazily on GPU and attend via `qsa_decode.attendPlaced`, avoiding full-KV dense SDPA at long context.
+    if (ctx.head_place) |p| {
+        const placed_dec = solo and batch == 1 and seq_len == 1 and !ctx.cache.config.isQuant() and
+            !@import("../../../sdk/diag/standin.zig").qwen4Standin().attn_sdpa and
+            qsaSelectKernelEnabled() and mlx.streamIsGpu(self.s) and
+            nb > block_topk and block_topk >= 8 and
+            !env.onCached(&prof_mod.qwen4_debug_scores_env, .QWEN4_DEBUG_SCORES);
+        if (placed_dec) {
+            const max_b: c_int = @min(nb, @divTrunc(p.dead_end, ratio));
+            if (max_b >= 0) {
+                const ratio_v = mlx.mlx_array_new_int(ratio);
+                defer _ = mlx.mlx_array_free(ratio_v);
+                var raw_b = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(raw_b);
+                try mlx.check(mlx.mlx_floor_divide(&raw_b, p.live_end, ratio_v, self.s));
+                const lo_v = mlx.mlx_array_new_int(0);
+                defer _ = mlx.mlx_array_free(lo_v);
+                const hi_v = mlx.mlx_array_new_int(max_b);
+                defer _ = mlx.mlx_array_free(hi_v);
+                var clamped = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(clamped);
+                try mlx.check(mlx.mlx_clip(&clamped, raw_b, lo_v, hi_v, self.s));
+                var bounds = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(bounds);
+                try mlx.check(mlx.mlx_reshape(&bounds, clamped, &[_]c_int{1}, 1, self.s));
+                if (try qsaSelectTopBlocks(self.s, sheet, bounds, block_topk)) |picks| {
+                    if (ctx.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(ctx.qsa_blocks);
+                    ctx.qsa_blocks = picks;
+                    qsaDumpQsaBlocks(layer, offset, seq_len, block_topk, ctx.qsa_blocks);
+                    return mlx.mlx_array_new();
+                }
+            }
+        }
+    }
+
     const scores = if (ctx.head_place) |p| try headPlaceScores(self.s, sheet, p, ratio, nb) else sheet;
     defer if (ctx.head_place != null) {
         _ = mlx.mlx_array_free(scores);

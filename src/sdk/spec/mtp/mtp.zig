@@ -32,6 +32,7 @@ const env = @import("../../../env.zig");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const QsaCfgCache = @import("../../../mlx/kernel_cache.zig").QsaCfgCache;
 const mlx = @import("../../../mlx/ffi.zig");
+const device = @import("../../../mlx/device.zig");
 const mrope = @import("../../vision/mrope.zig");
 const weights_load = @import("../../weights/load.zig");
 const axisView = @import("../../../mlx/array.zig").axisView;
@@ -719,6 +720,14 @@ pub const MtpModel = struct {
 /// packed weights (`RerankCoarse.bits`): packed geometry implies K, so a read at another width reads a different
 /// vocab entirely.
 pub const DRAFT_HEAD_BITS: u32 = 3;
+
+/// Coarse width for solo top-32 reranked MTP heads on non-NAX GPUs; exact top-32
+/// trunk rescoring preserves lossless output while reading a narrower coarse table.
+pub const RERANK_COARSE_BITS_NON_NAX: u32 = 2;
+
+pub fn soloRerankCoarseBits() u32 {
+    return if (device.naxAvailable()) DRAFT_HEAD_BITS else RERANK_COARSE_BITS_NON_NAX;
+}
 
 /// Group size every coarse head is packed at.
 pub const RERANK_COARSE_GROUP: u32 = 64;
@@ -5078,6 +5087,25 @@ test "mtpCtxWithinLimit: 0 is unlimited and the ceiling is inclusive" {
 test "mtp: the coarse head's bytes at 3 bits on GLM-5.3-Flash's and Ling-3.1-flash's heads" {
     try std.testing.expectEqual(@as(u64, 277_544_960), rerankCoarseBytes(154_880, 4096, DRAFT_HEAD_BITS));
     try std.testing.expectEqual(@as(u64, 281_673_728), rerankCoarseBytes(157_184, 4096, DRAFT_HEAD_BITS));
+}
+
+test "mtp: solo non-NAX 2-bit rerank coarse head bytes and dense-row build" {
+    try std.testing.expectEqual(@as(u64, 158_924_800), rerankCoarseBytes(248_320, 2048, RERANK_COARSE_BITS_NON_NAX));
+    try std.testing.expectEqual(@as(u64, 198_656_000), rerankCoarseBytes(248_320, 2560, RERANK_COARSE_BITS_NON_NAX));
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const rows: usize = @intCast(TOP32_MIN_ROWS);
+    const cols: usize = 64;
+    var prng = std.Random.DefaultPrng.init(2);
+    const buf = try testing.allocator.alloc(f32, rows * cols);
+    defer testing.allocator.free(buf);
+    for (buf) |*x| x.* = prng.random().floatNorm(f32);
+    const dense = mlx.mlx_array_new_data(buf.ptr, &[_]c_int{ @intCast(rows), @intCast(cols) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(dense);
+    var rc = buildRerankCoarseRows(s, dense, RERANK_COARSE_BITS_NON_NAX).?;
+    defer rc.deinit();
+    try testing.expectEqual(RERANK_COARSE_BITS_NON_NAX, rc.bits);
+    try testing.expectEqualSlices(c_int, &.{ @intCast(rows), @intCast(cols * RERANK_COARSE_BITS_NON_NAX / 32) }, mlx.getShape(rc.q.w));
 }
 
 test "mtp: a head given as its dense rows builds the coarse head and an 8-bit re-score copy of the same rows" {

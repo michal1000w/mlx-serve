@@ -307,8 +307,30 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     const lazy_rerank = use_selector and !use_markov and !stochastic and !serial and
         self.dflash_pol != null and model.rerank_coarse != null and
         model.lilicorr == null and !model.config.anchor_row_drafts and mlx.streamIsGpu(s);
+    const lazy_direct = !lazy_rerank and use_selector and !use_markov and !stochastic and !serial and
+        self.dflash_pol != null and model.lilicorr == null and !model.config.anchor_row_drafts and
+        mlx.streamIsGpu(s) and model.config.selector_top_k > 0 and model.config.selector_top_k <= 32 and
+        blk: {
+            const eff_vocab: u32 = if (model.own_lm_head != null)
+                model.config.draft_vocab_size
+            else if (model.draft_head) |*dh|
+                @as(u32, @intCast(mlx.getShape(dh.w)[0]))
+            else if (xfm.config.draftVocab() > 0)
+                @as(u32, @intCast(xfm.config.draftVocab()))
+            else
+                xfm.config.vocab_size;
+            if (eff_vocab < 256 * model.config.selector_top_k) break :blk false;
+            const sel = &model.selector.?;
+            const pred_rows: u32 = @intCast(mlx.getShape(sel.pred_codebook)[0]);
+            const succ_rows: u32 = @intCast(mlx.getShape(sel.succ_codebook)[0]);
+            if (eff_vocab > pred_rows or eff_vocab > succ_rows or t1 >= pred_rows) break :blk false;
+            const cb_dt = mlx.mlx_array_dtype(sel.pred_codebook);
+            break :blk cb_dt == mlx.mlx_array_dtype(sel.succ_codebook) and
+                (cb_dt == .bfloat16 or cb_dt == .float16);
+        };
+    const lazy_sel = lazy_rerank or lazy_direct;
     var m_plan: u32 = m_draft;
-    if (lazy_rerank) {
+    if (lazy_sel) {
         m_plan = dflashLazyPlanWidth(&self.dflash_pol.?, m_draft, self.dflashPlainMs());
         m = m_plan;
         self.dflash_round_width = m;
@@ -318,7 +340,7 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
         model.config.block_size
     else if (model.config.anchor_row_drafts)
         m_draft
-    else if (lazy_rerank and model.config.is_causal)
+    else if (lazy_sel and model.config.is_causal)
         m_plan + 1
     else
         m_draft + 1;
@@ -340,10 +362,13 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
         self.dflash_trace.add(.assist, ph.read());
         ph.reset();
     }
-    if (lazy_rerank) {
-        const lazy_ids = try dflash_mod.selectPathLazyRerank(model, xfm, blk_hidden, m_plan, t1, s);
+    if (lazy_sel and m_plan >= 1) {
+        const lazy_ids = if (lazy_rerank)
+            try dflash_mod.selectPathLazyRerank(model, xfm, blk_hidden, m_plan, t1, s)
+        else
+            try dflash_mod.selectPathLazyDirect(model, xfm, blk_hidden, m_plan, t1, s);
         defer _ = mlx.mlx_array_free(lazy_ids);
-        // Kick off assist + 4-bit NAX rerank + fused selector immediately so it overlaps CPU verify graph build.
+        // Kick off assist + selector immediately so it overlaps CPU verify graph build.
         const kick = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(kick);
         _ = mlx.mlx_vector_array_append_value(kick, lazy_ids);

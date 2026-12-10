@@ -7,7 +7,7 @@
 
    | Agents | GLM-5.3-Flash (F32 / FP16 KDA), tok/s | DeepSeek-V4.1-Flash, tok/s | Qwen4-35B-A3B (`1207` MTP, F32 / FP16 GDN), tok/s | Qwen3.8-Flash-Next (F32 / FP16 GDN), tok/s | Muse-Spark-816B-A42B (`oQ3e` + DFlash2), tok/s | Slowest first token, GLM / DeepSeek / Qwen4 / Qwen3.8 / Muse |
    |---:|---:|---:|---:|---:|---:|---:|
-   | 1 | 44.4–51.9 *(DFlash2-GGUF code/prose, 110.6 echo)* / 38.9 *(AR)* | 76.6 *(DSpark code, 55.1 prose, 106.2 echo)* / 43.1 *(AR)* | 185.8–192.1 *(MTP `1207` code, 157.7–168.7 prose, 208.9–255.5 echo)* / 121.8 *(AR)* | 104.4–122.1 *(MTP `--ple-gpu`, 218.6 echo)* / 68.6 *(AR)* | 22.0–36.7 *(DFlash2 prose/code/math: 22.0/24.5/36.7, 29.8 echo)* / 19.1 *(AR)* | 0.3 s / 0.2 s / 0.1 s / 0.1 s / 0.6 s |
+   | 1 | 40.6–51.9 *(DFlash2-GGUF prose/code, 69.6 math, 85.4–110.6 echo)* / 38.9 *(AR)* | 76.6 *(DSpark code, 55.1 prose, 106.2 echo)* / 43.1 *(AR)* | 192.6 *(MTP `1207` code, 137.3–168.7 prose, 304.9 echo; DFlash2 207.1 py / 263.8 echo)* / 121.8 *(AR)* | 133.9 *(MTP code, 200.2–218.6 echo)* / 68.6 *(AR)* | 22.0–36.7 *(DFlash2 prose/code/math: 22.0/24.5/36.7, 29.8 echo)* / 19.1 *(AR)* | 0.3 s / 0.2 s / 0.1 s / 0.1 s / 0.6 s |
    | 16 | 150.7 / 153.4 | 141.9 | 533.2 / 600.2 | 331.5 / 356.6 | 74.9 *(64.4 agg)* | 4.6 s / 5.0 s / 1.2 s / 2.5 s / 5.5 s |
    | 128 | 326.8 / 348.5 | 387.3 | 1,315.3 / 1,515.8 | 713.2 / 826.5 | 136.2 *(107.0 agg; N=64: 121.1)* | 35.4 s / 35.1 s / 10.3 s / 20.4 s / 39.3 s |
    | 256 | 381.0 / 413.4 | 422.4 | 1,446.1 / 1,717.7 | 796.8 / 938.2 | 147.9 *(113.4 agg)* | 98.6 s / 95.6 s / 29.7 s / 44.0 s / 84.3 s |
@@ -20,7 +20,7 @@
    | Workload (32k prompt) | GLM-5.3-Flash (FP16 KDA) | DeepSeek-V4.1-Flash | Qwen4-35B-A3B (`1207` MTP, FP16 GDN, `--ple-gpu`) | Qwen3.8-Flash-Next (FP16 GDN, `--ple-gpu`) | Muse-Spark-816B-A42B (`oQ3e` + DFlash2) |
    |---|---:|---:|---:|---:|---:|
    | Cold 32k prefill (tok/s, TTFT) | 508–509 tok/s (64.7–64.8 s) | 998–1,016 tok/s (32.4–33.0 s) | 2,226–2,252 tok/s (14.5–14.7 s) | 1,273–1,283 tok/s (25.5–25.7 s) | 194.7 tok/s (164.3 s) |
-   | 1 agent — Spec / AR (tok/s) | 49.2–49.9 *(DFlash2)* / 35.7 *(AR)* | 65.2 code, 43.6 prose *(DSpark)* / 41.3 *(AR)* | 155.5–158.0 *(MTP `1207`)* / 115.6 *(AR)* | 92.3–93.5 *(MTP)* / 65.9 *(AR)* | 25.2 *(DFlash2)* / 16.9 *(AR)* |
+   | 1 agent — Spec / AR (tok/s) | 49.2–49.9 *(DFlash2)* / 35.7 *(AR)* | 65.2 code, 43.6 prose *(DSpark)* / 41.3 *(AR)* | 155.5–158.0 *(MTP `1207`)* / 115.6 *(AR)* | 96.1 *(MTP)* / 65.9 *(AR)* | 25.2 *(DFlash2)* / 16.9 *(AR)* |
    | 8–16 agents — steady (agg), tok/s | 111.6 *(75.0 agg, N=16)* | 124.6 *(65.7 agg, N=16)* | 375.7 *(305.8 agg, N=16)* | 270.2 *(218.7 agg, N=16)* | 38.5 *(35.4 agg, N=8 BF16)* |
    | 64 agents — steady (agg), tok/s | 167.6 *(72.5 agg)* | *(81.6 agg)* | 683.4 *(477.6 agg)* | 471.8 *(331.6 agg)* | — |
    | 128 agents — steady (agg), tok/s | *(73.8 agg)* | *(90.8 agg)* | 733.4 *(490.8 agg)* | 527.6 *(353.3 agg)* | — |

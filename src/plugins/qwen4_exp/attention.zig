@@ -43,18 +43,24 @@ pub fn qwen4AttnProjected(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: 
         ctx.qsa_mask = try self.qsaMask(ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len);
     }
     if (prof) Qwen4AttnProf.lap(if (ctx.qsa_batched_blocks.ctx != null) ctx.qsa_batched_blocks else if (ctx.qsa_blocks.ctx != null) ctx.qsa_blocks else ctx.qsa_mask, .indexer);
-    if (ctx.head_place) |p| {
+    if (ctx.head_place) |p| if (ctx.qsa_blocks.ctx == null) {
         const vis = try headPlaceVisibility(self.s, ctx.qsa_mask, p, @intCast(self.config.indexer_compress_ratio), cache_len + seq_len);
         if (ctx.qsa_mask.ctx != null) _ = mlx.mlx_array_free(ctx.qsa_mask);
         ctx.qsa_mask = vis;
-    }
+    };
     if (layer == 3) if (Trunk.qwen4_trace) |tr| {
         if (ctx.qsa_mask.ctx != null) {
             Qwen4Trace.set(&tr.qsa_mask, ctx.qsa_mask);
         } else if (ctx.qsa_blocks.ctx != null) {
             const m = try qsaMaskFromBlocks(self.s, ctx.qsa_blocks, cache_len + seq_len, @intCast(self.config.indexer_compress_ratio));
             defer _ = mlx.mlx_array_free(m);
-            Qwen4Trace.set(&tr.qsa_mask, m);
+            if (ctx.head_place) |p| {
+                const vis = try headPlaceVisibility(self.s, m, p, @intCast(self.config.indexer_compress_ratio), cache_len + seq_len);
+                defer _ = mlx.mlx_array_free(vis);
+                Qwen4Trace.set(&tr.qsa_mask, vis);
+            } else {
+                Qwen4Trace.set(&tr.qsa_mask, m);
+            }
         }
     };
     const out = try self.gatedFullAttnProjected(ctx, x, fa, layer, pos_base + cache_len, batch, seq_len, is_prefill, projected, skip_output);

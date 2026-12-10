@@ -43,6 +43,18 @@ const parts_launch: metal.Launch = .{
     .m2 = 1024,
 };
 
+const placed_parts_launch: metal.Launch = .{
+    .name = "msv_qsa_dec_placed_parts",
+    .inputs = &.{ "q", "scl", "blocks", "k", "v", "live_end", "dead_end" },
+    .outputs = &.{ "pacc", "pml" },
+    .source = qsa_decode.PLACED_PARTS_SOURCE,
+    .header = qsa_decode.HEADER,
+    .contiguous = false,
+    .tg_bytes = 0,
+    .m1 = 512,
+    .m2 = 512,
+};
+
 const merge_launch: metal.Launch = .{
     .name = "msv_qsa_dec_merge",
     .inputs = &.{ "pacc", "pml" },
@@ -375,6 +387,294 @@ pub const Parts = struct {
     }
 };
 
+/// Splits for `kb` picks of RATIO keys, the incomplete tail, and `post_len` placed draft rows.
+fn splitsPlaced(kb: usize, post_len: usize) usize {
+    return (kb * RATIO + RATIO - 1 + post_len + CH - 1) / CH;
+}
+
+/// Placed MTP draft split pass (`msv_qsa_dec_placed_parts`): skips dead rows `[live_end, dead_end)`
+/// and appends post-dead draft rows `[dead_end, kv)`.
+pub const PlacedParts = struct {
+    const POST: usize = 4;
+    const DEAD_GAP: usize = 3;
+
+    rig: metal.Rig,
+    launch: *const metal.Launch = &placed_parts_launch,
+    ops: Operands = .{},
+    live_end: usize = 0,
+    dead_end: usize = 0,
+    shape: Shape = undefined,
+    args: [7]mlx.mlx_array = undefined,
+    /// Planted control: shifts `dead_end` forward by 2, dropping 2 post-dead visible draft rows.
+    drop_post: bool = false,
+    msg: [256]u8 = undefined,
+
+    fn init(a: std.mem.Allocator) PlacedParts {
+        return .{ .rig = metal.Rig.init(a) };
+    }
+
+    pub fn deinit(self: *PlacedParts) void {
+        self.ops.deinit(self.rig.a);
+        self.rig.deinit();
+    }
+
+    pub fn geometry(_: *const PlacedParts, shape: Shape) ?metal.Geometry {
+        if (shape.rows < 1 or shape.rows > 16 or shape.k != BD or shape.n <= POST + DEAD_GAP) return null;
+        const gqa: c_int = @intCast(shape.rows);
+        const ns: c_int = @intCast(splitsPlaced(KB, POST));
+        const hq = gqa * HK;
+        var g = metal.Geometry{ .grid = .{ ns * gqa * 32, HK, 1 }, .tg = .{ gqa * 32, 1, 1 } };
+        g.out(&.{ hq, ns, BD }, .float32);
+        g.out(&.{ hq, ns, 2 }, .float32);
+        g.dtype("T", .bfloat16);
+        g.int("GQA", gqa);
+        g.int("KB", KB);
+        g.int("RATIO", RATIO);
+        g.int("CH", CH);
+        g.int("NS", ns);
+        return g;
+    }
+
+    fn selLen(self: *const PlacedParts) usize {
+        const nb_live = self.live_end / RATIO;
+        return @as(usize, @min(nb_live, KB)) * RATIO;
+    }
+
+    fn visible(self: *const PlacedParts) usize {
+        const nb_live = self.live_end / RATIO;
+        return self.selLen() + (self.live_end - nb_live * RATIO) + (self.ops.kv - self.dead_end);
+    }
+
+    fn pos(self: *const PlacedParts, j: usize) usize {
+        const sl = self.selLen();
+        if (j < sl) return @as(usize, @intFromFloat(self.ops.picks[j / RATIO])) * RATIO + j % RATIO;
+        const nb_live = self.live_end / RATIO;
+        const tail_start = nb_live * RATIO;
+        const pre_len = self.live_end - tail_start;
+        const tj = j - sl;
+        if (tj < pre_len) return tail_start + tj;
+        return self.dead_end + (tj - pre_len);
+    }
+
+    fn score(self: *const PlacedParts, h: usize, j: usize) [2]f64 {
+        const o = &self.ops;
+        const g = h / (o.hq / HK);
+        const row = (g * o.cap() + self.pos(j)) * BD;
+        const d = host.dot(o.q[h * BD ..][0..BD], o.k[row..][0..BD]);
+        const c = @as(f64, SCALE) * LOG2E;
+        return .{ d[0] * c, spec.gamma(SCORE_DEPTH, 0x1p-24) * d[1] * c };
+    }
+
+    pub fn prepare(self: *PlacedParts, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        self.rig.reset();
+        const a = self.rig.a;
+        const o = &self.ops;
+        o.deinit(a);
+        o.hq = shape.rows * HK;
+        o.kv = shape.n;
+        self.dead_end = shape.n - POST;
+        self.live_end = self.dead_end - DEAD_GAP;
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        o.q = try a.alloc(f64, o.hq * BD);
+        o.k = try a.alloc(f64, HK * o.cap() * BD);
+        o.v = try a.alloc(f64, HK * o.cap() * BD);
+        for (o.q) |*x| x.* = host.rt(.bfloat16, rng.floatNorm(f64));
+        for (o.k) |*x| x.* = host.rt(.bfloat16, rng.floatNorm(f64));
+        for (o.v) |*x| x.* = host.rt(.bfloat16, rng.floatNorm(f64));
+        const nb_live = self.live_end / RATIO;
+        const sel_n = @min(nb_live, KB);
+        o.picks = try a.alloc(f64, KB);
+        @memset(o.picks, @floatFromInt(std.math.maxInt(i32)));
+        if (nb_live > 0) {
+            const pool = try a.alloc(usize, nb_live);
+            defer a.free(pool);
+            for (pool, 0..) |*p, i| p.* = i;
+            rng.shuffle(usize, pool);
+            for (o.picks[0..sel_n], pool[0..sel_n]) |*p, b| p.* = @floatFromInt(b);
+            std.mem.sort(f64, o.picks[0..sel_n], {}, std.sort.asc(f64));
+        }
+        if (fill == .stress) {
+            @memset(o.q, 1);
+            @memset(o.k, 0);
+            const L = self.visible();
+            for (0..HK) |g| for (0..BD) |d| {
+                var j: usize = 0;
+                while (j < L) : (j += CH) {
+                    const n: usize = @min(L - j, CH);
+                    for (0..n / 2) |i| {
+                        const big: f64 = @floatFromInt(32 * (128 + rng.uintLessThan(u32, 128)));
+                        o.v[(g * o.cap() + self.pos(j + i)) * BD + d] = big;
+                        o.v[(g * o.cap() + self.pos(j + n / 2 + i)) * BD + d] = -big + @as(f64, if (i % 5 == 0) 32 else 0);
+                    }
+                    if (n % 2 == 1) o.v[(g * o.cap() + self.pos(j + n - 1)) * BD + d] = 3;
+                }
+            };
+        }
+        if (fill == .nonfinite) {
+            o.q[3] = std.math.nan(f64);
+            const L = self.visible();
+            o.k[(1 * o.cap() + self.pos(@min(40, L - 1))) * BD + 7] = std.math.inf(f64);
+            o.v[(0 * o.cap() + self.pos(L - 1)) * BD + 11] = -std.math.inf(f64);
+        }
+        const base = try o.bind(&self.rig);
+        for (0..5) |i| self.args[i] = base[i];
+        self.args[5] = try self.rig.input(.int32, &.{1}, &.{@floatFromInt(self.live_end)});
+        const dead_in = if (self.drop_post) self.dead_end + 2 else self.dead_end;
+        self.args[6] = try self.rig.input(.int32, &.{1}, &.{@floatFromInt(dead_in)});
+        return true;
+    }
+
+    pub fn run(self: *PlacedParts) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const PlacedParts) usize {
+        return self.ops.hq * splitsPlaced(KB, POST) * (BD + 2);
+    }
+
+    fn exact(self: *PlacedParts, acc: ?spec.Accum, order: spec.Order, out: []f64) !void {
+        const a = self.rig.a;
+        const o = &self.ops;
+        const ns = splitsPlaced(KB, POST);
+        const n_acc = o.hq * ns * BD;
+        const L = self.visible();
+        const t = try a.alloc(f64, CH);
+        defer a.free(t);
+        const p = try a.alloc(f64, CH);
+        defer a.free(p);
+        for (0..o.hq) |h| for (0..ns) |s| {
+            const row = h * ns + s;
+            const lo = s * CH;
+            const hi = @min(lo + CH, L);
+            if (lo >= hi) {
+                @memset(out[row * BD ..][0..BD], 0);
+                out[n_acc + 2 * row] = EMPTY_M;
+                out[n_acc + 2 * row + 1] = 0;
+                continue;
+            }
+            const terms = hi - lo;
+            var m: f64 = -std.math.inf(f64);
+            for (lo..hi) |j| m = @max(m, self.score(h, j)[0]);
+            for (p[0..terms], lo..hi) |*x, j| x.* = std.math.exp2(self.score(h, j)[0] - m);
+            const g = (h / (o.hq / HK)) * o.cap();
+            for (0..BD) |d| {
+                for (t[0..terms], p[0..terms], lo..hi) |*x, w, j| x.* = w * o.v[(g + self.pos(j)) * BD + d];
+                out[row * BD + d] = if (acc) |ac| spec.sumIn(ac, order, t[0..terms]) else host.sum(t[0..terms]);
+            }
+            out[n_acc + 2 * row] = m;
+            out[n_acc + 2 * row + 1] = if (acc) |ac| spec.sumIn(ac, order, p[0..terms]) else host.sum(p[0..terms]);
+        };
+    }
+
+    pub fn reference(self: *PlacedParts, want: []f64, mag: []f64) !void {
+        @memset(mag, 0);
+        try self.exact(null, .sequential, want);
+    }
+
+    pub fn simulate(self: *PlacedParts, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        try self.exact(acc, order, out);
+    }
+
+    pub fn check(self: *PlacedParts, at: spec.Gate) !?[]const u8 {
+        const a = self.rig.a;
+        const o = &self.ops;
+        const ns = splitsPlaced(KB, POST);
+        const out = self.rig.outputBytes();
+        const n_acc = o.hq * ns * BD;
+        const L = self.visible();
+        const got = try a.alloc(f64, BD + 2);
+        defer a.free(got);
+        const want = try a.alloc(f64, 3 * (BD + 2));
+        defer a.free(want);
+        const sc = try a.alloc(f64, 2 * CH);
+        defer a.free(sc);
+        var planted: usize = 0;
+        for (0..o.hq) |h| for (0..ns) |s| {
+            const row = h * ns + s;
+            for (0..BD) |d| got[d] = spec.read(.f32, out, row * BD + d);
+            got[BD] = spec.read(.f32, out, n_acc + 2 * row);
+            got[BD + 1] = spec.read(.f32, out, n_acc + 2 * row + 1);
+            const lo = s * CH;
+            const hi = @min(lo + CH, L);
+            const w = want[0 .. BD + 2];
+            const allow = want[BD + 2 .. 2 * (BD + 2)];
+            if (lo >= hi) {
+                @memset(w, 0);
+                w[BD] = EMPTY_M;
+                @memset(allow, 0);
+            } else {
+                var m: f64 = -std.math.inf(f64);
+                var dm: f64 = 0;
+                var nan = false;
+                for (lo..hi, 0..) |j, i| {
+                    const x = self.score(h, j);
+                    sc[2 * i] = x[0];
+                    sc[2 * i + 1] = x[1];
+                    if (std.math.isNan(x[0])) nan = true else m = @max(m, x[0]);
+                    dm = @max(dm, x[1]);
+                }
+                w[BD] = if (nan) std.math.nan(f64) else m;
+                allow[BD] = dm;
+                const mk = got[BD];
+                const g = (h / (o.hq / HK)) * o.cap();
+                const terms = hi - lo;
+                var l: f64 = 0;
+                var lm: f64 = 0;
+                for (0..terms) |i| {
+                    const p = std.math.exp2(sc[2 * i] - mk);
+                    l += p;
+                    lm += p * (std.math.exp2(sc[2 * i + 1]) - 1 + 6 * EXP2_ERR);
+                }
+                w[BD + 1] = l;
+                allow[BD + 1] = lm + spec.gamma(@floatFromInt(terms + 8), 0x1p-24) * @abs(l) + 0x1p-149;
+                for (0..BD) |d| {
+                    var acc: f64 = 0;
+                    var am: f64 = 0;
+                    var mag: f64 = 0;
+                    for (0..terms) |i| {
+                        const p = std.math.exp2(sc[2 * i] - mk);
+                        const v = o.v[(g + self.pos(lo + i)) * BD + d];
+                        acc += p * v;
+                        am += @abs(p * v) * (std.math.exp2(sc[2 * i + 1]) - 1 + 6 * EXP2_ERR);
+                        mag += @abs(p * v);
+                    }
+                    w[d] = acc;
+                    allow[d] = am + spec.gamma(@floatFromInt(terms + 8), 0x1p-24) * mag + 0x1p-149;
+                }
+            }
+            for (w) |x| {
+                if (spec.classOf(x) != .finite) planted += 1;
+            }
+            var why_buf: [200]u8 = undefined;
+            if (host.within(&why_buf, if (at == .nonfinite) .repeat else at, got, w, allow)) |why| {
+                return std.fmt.bufPrint(&self.msg, "head {d} split {d}: {s}", .{ h, s, why }) catch &self.msg;
+            }
+        };
+        if (at == .nonfinite and planted == 0) return "the planted values leave every output finite: no proof";
+        return null;
+    }
+
+    fn chained(self: *PlacedParts) ![2][]const u8 {
+        const a = self.rig.a;
+        try self.run();
+        var pa = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(pa);
+        var pm = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(pm);
+        try mlx.check(mlx.mlx_array_set(&pa, self.rig.output(0)));
+        try mlx.check(mlx.mlx_array_set(&pm, self.rig.output(1)));
+        try self.rig.launch(&merge_launch, Merge.geometryAt(.{ .rows = self.ops.hq, .n = BD, .k = splitsPlaced(KB, POST) }).?, &.{ pa, pm });
+        const ours = try a.dupe(u8, self.rig.outputBytes());
+        errdefer a.free(ours);
+        const y = (try qsa_decode.attendPlaced(self.rig.stream(), self.args[0], self.args[3], self.args[4], self.args[2], RATIO, SCALE, self.args[5], @intCast(self.dead_end))) orelse return error.Declined;
+        defer _ = mlx.mlx_array_free(y);
+        return .{ ours, try self.rig.bytesOf(&.{y}) };
+    }
+};
+
 pub const Merge = struct {
     rig: metal.Rig,
     launch: *const metal.Launch = &merge_launch,
@@ -550,6 +850,24 @@ pub fn register(set: *kc.Set) !void {
         .served = &.{ .{ .rows = 12, .n = 2052, .k = BD }, .{ .rows = 12, .n = 8079, .k = BD }, .{ .rows = 12, .n = 11000, .k = BD } },
         .known = nan_split,
     }, null);
+    try set.add(PlacedParts, .init(set.a), .{
+        .name = "qsa_decode placed parts (MTP draft, skips dead rows)",
+        .accum = .f32,
+        .depth = noDepth,
+        .out = .f32,
+        .nan = .propagate,
+        .served = &.{ .{ .rows = 8, .n = 2060, .k = BD }, .{ .rows = 12, .n = 8083, .k = BD }, .{ .rows = 16, .n = 2060, .k = BD }, .{ .rows = 8, .n = 48, .k = BD } },
+        .known = nan_split,
+    }, null);
+    var drop_ctrl = PlacedParts.init(set.a);
+    drop_ctrl.drop_post = true;
+    try set.add(PlacedParts, drop_ctrl, .{
+        .name = "qsa_decode placed parts control (dropped post-dead rows)",
+        .accum = .f32,
+        .depth = noDepth,
+        .out = .f32,
+        .served = &.{.{ .rows = 8, .n = 2060, .k = BD }},
+    }, .shapes);
     try set.add(Merge, .init(set.a), .{
         .name = "qsa_decode merge (65 splits, one empty)",
         .accum = .f32,
@@ -573,4 +891,41 @@ test "kernel contract sparse_block: the qsa_decode launches, chained over a stri
         defer a.free(got[0]);
         try std.testing.expectEqualSlices(u8, got[1], got[0]);
     }
+    var pp = PlacedParts.init(a);
+    defer pp.deinit();
+    for ([_]usize{ 48, 2060, 8083 }) |kv| {
+        try std.testing.expect(try pp.prepare(.{ .rows = 8, .n = kv, .k = BD }, .random, kv));
+        const got = try pp.chained();
+        defer a.free(got[0]);
+        try std.testing.expectEqualSlices(u8, got[1], got[0]);
+    }
+}
+
+test "kernel contract sparse_block: placed parts passes gates 1-4 and its dropped-post control fails" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try set.add(PlacedParts, .init(a), .{
+        .name = "qsa_decode placed parts (MTP draft, skips dead rows)",
+        .accum = .f32,
+        .depth = noDepth,
+        .out = .f32,
+        .nan = .propagate,
+        .served = &.{ .{ .rows = 8, .n = 2060, .k = BD }, .{ .rows = 12, .n = 8083, .k = BD }, .{ .rows = 16, .n = 2060, .k = BD }, .{ .rows = 8, .n = 48, .k = BD } },
+        .known = nan_split,
+    }, null);
+    var ctrl = PlacedParts.init(a);
+    ctrl.drop_post = true;
+    try set.add(PlacedParts, ctrl, .{
+        .name = "qsa_decode placed parts control (dropped post-dead rows)",
+        .accum = .f32,
+        .depth = noDepth,
+        .out = .f32,
+        .served = &.{.{ .rows = 8, .n = 2060, .k = BD }},
+    }, .shapes);
+    var t: kc.gates.Tally = .{};
+    try kc.gates.runAll(a, set.kernels.items, 0xc0de, &t);
+    try std.testing.expectEqual(@as(usize, 0), t.problems());
+    try std.testing.expectEqual(@as(usize, 1), t.caught);
 }

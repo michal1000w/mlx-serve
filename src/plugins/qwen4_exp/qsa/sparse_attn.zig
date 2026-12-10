@@ -43,6 +43,8 @@ const qsaGatherMinKv = qsa_gather.qsaGatherMinKv;
 const qsaHistoryShareEnabled = qsa_gather.qsaHistoryShareEnabled;
 const qsaPrefillGatherMinKv = qsa_gather.qsaPrefillGatherMinKv;
 const qsaMaskFromBlocks = @import("../../../sdk/blocks/attention/sparse_block/mask.zig").qsaMaskFromBlocks;
+const headPlaceVisibility = @import("head_place.zig").headPlaceVisibility;
+const HeadPlace = @import("../trunk.zig").Trunk.HeadPlace;
 const qsaMaskArm = @import("../../../sdk/blocks/attention/sparse_block/mask.zig").qsaMaskArm;
 const qsaScoreSheetBudget = @import("../../../sdk/blocks/attention/sparse_block/score.zig").qsaScoreSheetBudget;
 const qsaSelectKernelEnabled = @import("../../../sdk/blocks/attention/sparse_block/select.zig").qsaSelectKernelEnabled;
@@ -767,6 +769,40 @@ pub fn qsaSparseAttnFloorStacked(
 /// What served one single-slot QSA call: the output and its cost-trace bit
 /// (1 fused, 2 decode gather, 4 union gather, 8 prefill gather, 16 mask).
 pub const QsaSlotServed = struct { out: mlx.mlx_array, cost_bit: u8 };
+
+pub fn qsaSlotAttnPlaced(
+    s: mlx.mlx_stream,
+    q_rope: mlx.mlx_array,
+    kv_view: *const DenseKVView,
+    blocks: mlx.mlx_array,
+    mask: *mlx.mlx_array,
+    arms: *QsaArmCounts,
+    seq_len: c_int,
+    ratio: c_int,
+    attn_scale: f32,
+    placed: *const HeadPlace,
+) !QsaSlotServed {
+    const standin_sdpa = qwen4Standin().attn_sdpa;
+    // Strict dead-row isolation: placed draft rows never fall through to unplaced sparse/decode arms.
+    if (blocks.ctx != null and mask.ctx == null and !standin_sdpa and seq_len == 1 and !kv_view.has_quant_triple) {
+        if (try qsa_decode.attendPlaced(s, q_rope, kv_view.k, kv_view.v, blocks, ratio, attn_scale, placed.live_end, placed.dead_end)) |g| {
+            if (arms_mod.qsa_dec_engaged_bits.take(2)) log.info("[qsa-dec] placed engaged (kv={d})\n", .{mlx.getShape(kv_view.k)[2]});
+            return qsaSlotGathered(arms, seq_len, g, 2);
+        }
+    }
+    arms.note(.mask);
+    if (mask.ctx == null) {
+        const kv = mlx.getShape(kv_view.k)[2];
+        var raw = mlx.mlx_array{ .ctx = null };
+        defer if (raw.ctx != null) {
+            _ = mlx.mlx_array_free(raw);
+        };
+        if (blocks.ctx != null) raw = try qsaMaskFromBlocks(s, blocks, kv, ratio);
+        mask.* = try headPlaceVisibility(s, raw, placed, ratio, kv);
+    }
+    if (standin_sdpa) return .{ .out = try standinRef(q_rope), .cost_bit = 16 };
+    return .{ .out = try qsaMaskArm(s, q_rope, kv_view.k, kv_view.v, attn_scale, mask.*), .cost_bit = 16 };
+}
 
 /// One single-slot qwen4_exp QSA attention call: the arms in the order the forward tries
 /// them. The indexer set `blocks` (per-row selection) or `mask.*` (dense `[S, kv]`). A

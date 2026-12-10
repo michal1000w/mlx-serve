@@ -126,6 +126,18 @@ const qsa_score_slots_launch: metal.Launch = .{
     .m2 = 1024,
 };
 
+const qsa_score_narrow_launch: metal.Launch = .{
+    .name = "msv_qsa_score_narrow",
+    .inputs = &.{ "q", "pooled" },
+    .outputs = &.{"scores"},
+    .source = qsa_score.QSA_SCORE_NARROW_SOURCE,
+    .header = "",
+    .contiguous = true,
+    .tg_bytes = 8 * 4 * 128 * 4,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
 const merge_launch: metal.Launch = .{ .name = "msv_attn_qsa256_qmerge", .inputs = &.{ "pacc", "pml" }, .outputs = &.{"out"}, .source = sparse.QSA_ATTN_MERGE_SOURCE, .header = gather.ATTN_QSA256_KERNEL_HEADER, .contiguous = false, .tg_bytes = 0, .m1 = 1024, .m2 = 1024 };
 
 /// One K or V cache as the kernels bind it: the values the attention reads (bf16, or the dequantized codes), and
@@ -1120,6 +1132,150 @@ const QsaScoreSlots = struct {
     }
 };
 
+/// Narrow single-slot portable SIMD QSA block scoring (`msv_qsa_score_narrow`): rows = S (1..8), n = nb, k = 128.
+const QsaScoreNarrow = struct {
+    const NH = 4;
+    const DH = 128;
+
+    rig: metal.Rig,
+    launch: *const metal.Launch = &qsa_score_narrow_launch,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    q: []f64 = &.{},
+    pooled: []f64 = &.{},
+    args: [2]mlx.mlx_array = undefined,
+    /// Planted control: drops the last tile of blocks on grid.y.
+    short_grid: bool = false,
+    msg: [256]u8 = undefined,
+
+    fn init(a: std.mem.Allocator) QsaScoreNarrow {
+        return .{ .rig = metal.Rig.init(a), .arena = .init(a) };
+    }
+
+    pub fn deinit(self: *QsaScoreNarrow) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    pub fn geometry(self: *const QsaScoreNarrow, shape: Shape) ?metal.Geometry {
+        if (shape.rows < 1 or shape.rows > qsa_score.QSA_SCORE_NARROW_MAX_S or shape.n < 1 or shape.k != DH) return null;
+        const rows_c: c_int = @intCast(shape.rows);
+        const nb_c: c_int = @intCast(shape.n);
+        const full_y: c_int = @divTrunc(nb_c + 31, 32);
+        if (self.short_grid and full_y < 2) return null;
+        const tg_y: c_int = if (self.short_grid) full_y - 1 else full_y;
+        var g = metal.Geometry{ .grid = .{ 256, tg_y, 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{ 1, rows_c, nb_c }, .float32);
+        g.int("S", rows_c);
+        return g;
+    }
+
+    pub fn prepare(self: *QsaScoreNarrow, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const S = shape.rows;
+        const nb = shape.n;
+
+        // Head-major [1, 4, S, 128] matching `q_rope` from the QSA indexer.
+        self.q = try a.alloc(f64, NH * S * DH);
+        for (self.q) |*x| x.* = host.rt(.bfloat16, rng.floatNorm(f64));
+        self.pooled = try a.alloc(f64, nb * DH);
+        for (self.pooled) |*x| x.* = host.rt(.bfloat16, rng.floatNorm(f64));
+        if (fill == .stress) {
+            for (0..NH) |h| for (0..S) |r| {
+                const qr = self.q[(h * S + r) * DH ..][0..DH];
+                for (0..DH / 2) |c| qr[c] = 1024.0;
+                for (DH / 2..DH) |c| qr[c] = -1024.0;
+            };
+            for (0..nb) |b| {
+                const kr = self.pooled[b * DH ..][0..DH];
+                for (0..DH) |c| kr[c] = 128.0;
+                kr[0] = 129.0;
+            }
+        }
+        if (fill == .nonfinite) {
+            for (0..NH) |h| {
+                self.q[(h * S + 0) * DH + 0] = 1.0;
+                self.q[(h * S + 0) * DH + 1] = 1.0;
+            }
+            self.pooled[0 * DH + 0] = std.math.nan(f64);
+            if (nb > 1) self.pooled[1 * DH + 0] = std.math.inf(f64);
+            if (nb > 2) self.pooled[2 * DH + 0] = -std.math.inf(f64);
+            if (nb > 3) {
+                self.pooled[3 * DH + 0] = std.math.inf(f64);
+                self.pooled[3 * DH + 1] = -std.math.inf(f64);
+            }
+        }
+        self.rig.reset();
+        self.args[0] = try self.rig.input(.bfloat16, &.{ 1, NH, @intCast(S), DH }, self.q);
+        self.args[1] = try self.rig.input(.bfloat16, &.{ 1, @intCast(nb), DH }, self.pooled);
+        return true;
+    }
+
+    pub fn run(self: *QsaScoreNarrow) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const QsaScoreNarrow) usize {
+        return self.shape.rows * self.shape.n;
+    }
+
+    fn outputs(self: *const QsaScoreNarrow, acc: ?spec.Accum, order: spec.Order, want: []f64, allow: []f64) void {
+        const S = self.shape.rows;
+        const nb = self.shape.n;
+        var prod: [DH]f64 = undefined;
+        for (0..S) |r_i| {
+            for (0..nb) |b| {
+                const idx = r_i * nb + b;
+                const kr = self.pooled[b * DH ..][0..DH];
+                var r: [NH]f64 = undefined;
+                var re: [NH]f64 = undefined;
+                for (0..NH) |h| {
+                    const qr = self.q[(h * S + r_i) * DH ..][0..DH];
+                    var mag: f64 = 0;
+                    for (0..DH) |c| {
+                        prod[c] = qr[c] * kr[c];
+                        mag += @abs(prod[c]);
+                    }
+                    const d = if (acc) |ac| spec.sumIn(ac, order, &prod) else host.sum(&prod);
+                    const de = spec.gamma(DH, U) * mag + 0x1p-149;
+                    r[h] = if (std.math.isNan(d)) d else @max(d, 0.0);
+                    re[h] = if (!std.math.isNan(d) and d + de <= 0.0) 0.0 else de;
+                }
+                want[idx] = if (acc) |ac| spec.sumIn(ac, order, &r) else (r[0] + r[1]) + (r[2] + r[3]);
+                const total_re = re[0] + re[1] + re[2] + re[3];
+                const total_mag = @abs(r[0]) + @abs(r[1]) + @abs(r[2]) + @abs(r[3]) + total_re;
+                allow[idx] = total_re + spec.gamma(4, U) * total_mag + 0x1p-149;
+            }
+        }
+    }
+
+    pub fn reference(self: *QsaScoreNarrow, want: []f64, mag: []f64) !void {
+        self.outputs(null, .sequential, want, mag);
+    }
+
+    pub fn simulate(self: *QsaScoreNarrow, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        const scratch = try self.rig.a.alloc(f64, out.len);
+        defer self.rig.a.free(scratch);
+        self.outputs(acc, order, out, scratch);
+    }
+
+    pub fn check(self: *QsaScoreNarrow, at: spec.Gate) !?[]const u8 {
+        const a = self.rig.a;
+        const n = self.count();
+        const buf = try a.alloc(f64, 3 * n);
+        defer a.free(buf);
+        self.outputs(null, .sequential, buf[0..n], buf[n .. 2 * n]);
+        const out = self.rig.outputBytes();
+        for (buf[2 * n ..], 0..) |*g, i| g.* = spec.read(.f32, out, i);
+        return host.within(&self.msg, at, buf[2 * n ..], buf[0..n], buf[n .. 2 * n]);
+    }
+};
+
 const Merge = struct {
     rig: metal.Rig,
     launch: *const metal.Launch = &merge_launch,
@@ -1351,6 +1507,23 @@ pub fn register(set: *kc.Set) !void {
         .tiles = .{ .{}, .{ .size = 32 }, .{} },
         .served = &.{ .{ .rows = 1, .n = 128, .k = 128 }, .{ .rows = 4, .n = 135, .k = 128 }, .{ .rows = 12, .n = 128, .k = 128 } },
     }, null);
+    try set.add(QsaScoreNarrow, .init(set.a), .{
+        .name = "qsa_score_narrow portable SIMD narrow block scorer (S=1..8)",
+        .accum = .f32,
+        .depth = depthQsaScore,
+        .out = .f32,
+        .tiles = .{ .{}, .{ .size = 32 }, .{} },
+        .served = &.{ .{ .rows = 1, .n = 135, .k = 128 }, .{ .rows = 4, .n = 135, .k = 128 }, .{ .rows = 5, .n = 64, .k = 128 }, .{ .rows = 8, .n = 135, .k = 128 } },
+    }, null);
+    var narrow_ctrl = QsaScoreNarrow.init(set.a);
+    narrow_ctrl.short_grid = true;
+    try set.add(QsaScoreNarrow, narrow_ctrl, .{
+        .name = "qsa_score_narrow control (truncated block grid)",
+        .accum = .f32,
+        .depth = depthQsaScore,
+        .out = .f32,
+        .served = &.{.{ .rows = 4, .n = 135, .k = 128 }},
+    }, .shapes);
     try set.add(Merge, .init(set.a), .{
         .name = "qsa_attn merge (16 splits)",
         .accum = .f32,
@@ -1445,6 +1618,19 @@ test "kernel contract qwen4_exp: the qsa_attn launches, chained over strided cac
             const ours = try a.dupe(u8, p.rig.outputBytes());
             defer a.free(ours);
             const got = try qsa_score.qsaScoreSlots(p.rig.stream(), p.args[0], p.args[2 .. 2 + g], p.nbs[0..g], p.rgs[0..g], 135);
+            defer _ = mlx.mlx_array_free(got);
+            try std.testing.expectEqualSlices(u8, try p.rig.bytesOf(&.{got}), ours);
+        }
+    }
+    {
+        var p = QsaScoreNarrow.init(a);
+        defer p.deinit();
+        for ([_]usize{ 1, 4, 8 }) |rows| {
+            try std.testing.expect(try p.prepare(.{ .rows = rows, .n = 135, .k = 128 }, .random, rows));
+            try p.run();
+            const ours = try a.dupe(u8, p.rig.outputBytes());
+            defer a.free(ours);
+            const got = try qsa_score.qsaScoreNarrow(p.rig.stream(), p.args[0], p.args[1], @intCast(rows), 135);
             defer _ = mlx.mlx_array_free(got);
             try std.testing.expectEqualSlices(u8, try p.rig.bytesOf(&.{got}), ours);
         }

@@ -1023,8 +1023,8 @@ pub fn qwen4BuildDraftRerank(self: *Trunk) bool {
     m.rerank_tried = true;
     const io = std.Io.Threaded.global_single_threaded.io();
     const t0 = std.Io.Timestamp.now(io, .awake);
-    // The ONE env read: the built head carries its width from here on.
-    const rc = (if (self.outsideLinear(self.lm_head_w)) |ext| outsideRerank(self, ext) else mtp_mod.buildRerankCoarse(self.s, self, mtp_mod.DRAFT_HEAD_BITS)) orelse return false;
+    // Built head carries its width from here on.
+    const rc = (if (self.outsideLinear(self.lm_head_w)) |ext| outsideRerank(self, ext) else mtp_mod.buildRerankCoarse(self.s, self, mtp_mod.soloRerankCoarseBits())) orelse return false;
     m.rerank = rc;
     const bytes = mtp_mod.rerankCoarseBytes(rc.rows, @intCast(self.config.hidden_size), rc.bits);
     const ms: u64 = @intCast(@divTrunc(t0.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms));
@@ -1044,7 +1044,7 @@ fn outsideRerank(self: *Trunk, ext: *const outside_quant.Weight) ?mtp_mod.Rerank
         return null;
     };
     defer _ = mlx.mlx_array_free(rows);
-    return mtp_mod.buildRerankCoarseRows(self.s, rows, mtp_mod.DRAFT_HEAD_BITS);
+    return mtp_mod.buildRerankCoarseRows(self.s, rows, mtp_mod.soloRerankCoarseBits());
 }
 
 /// Is the qwen4_exp head's draft rerank available? A pure read once the
