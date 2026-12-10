@@ -3175,6 +3175,7 @@ const RowsFused = struct {
         if (shape.rows == 0 or !ok) return null;
         const max_t = rfused.maxTiles(shape.rows, E, self.bm());
         const bn: usize = if (self.qmv) 16 else @intCast(8 * self.tn * self.wn);
+        if (shape.n % bn != 0) return null;
         const tg_x: c_int = if (self.qmv) 128 else 32 * self.wk * self.wm * self.wn;
         var g: metal.Geometry = .{ .grid = .{ @intCast(max_t * @as(usize, @intCast(tg_x))), @intCast(shape.n / bn), 1 }, .tg = .{ tg_x, 1, 1 } };
         g.out(&.{ @intCast(shape.rows), @intCast(shape.n) }, self.dt);
@@ -3664,6 +3665,45 @@ fn registerRowsFused(set: *kc.Set) !void {
         dn_wn2.max_tm = 1;
         dn_wn2.sp = .{ .name = "rows_fused_dn bf16 (4-bit g64, WK 1 WM 2 WN 2, BM 16)", .accum = .f32, .depth = depthK, .out = .bf16, .tiles = .{ .{ .size = 16, .step = 1, .min = 1 }, .{ .size = 32, .step = 32, .min = 32 }, .{ .size = 128, .step = 128, .min = 128 } }, .served = served };
         try set.add(RowsFused, dn_wn2, dn_wn2.sp, null);
+        // Wide BM=32 (WK=1, WM=2, WN=2, TN=2, MAX_TM=2) over rows >= 256 (avg 32 routes/expert) so both sg_m=0 and sg_m=1 execute.
+        const wide_served: []const Shape = &.{.{ .rows = 256, .n = 128, .k = 512 }};
+        const wide_tiles = [3]spec.Tile{
+            .{ .size = 32, .step = 1, .min = 1 },
+            .{ .size = 32, .step = 32, .min = 32 },
+            .{ .size = 128, .step = 128, .min = 128 },
+        };
+        inline for (.{ 3, 4, 6, 8 }) |bits| {
+            var gu_w32 = RowsFused.init(a, .gu, bits, 64);
+            gu_w32.wk = 1;
+            gu_w32.wm = 2;
+            gu_w32.wn = 2;
+            gu_w32.tn = 2;
+            gu_w32.max_tm = 2;
+            gu_w32.sp = .{
+                .name = std.fmt.comptimePrint("rows_fused_gu bf16 ({d}-bit g64, WK 1 WM 2 WN 2, BM 32)", .{bits}),
+                .accum = .f32,
+                .depth = depthK,
+                .out = .bf16,
+                .tiles = wide_tiles,
+                .served = wide_served,
+            };
+            try set.add(RowsFused, gu_w32, gu_w32.sp, null);
+            var dn_w32 = RowsFused.init(a, .dn, bits, 64);
+            dn_w32.wk = 1;
+            dn_w32.wm = 2;
+            dn_w32.wn = 2;
+            dn_w32.tn = 2;
+            dn_w32.max_tm = 2;
+            dn_w32.sp = .{
+                .name = std.fmt.comptimePrint("rows_fused_dn bf16 ({d}-bit g64, WK 1 WM 2 WN 2, BM 32)", .{bits}),
+                .accum = .f32,
+                .depth = depthK,
+                .out = .bf16,
+                .tiles = wide_tiles,
+                .served = wide_served,
+            };
+            try set.add(RowsFused, dn_w32, dn_w32.sp, null);
+        }
         var qgu_opts = RowsFused.initQmv(a, .gu, 3, 64);
         qgu_opts.joined = true;
         qgu_opts.clamp_limit = 10.0;

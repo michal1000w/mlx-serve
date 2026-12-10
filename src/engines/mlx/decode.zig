@@ -238,14 +238,32 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
                 return @intFromPtr(a.model) < @intFromPtr(b.model);
             }
         }.lt);
-        var crowd_buf: [MAX_BATCH_GROUP]*Slot = undefined;
-        var crowd_n: usize = 0;
-        ds_n = splitCrowds(*Slot, ds_buf[0..ds_n], slotModel, dspark_group.MAX_SLOTS, crowd_buf[0 .. batchable_buf.len - batchable_n], &crowd_n);
-        for (crowd_buf[0..crowd_n]) |slot| {
-            if (try guardSpentTick(sch, slot)) continue;
-            batchable_buf[batchable_n] = slot;
-            batchable_n += 1;
+        // Split each model's DSpark crowd using its per-model slot cap (TP stays in runDsparkGroups so it chunks at
+        // region_rows=16 instead of exceeding extendBatched's 16-slot TP cap in batchable_buf).
+        var keep_n: usize = 0;
+        var i: usize = 0;
+        while (i < ds_n) {
+            var j = i + 1;
+            while (j < ds_n and ds_buf[j].model == ds_buf[i].model) j += 1;
+            const xfm_opt = ds_buf[i].model.transformer;
+            const is_tp = if (xfm_opt) |xfm| dspark_group.isTensorParallel(xfm) else false;
+            const cap = if (xfm_opt) |xfm| dspark_group.maxSlotsFor(xfm) else dspark_group.MAX_SLOTS;
+            const run = ds_buf[i..j];
+            if (!is_tp and run.len > cap and batchable_n + run.len <= batchable_buf.len) {
+                for (run) |slot| {
+                    if (try guardSpentTick(sch, slot)) continue;
+                    batchable_buf[batchable_n] = slot;
+                    batchable_n += 1;
+                }
+            } else {
+                for (run) |slot| {
+                    ds_buf[keep_n] = slot;
+                    keep_n += 1;
+                }
+            }
+            i = j;
         }
+        ds_n = keep_n;
     }
     try dspark_group.runDsparkGroups(sch, ds_buf[0..ds_n]);
     {

@@ -18,6 +18,8 @@ const resident = @import("../../sdk/weights/resident.zig");
 const weights_load = @import("../../sdk/weights/load.zig");
 const embedding = @import("../../sdk/blocks/embedding.zig");
 const verify_qmm_nax = @import("../../sdk/blocks/linear/verify_qmm_nax.zig");
+const vhead_mod = @import("../../sdk/blocks/linear/vhead_bitplane.zig");
+const VheadBitplane = vhead_mod.VheadBitplane;
 const gather_qmv = @import("../../sdk/blocks/moe/gather_qmv.zig");
 const params = @import("../../sdk/quant/params.zig");
 const gguf_kernels = @import("../../sdk/quant/gguf/kernels.zig");
@@ -596,6 +598,8 @@ pub const Dsv41Model = struct {
     ablation: ?abl.Ablation = null,
     /// Calibration: the stream entering each layer of every prompt pass (`abl.StreamTap`), the plugin's; null = none.
     stream_tap: ?*abl.StreamTap = null,
+    /// Progressive bit-plane exact lm_head screen for solo greedy DSpark rounds on non-NAX GPUs.
+    vhead: ?VheadBitplane = null,
 
     fn dropAhead(self: *Dsv41Model) void {
         if (self.ahead) |a| a.finish();
@@ -605,6 +609,7 @@ pub const Dsv41Model = struct {
     pub fn deinit(self: *Dsv41Model) void {
         // scratch_x1.zig: the prompt's regions let go with the model.
         sx1.releaseAll();
+        if (self.vhead) |*vh| vh.deinit();
         if (self.dec_state) |*st| st.deinit();
         self.dropAhead();
         self.gpa.free(self.prompt);
@@ -2045,6 +2050,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     const worker = if (opts.pair) |p| p.worker else false;
     if (opts.pair) |p| if (p.worker and engramIn(cfg, p.lo, p.hi)) return error.DsvPairEngram;
     errdefer {
+        if (m.vhead) |*vh| vh.deinit();
         freeRegions(m);
         m.freeQuant();
         for (m.engrams) |*e| e.table.close();
@@ -2154,6 +2160,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         var ab: [64]u8 = undefined;
         log.info("deepseek_v41: exact DSpark verify (MLX_SERVE_DSV41_EXACT) on {s} (NAX {any}): solo={any}; copy verifies cut to {d} drafts\n", .{ device.gpuArchitecture(&ab) orelse "?", device.naxAvailable(), m.exact.solo, dkern.max_rows - 1 });
     }
+    if (n_stages > 0 and !exactServes(m)) initVhead(m, s);
     if (n_stages > 0) {
         if (m.draft_shard and m.head_part == null) return error.Dsv41DraftShardNeedsVocabHead;
         for (0..n_stages) |si| m.layers[n_layers + si] = try loadLayer(m, w, "mtp", si, null);
@@ -2668,7 +2675,7 @@ pub const State = struct {
         self.dropVerify();
     }
 
-    fn dropVerify(self: *State) void {
+    pub fn dropVerify(self: *State) void {
         const v = self.verify orelse return;
         for (v.pend_kv) |x| if (x.ctx != null) {
             _ = mlx.mlx_array_free(x);
@@ -4557,21 +4564,22 @@ fn routedRows(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x: A, idx: A,
             .{ .w = e.up.w, .s = e.up.s, .b = e.up.b, .bits = e.up.qp.bits, .gs = e.up.qp.group_size };
         const db: rows_fused.Bank = .{ .w = e.down.w, .s = e.down.s, .b = e.down.b, .bits = e.down.qp.bits, .gs = e.down.qp.group_size, .v_w = v_dn.w, .v_s = v_dn.s, .v_b = v_dn.b };
         const use_qmv = R <= 192 and R * 2 <= bank_e and rows_fused.qmvServes(gb.bits, gb.gs, inter, d, bank_e) and rows_fused.qmvServes(db.bits, db.gs, d, inter, bank_e);
-        const bm: c_int = if (use_qmv) rows_fused.QMV_BM else rows_fused.TILE_BM;
-        const tn: c_int = if (R >= 1536) 2 else 4;
+        const default_tn: c_int = if (R >= 256) 2 else 4;
+        const wide = rows_fused.selectWideTile(R, bank_e, d, inter, d, rows_fused.TILE_BM, default_tn);
+        const bm: c_int = if (use_qmv) rows_fused.QMV_BM else wide.bm;
         var tiles = try rows_fused.buildTiles(sc.s, eid, bank_e, bm);
         defer tiles.deinit();
         const wts_sorted = try sc.take(try sc.reshape(wts, &.{ci(R)}), order, 0);
         const act_opt = if (use_qmv)
             try rows_fused.qmvGateUp(sc.s, x2, gb, ub, xrow, tiles, .{ .joined = e.gu != null, .clamp_limit = m.cfg.dsv4_swiglu_limit, .wts = wts_sorted })
         else
-            try rows_fused.fusedGateUp(sc.s, x2, gb, ub, xrow, tiles, .{ .joined = e.gu != null, .clamp_limit = m.cfg.dsv4_swiglu_limit, .wts = wts_sorted, .wk = 4, .tn = tn });
+            try rows_fused.fusedGateUp(sc.s, x2, gb, ub, xrow, tiles, .{ .joined = e.gu != null, .clamp_limit = m.cfg.dsv4_swiglu_limit, .wts = wts_sorted, .wk = wide.wk, .wm = wide.wm, .wn = wide.wn, .tn = wide.tn });
         if (act_opt) |act_raw| {
             const act = try sc.keep(act_raw);
             const dn_opt = if (use_qmv)
                 try rows_fused.qmvDown(sc.s, act, db, tiles)
             else
-                try rows_fused.fusedDown(sc.s, act, db, tiles, 4, tn);
+                try rows_fused.fusedDownOpts(sc.s, act, db, tiles, .{ .wk = wide.wk, .wm = wide.wm, .wn = wide.wn, .tn = wide.tn });
             if (dn_opt) |dn_raw| {
                 const dn = try sc.keep(dn_raw);
                 if (!dsv41_rows_fused_logged) {
@@ -5322,7 +5330,7 @@ pub const ENGRAM_INS = [_][*:0]const u8{ "x", "kv", "qk", "cst" };
 /// compressor runs, so the global rows and index keys stay as they are (`rewind`).
 /// `encode`: no logits. A prompt chunk the same call continues with one that replays (`extendCold`): the encoder's
 /// layers and the decoder's global rows, without the decoder's replay, whose windows the next chunk never reads.
-pub const Want = enum { last, all, replay, encode };
+pub const Want = enum { last, all, replay, encode, hidden_all };
 
 /// One block over one span: the staggered hyper-connections around
 /// attention and the MoE. Returns the new stream; `pre` becomes the FFN's
@@ -6073,7 +6081,12 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         } else try parts.append(gpa, try hcCollapse(&sc, sp.xs[k], sp.pres[k]));
         h = try sc.concat(parts.items, 0);
     }
-    const logits = if (exact_head) try headRows(&sc, m, h) else try headLogits(&sc, m, h);
+    const logits = if (want == .hidden_all)
+        try sc.rms(h, m.norm, m.cfg.rms_norm_eps)
+    else if (exact_head)
+        try headRows(&sc, m, h)
+    else
+        try headLogits(&sc, m, h);
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);
     try ev.append(gpa, logits);
@@ -7802,7 +7815,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         }
     }
     for (0..m.n_layers) |li| {
-        try batchedLayer(m, gpa, states, &sp, li);
+        try batchedLayer(m, gpa, states, &sp, li, verify);
         if (li + 1 == m.n_layers) break;
         // As a solo decode step: hand each layer to the GPU as it is built.
         var ev: std.ArrayList(A) = .empty;
@@ -8632,7 +8645,9 @@ pub fn extendBatchedPrefill(
 }
 
 /// Layer `li` of `extendBatched`: the compiled stretches over every state's rows, attention per state.
-fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, sp: *const Spans, li: usize) !void {
+/// Wide ragged verify (`verify and sp.L > region_rows`) skips `mlx_compile` regions via an eager batched path so
+/// M5 NAX Macs avoid recompiling ~256 distinct ragged widths across 40 layers × 4 regions.
+fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, sp: *const Spans, li: usize, verify: bool) !void {
     const N = sp.xs.len;
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
@@ -8640,7 +8655,9 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
     defer gpa.free(parts);
     for (parts, 0..) |*p, k| p.* = try spanIn(&sc, m, gpa, sp, li, k);
     if (m.tp != null and try batchedFused(&sc, m, states, sp, li, parts)) return;
-    if (li >= m.regions.len or !batchCompiledAt(m, sp.L)) {
+    const eager_wide_verify = verify and sp.L > region_rows and m.tp == null and m.trace == null;
+    const use_regions = !eager_wide_verify and li < m.regions.len and batchCompiledAt(m, sp.L);
+    if (!use_regions and !eager_wide_verify) {
         // No compiled stretch at this width: each state's block alone.
         for (parts, states, 0..) |x, st, k| {
             var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k] };
@@ -8654,12 +8671,26 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
         return;
     }
     const x = try sc.concat(parts, 0);
-    var a: [4]A = undefined; // the attention's pre, post, comb; its input
-    try runRegion(&sc, m, li, .attn_in, &.{ x, try sc.concat(sp.pres, 0) }, &a);
-    // The projections read their weights once for every state's rows and rope each row at its own position; the
-    // state and the attention are each state's own.
-    var q: [3]A = undefined; // query heads, window rows, query latents
-    try runRegion(&sc, m, li, .q_rows, &.{a[3]}, &q);
+    const ly = &m.layers[li];
+    var a_sp: Split = undefined;
+    var a_h: A = undefined;
+    var q_proj: Proj = undefined;
+    if (use_regions) {
+        var a: [4]A = undefined; // the attention's pre, post, comb; its input
+        try runRegion(&sc, m, li, .attn_in, &.{ x, try sc.concat(sp.pres, 0) }, &a);
+        a_sp = .{ .pre = a[0], .post = a[1], .comb = a[2] };
+        a_h = a[3];
+        // The projections read their weights once for every state's rows and rope each row at its own position; the
+        // state and the attention are each state's own.
+        var q: [3]A = undefined; // query heads, window rows, query latents
+        try runRegion(&sc, m, li, .q_rows, &.{a_h}, &q);
+        q_proj = .{ .q = q[0], .kv = q[1], .qr = q[2] };
+    } else {
+        const pa = try hcPreNorm(&sc, m, x, try sc.concat(sp.pres, 0), &ly.hc_attn, ly.attn_norm);
+        a_sp = pa.sp;
+        a_h = pa.h;
+        q_proj = try qkvRows(&sc, m, ly, a_h);
+    }
     const pos_h = try gpa.alloc(i32, sp.L);
     defer gpa.free(pos_h);
     for (states, 0..) |st, k| {
@@ -8667,12 +8698,11 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
         for (pos_h[lo..hi], 0..) |*o, r| o.* = @intCast(st.n + r);
     }
     const pos = try sc.ints(pos_h, &.{ci(sp.L)});
-    const ly = &m.layers[li];
-    const pj_all = try ropeProj(&sc, m, ly, ropeFor(m, li).fwd, .{ .q = q[0], .kv = q[1], .qr = q[2] }, pos);
+    const pj_all = try ropeProj(&sc, m, ly, ropeFor(m, li).fwd, q_proj, pos);
     // The compressor's and the indexer's projections too, where the layer has them.
-    const comp_all = if (ly.comp) |*cw| try compProj(&sc, m, li, cw, a[3]) else none;
-    const iq_all = if (ly.idx) |*iw| try ropeQat(&sc, m, try sc.reshape(try iw.wq_b.apply(&sc, q[2]), &.{ ci(sp.L), ci(m.cfg.dsv4_index_n_heads), ci(m.cfg.dsv4_index_head_dim) }), m.rope_yarn.fwd, pos, 1.0, .fp4_ue8m0, .float32) else none;
-    const iw_all = if (ly.idx) |*iw| try iw.weights_proj.apply(&sc, a[3]) else none;
+    const comp_all = if (ly.comp) |*cw| try compProj(&sc, m, li, cw, a_h) else none;
+    const iq_all = if (ly.idx) |*iw| try ropeQat(&sc, m, try sc.reshape(try iw.wq_b.apply(&sc, q_proj.qr), &.{ ci(sp.L), ci(m.cfg.dsv4_index_n_heads), ci(m.cfg.dsv4_index_head_dim) }), m.rope_yarn.fwd, pos, 1.0, .fp4_ue8m0, .float32) else none;
+    const iw_all = if (ly.idx) |*iw| try iw.weights_proj.apply(&sc, a_h) else none;
     const heads = try gpa.alloc(A, N);
     defer gpa.free(heads);
     for (heads, states, 0..) |*o, st, k| {
@@ -8684,16 +8714,24 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
         if (iq_all.ctx != null) sh.idx_q = try ssc.slice(iq_all, 0, lo, hi);
         if (iw_all.ctx != null) sh.idx_w = try ssc.slice(iw_all, 0, lo, hi);
         const pj: Proj = .{ .q = try ssc.slice(pj_all.q, 0, lo, hi), .kv = try ssc.slice(pj_all.kv, 0, lo, hi), .qr = try ssc.slice(pj_all.qr, 0, lo, hi) };
-        o.* = try sc.keep(ssc.out(try attentionHeads(&ssc, m, st, li, try ssc.slice(a[3], 0, lo, hi), st.n, &sh, pj)));
+        o.* = try sc.keep(ssc.out(try attentionHeads(&ssc, m, st, li, try ssc.slice(a_h, 0, lo, hi), st.n, &sh, pj)));
         hold(&sp.topks[k], sh.topk);
         hold(&sp.cands[k], sh.cand);
     }
-    var ao: [1]A = undefined;
-    try runRegion(&sc, m, li, .attn_out, &.{try sc.concat(heads, 0)}, &ao);
     var o: [2]A = undefined; // the new stream, the FFN's mix
-    if (m.tp != null) {
-        o[0] = try tpFfn(&sc, m, li, x, try tpSum(&sc, m, ao[0]), &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1]);
-    } else o[0] = try ffnStretch(&sc, m, li, x, try abl.ablate(&sc, m, ao[0]), &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1]);
+    if (use_regions) {
+        var ao: [1]A = undefined;
+        try runRegion(&sc, m, li, .attn_out, &.{try sc.concat(heads, 0)}, &ao);
+        if (m.tp != null) {
+            o[0] = try tpFfn(&sc, m, li, x, try tpSum(&sc, m, ao[0]), &a_sp, &o[1]);
+        } else o[0] = try ffnStretch(&sc, m, li, x, try abl.ablate(&sc, m, ao[0]), &a_sp, &o[1]);
+    } else {
+        const ao = try abl.ablate(&sc, m, try attnOutRoped(&sc, m, ly, try sc.concat(heads, 0)));
+        const pf = try hcExpandPreNorm(&sc, m, x, ao, &a_sp, a_sp.pre, &ly.hc_ffn, ly.ffn_norm);
+        const y = try abl.ablate(&sc, m, try moe(&sc, m, li, pf.h, none));
+        o[0] = try hcExpand(&sc, pf.x1, y, &pf.sp);
+        o[1] = pf.sp.pre;
+    }
     for (0..N) |k| {
         const lo, const hi = sp.bounds(k);
         hold(&sp.xs[k], try sc.slice(o[0], 0, lo, hi));
@@ -9475,6 +9513,29 @@ pub fn dsparkRound(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, 
 
 /// `dsparkRound` over a given draft (a copied continuation).
 pub fn dsparkRoundWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, d: *const DsparkDraft, accepted_cap: usize) !DsparkRound {
+    const sup: ?A = if (m.suppress.ctx != null) m.suppress else null;
+    if (d.len <= VERIFY_MAX_DRAFTS and canExtendGreedyVhead(m, st, d.len + 1, sup)) {
+        const b = d.len;
+        try armVerify(st, m.n_layers);
+        var ids: [16]u32 = undefined;
+        ids[0] = t1;
+        @memcpy(ids[1 .. b + 1], d.ids[1 .. b + 1]);
+        var best_buf: [vhead_mod.MAX_ROWS]i32 = undefined;
+        const t0 = monoUs();
+        extendGreedyVhead(m, gpa, st, ids[0 .. b + 1], sup, best_buf[0 .. b + 1]) catch |e| {
+            st.dropVerify();
+            return e;
+        };
+        var pending: DsparkPending = .{ .vl_g = none, .b = b, .verify = ids, .verify_at = t0 };
+        defer pending.deinit();
+        var accepted: usize = 0;
+        while (accepted < b and @as(u32, @intCast(best_buf[accepted])) == d.ids[accepted + 1]) accepted += 1;
+        accepted = @min(accepted, accepted_cap);
+        var r = try dsparkFinish(m, gpa, st, &pending, accepted, @intCast(best_buf[accepted]));
+        r.phases.draft_ns = m.ds_draft_ns;
+        dsparkObserve(m, r.phases);
+        return r;
+    }
     var pending = try dsparkBeginWith(m, gpa, st, t1, d);
     defer pending.deinit();
     var am = mlx.mlx_array_new();
@@ -9483,7 +9544,7 @@ pub fn dsparkRoundWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u
     // and its bonus token take the same masked argmax, so no masked id is ever committed.
     var masked = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(masked);
-    const vl = if (exactServes(m) and m.exact.argmax and m.suppress.ctx != null) blk: {
+    const vl = if ((!exactServes(m) or m.exact.argmax) and m.suppress.ctx != null) blk: {
         const neg_inf = mlx.mlx_array_new_float(-std.math.inf(f32));
         defer _ = mlx.mlx_array_free(neg_inf);
         try mlx.check(mlx.mlx_where(&masked, m.suppress, neg_inf, pending.vl_g, m.s));
@@ -9502,6 +9563,125 @@ pub fn dsparkRoundWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u
     r.phases.draft_ns = m.ds_draft_ns;
     dsparkObserve(m, r.phases);
     return r;
+}
+
+/// Build the progressive bit-plane exact lm_head screen for solo greedy DSpark rounds on non-NAX GPUs.
+fn initVhead(m: *Dsv41Model, s: mlx.mlx_stream) void {
+    if (device.naxAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or mlx.cudaAvailable() or !mlx.streamIsGpu(s)) return;
+    if (m.act != .bfloat16 or m.head.w.ctx == null or m.head.ext != null) return;
+    if (m.tp != null or m.pair != null or m.streamed_experts) return;
+    if (m.vocab < vhead_mod.MIN_VOCAB or m.cfg.hidden_size == 0 or m.cfg.hidden_size % 64 != 0) return;
+
+    const v_u32: u32 = @intCast(m.vocab);
+    const h_u32: u32 = @intCast(m.cfg.hidden_size);
+    const v_c: c_int = @intCast(m.vocab);
+    const h_c: c_int = @intCast(m.cfg.hidden_size);
+    const had_error = mlx.errorPending();
+    const built = if (m.head.s.ctx == null) blk: {
+        const sh = mlx.getShape(m.head.w);
+        if (sh.len != 2 or sh[0] != v_c or sh[1] != h_c) return;
+        if (mlx.mlx_array_dtype(m.head.w) != .bfloat16) return;
+        break :blk VheadBitplane.build(s, m.head.w, .{}, .{}, .dense_16, 4, v_u32, v_u32, h_u32, true, 1.0, 0.0);
+    } else blk: {
+        if (m.head.b.ctx == null or m.head.qp.mode != .affine or m.head.qp.bits != 8 or m.head.qp.group_size != 64) return;
+        if (mlx.mlx_array_dtype(m.head.w) != .uint32) return;
+        if (mlx.mlx_array_dtype(m.head.s) != .bfloat16 or mlx.mlx_array_dtype(m.head.b) != .bfloat16) return;
+        const wsh = mlx.getShape(m.head.w);
+        const ssh = mlx.getShape(m.head.s);
+        const bsh = mlx.getShape(m.head.b);
+        if (wsh.len != 2 or wsh[0] != v_c or @as(usize, @intCast(wsh[1])) * 32 != m.cfg.hidden_size * 8) return;
+        if (ssh.len != 2 or ssh[0] != v_c or @as(usize, @intCast(ssh[1])) * 64 != m.cfg.hidden_size) return;
+        if (bsh.len != 2 or bsh[0] != v_c or @as(usize, @intCast(bsh[1])) * 64 != m.cfg.hidden_size) return;
+        break :blk VheadBitplane.build(s, m.head.w, m.head.s, m.head.b, .affine_8, 4, v_u32, v_u32, h_u32, true, 1.0, 0.0);
+    };
+    m.vhead = built catch |e| {
+        mlx.dropLatchedErrorUnless(had_error);
+        log.warn("deepseek_v41: vhead bitplane init skipped ({s})\n", .{@errorName(e)});
+        return;
+    };
+}
+
+/// Pre-mutation eligibility check for solo greedy `extendGreedyVhead`.
+pub fn canExtendGreedyVhead(m: *const Dsv41Model, st: *const State, r: usize, suppress_mask: ?A) bool {
+    if (!mlx.streamIsGpu(m.s) or m.vhead == null) return false;
+    if (r == 0 or r > vhead_mod.MAX_ROWS) return false;
+    if (m.act != .bfloat16 or exactServes(m) or m.trace != null or st.ablation != null) return false;
+    if (m.tp != null or m.pair != null or m.streamed != null or st.decoder_stale) return false;
+    if (suppress_mask) |sm| if (sm.ctx != null) {
+        if (mlx.mlx_array_dtype(sm) != .bool_) return false;
+        const sh = mlx.getShape(sm);
+        if (sh.len != 1 or sh[0] != @as(c_int, @intCast(m.vocab))) return false;
+    };
+    return true;
+}
+
+/// Exact fallback argmax via `m.head.apply` for all rows (`ovf_mask == null`) or only rows with `ovf_mask.?[r] != 0`.
+fn vheadExactArgmaxRows(m: *const Dsv41Model, gpa: std.mem.Allocator, norm_h: A, suppress_mask: ?A, ovf_mask: ?[]const u32, out_ids: []i32) !void {
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const has_sup = if (suppress_mask) |sm| sm.ctx != null else false;
+    if (ovf_mask) |ovf| {
+        for (ovf, 0..) |flag, r| {
+            if (flag == 0) continue;
+            const row = try sc.slice(norm_h, 0, r, r + 1);
+            var logits = try sc.astype(try m.head.apply(&sc, row), .float32);
+            if (has_sup) {
+                var masked = mlx.mlx_array_new();
+                logits = try sc.res(mlx.mlx_where(&masked, suppress_mask.?, try sc.f(-std.math.inf(f32)), logits, m.s), &masked);
+            }
+            var am = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(am);
+            try mlx.check(mlx.mlx_argmax_axis(&am, logits, -1, false, m.s));
+            var am32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(am32);
+            try mlx.check(mlx.mlx_astype(&am32, am, .int32, m.s));
+            try mlx.check(mlx.mlx_array_eval(am32));
+            const best = mlx.mlx_array_data_int32(am32) orelse return error.NoData;
+            out_ids[r] = best[0];
+        }
+        return;
+    }
+    var logits = try sc.astype(try m.head.apply(&sc, norm_h), .float32);
+    if (has_sup) {
+        var masked = mlx.mlx_array_new();
+        logits = try sc.res(mlx.mlx_where(&masked, suppress_mask.?, try sc.f(-std.math.inf(f32)), logits, m.s), &masked);
+    }
+    var am = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(am);
+    try mlx.check(mlx.mlx_argmax_axis(&am, logits, -1, false, m.s));
+    var am32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(am32);
+    try mlx.check(mlx.mlx_astype(&am32, am, .int32, m.s));
+    try mlx.check(mlx.mlx_array_eval(am32));
+    const best = mlx.mlx_array_data_int32(am32) orelse return error.NoData;
+    @memcpy(out_ids, best[0..out_ids.len]);
+}
+
+/// Solo greedy verify extend using `VheadBitplane` over `Want.hidden_all`, preserving all trunk + DSpark state and
+/// unconditionally falling back to exact `m.head.apply` for any overflowing row (or if `argmaxLazy` returns null).
+pub fn extendGreedyVhead(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, tokens: []const u32, suppress_mask: ?A, out_ids: []i32) !void {
+    const r = tokens.len;
+    std.debug.assert(out_ids.len >= r);
+    const norm_h = try extend(m, gpa, st, tokens, .hidden_all);
+    defer _ = mlx.mlx_array_free(norm_h);
+    if (try m.vhead.?.argmaxLazy(norm_h, suppress_mask, m.s)) |vr_val| {
+        var vr = vr_val;
+        defer vr.deinit();
+        const ev = mlx.mlx_vector_array_new_data(&[_]A{ vr.ids, vr.overflow }, 2);
+        defer _ = mlx.mlx_vector_array_free(ev);
+        try mlx.check(mlx.mlx_eval(ev));
+        const ids_p = mlx.mlx_array_data_int32(vr.ids) orelse return error.NoData;
+        const ovf_p = mlx.mlx_array_data_uint32(vr.overflow) orelse return error.NoData;
+        @memcpy(out_ids[0..r], ids_p[0..r]);
+        var any_ovf = false;
+        for (ovf_p[0..r]) |f| if (f != 0) {
+            any_ovf = true;
+            break;
+        };
+        if (any_ovf) try vheadExactArgmaxRows(m, gpa, norm_h, suppress_mask, ovf_p[0..r], out_ids[0..r]);
+        return;
+    }
+    try vheadExactArgmaxRows(m, gpa, norm_h, suppress_mask, null, out_ids[0..r]);
 }
 
 // ── tests ────────────────────────────────────────────────────────────────
@@ -12954,4 +13134,86 @@ test "dsv41 draft_head: quantizeLinKeep builds 4-bit g64 head without mutating t
         ref2 += b * b;
     }
     try testing.expect(@sqrt(err2 / @max(ref2, 1e-12)) < 0.15);
+}
+
+test "dsv41 vhead: progressive bitplane argmax matches m.head.apply for dense BF16 and affine 8-bit g64 with suppress and overflow fallback" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or mlx.cudaAvailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const s = mlx.gpuStream();
+    const V: usize = 65536;
+    const H: usize = 512;
+
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 4102));
+
+    var w_dense = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w_dense);
+    try mlx.check(mlx.mlx_random_normal(&w_dense, &[_]c_int{ @intCast(V), @intCast(H) }, 2, .bfloat16, 0, 0.04, key, s));
+    try mlx.check(mlx.mlx_array_eval(w_dense));
+
+    var sup_host = try gpa.alloc(bool, V);
+    defer gpa.free(sup_host);
+    @memset(sup_host, false);
+    // Suppress a few thousand rows including low IDs to verify suppress mask parity.
+    for (0..64) |i| sup_host[i * 97] = true;
+    const sup = mlx.mlx_array_new_data(sup_host.ptr, &[_]c_int{@intCast(V)}, 1, .bool_);
+    defer _ = mlx.mlx_array_free(sup);
+
+    // Test both dense BF16 and affine 8-bit/gs64 heads across R in {1, 4, 6}.
+    inline for (.{ false, true }) |is_q8| {
+        var m: Dsv41Model = undefined;
+        m.gpa = gpa;
+        m.s = s;
+        m.act = .bfloat16;
+        m.vocab = V;
+        m.cfg.hidden_size = H;
+        m.owned = .empty;
+        m.vhead = null;
+        m.tp = null;
+        m.pair = null;
+        m.streamed_experts = false;
+        defer {
+            if (m.vhead) |*vh| vh.deinit();
+            for (m.owned.items) |a| _ = mlx.mlx_array_free(a);
+            m.owned.deinit(gpa);
+        }
+        const dense_lin: Lin = .{ .w = w_dense };
+        m.head = if (is_q8) try quantizeLinKeep(&m, dense_lin, 8, 64) else dense_lin;
+        m.vhead = if (is_q8)
+            try VheadBitplane.build(s, m.head.w, m.head.s, m.head.b, .affine_8, 4, V, V, H, true, 1.0, 0.0)
+        else
+            try VheadBitplane.build(s, m.head.w, .{}, .{}, .dense_16, 4, V, V, H, true, 1.0, 0.0);
+
+        for ([_]usize{ 1, 4, 6 }) |R| {
+            var k_r = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(k_r);
+            try mlx.check(mlx.mlx_random_key(&k_r, 9000 + @as(u64, @intCast(R)) + (if (is_q8) @as(u64, 100) else 0)));
+            var nh = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(nh);
+            try mlx.check(mlx.mlx_random_normal(&nh, &[_]c_int{ @intCast(R), @intCast(H) }, 2, .bfloat16, 0, 1.0, k_r, s));
+            try mlx.check(mlx.mlx_array_eval(nh));
+
+            var ref_ids: [8]i32 = undefined;
+            try vheadExactArgmaxRows(&m, gpa, nh, sup, null, ref_ids[0..R]);
+
+            var vr = (try m.vhead.?.argmaxLazy(nh, sup, s)).?;
+            defer vr.deinit();
+            const ev = mlx.mlx_vector_array_new_data(&[_]A{ vr.ids, vr.overflow }, 2);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_eval(ev));
+            const got_p = mlx.mlx_array_data_int32(vr.ids).?;
+            const ovf_p = mlx.mlx_array_data_uint32(vr.overflow).?;
+            var got_ids: [8]i32 = undefined;
+            @memcpy(got_ids[0..R], got_p[0..R]);
+            try vheadExactArgmaxRows(&m, gpa, nh, sup, ovf_p[0..R], got_ids[0..R]);
+            try testing.expectEqualSlices(i32, ref_ids[0..R], got_ids[0..R]);
+
+            // Force overflow on row 0 and verify exact fallback recovers the identical ID.
+            var forced_ovf = [_]u32{ 1, 0, 0, 0, 0, 0, 0, 0 };
+            got_ids[0] = -1;
+            try vheadExactArgmaxRows(&m, gpa, nh, sup, forced_ovf[0..R], got_ids[0..R]);
+            try testing.expectEqual(ref_ids[0], got_ids[0]);
+        }
+    }
 }

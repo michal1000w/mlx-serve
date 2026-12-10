@@ -565,8 +565,8 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
 pub fn moduleRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
     if (intree.dsv41(self.xfm)) |mdl| {
         try plugin_settle.activate(self.xfm, &self.ctx);
-        // An exact greedy accept masks what the serial sampler masks.
-        mdl.suppress = self.xfm.suppress_mask orelse .{ .ctx = null };
+        // Greedy accept masks the same reserved + CJK ids the serial sampler masks.
+        mdl.suppress = self.sampling.suppress_mask orelse .{ .ctx = null };
         if (try self.dsparkCopyStep(allocator, mdl)) |res| return res;
         return self.dsparkPolicyStep(allocator, mdl);
     }

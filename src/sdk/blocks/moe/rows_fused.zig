@@ -19,7 +19,37 @@ pub const QMV_DN_SOURCE = kernelSource("kernels/moe/rows_qmv_dn.metal");
 
 pub const MAX_EXPERTS: usize = 2048;
 pub const TILE_BM: c_int = 16;
+pub const WIDE_BM: c_int = 32;
 pub const QMV_BM: c_int = 4;
+
+pub const WidePlan = struct {
+    bm: c_int,
+    wk: c_int = 4,
+    wm: c_int = 1,
+    wn: c_int = 1,
+    tn: c_int = 4,
+};
+
+/// Select wide `BM = 32` (`WK=1, WM=2, WN=2, TN=2`, `BN=32`) for dense MoE workloads where M3 Ultra microbenchmarks
+/// show barrier removal + intra-core L1 sharing beats `BM = 16 WK = 4` (`avg >= 24` for `n_gu <= 1024`, `avg >= 32`
+/// for wider intermediates, requiring `k >= 512` and `n_gu >= 512` so both GU and Down have >= 4 BK=128 steps).
+pub fn selectWideTile(
+    total_routes: usize,
+    num_experts: usize,
+    k: usize,
+    n_gu: usize,
+    n_dn: usize,
+    default_bm: c_int,
+    default_tn: c_int,
+) WidePlan {
+    if (num_experts > 0 and k >= 512 and n_gu >= 512 and n_dn >= 32 and n_gu % 32 == 0 and n_dn % 32 == 0) {
+        const min_avg: usize = if (n_gu <= 1024) 24 else 32;
+        if (total_routes / num_experts >= min_avg) {
+            return .{ .bm = WIDE_BM, .wk = 1, .wm = 2, .wn = 2, .tn = 2 };
+        }
+    }
+    return .{ .bm = default_bm, .wk = 4, .wm = 1, .wn = 1, .tn = default_tn };
+}
 
 var tiles_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gu_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -996,6 +1026,7 @@ test "rowsFused WK=1 WM/WN configs (BM=16, BM=32) match WK=4 reference" {
     const Cfgs = [_]struct { bm: c_int, wm: c_int, wn: c_int, tn: c_int }{
         .{ .bm = 16, .wm = 2, .wn = 2, .tn = 2 },
         .{ .bm = 16, .wm = 2, .wn = 1, .tn = 4 },
+        .{ .bm = 32, .wm = 2, .wn = 2, .tn = 2 },
         .{ .bm = 32, .wm = 4, .wn = 1, .tn = 4 },
         .{ .bm = 8, .wm = 1, .wn = 2, .tn = 2 },
     };
@@ -1025,4 +1056,29 @@ test "rowsFused WK=1 WM/WN configs (BM=16, BM=32) match WK=4 reference" {
         }
         try testing.expect(derr <= 0.02 * dpeak);
     }
+}
+
+test "rows_fused: selectWideTile picks BM=32 WK=1 WM=2 WN=2 TN=2 only at dense calibrated thresholds" {
+    // Qwen4 (E=256, K=2048, I=512): avg < 24 stays on default, avg >= 24 promotes to BM=32 w22 t2.
+    const q4_lo = selectWideTile(256 * 16, 256, 2048, 512, 2048, 16, 4);
+    try testing.expectEqual(@as(c_int, 16), q4_lo.bm);
+    try testing.expectEqual(@as(c_int, 4), q4_lo.wk);
+    const q4_hi = selectWideTile(256 * 24, 256, 2048, 512, 2048, 16, 4);
+    try testing.expectEqual(WIDE_BM, q4_hi.bm);
+    try testing.expectEqual(@as(c_int, 1), q4_hi.wk);
+    try testing.expectEqual(@as(c_int, 2), q4_hi.wm);
+    try testing.expectEqual(@as(c_int, 2), q4_hi.wn);
+    try testing.expectEqual(@as(c_int, 2), q4_hi.tn);
+
+    // Wide intermediate (Muse-Spark E=256, K=4096, I=4096): avg=24 stays default (tn=2), avg=32 promotes.
+    const ms_24 = selectWideTile(256 * 24, 256, 4096, 4096, 4096, 16, 2);
+    try testing.expectEqual(@as(c_int, 16), ms_24.bm);
+    try testing.expectEqual(@as(c_int, 2), ms_24.tn);
+    const ms_32 = selectWideTile(256 * 32, 256, 4096, 4096, 4096, 16, 2);
+    try testing.expectEqual(WIDE_BM, ms_32.bm);
+    try testing.expectEqual(@as(c_int, 2), ms_32.tn);
+
+    // Narrow n_gu < 512 stays on default so fusedDown keeps >= 4 BK=128 steps under WK=1.
+    const small_n = selectWideTile(64 * 64, 64, 2048, 256, 2048, 16, 4);
+    try testing.expectEqual(@as(c_int, 16), small_n.bm);
 }

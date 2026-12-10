@@ -716,11 +716,16 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
                     rows_fused.qmvServes(gate_qp.bits, gate_qp.group_size, inter_dim, hidden_dim, bank_e) and
                     rows_fused.qmvServes(down_qp.bits, down_qp.group_size, hidden_dim, inter_dim, bank_e);
                 const plan = selectRowsFusedPlan(@intCast(total_inds), bank_e, qmv_ok);
-                const tile_bm: c_int = switch (plan) {
+                const base_bm: c_int = switch (plan) {
                     .qmv4 => rows_fused.QMV_BM,
                     .mma8 => 8,
                     .mma16 => rows_fused.TILE_BM,
                 };
+                const wide = if (plan == .qmv4)
+                    rows_fused.WidePlan{ .bm = rows_fused.QMV_BM }
+                else
+                    rows_fused.selectWideTile(@intCast(total_inds), bank_e, hidden_dim, inter_dim, hidden_dim, base_bm, 4);
+                const tile_bm: c_int = wide.bm;
                 var row_map = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(row_map);
                 try mlx.check(mlx.mlx_astype(&row_map, lhs_idx, .uint32, self.s));
@@ -765,7 +770,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
                 const act_f_opt = if (plan == .qmv4)
                     try rows_fused.qmvGateUp(self.s, x_flat, gb, ub, row_map, tiles, .{ .clamp_limit = clamp_lim })
                 else
-                    try rows_fused.fusedGateUp(self.s, x_flat, gb, ub, row_map, tiles, .{ .clamp_limit = clamp_lim, .wk = 4, .tn = 4 });
+                    try rows_fused.fusedGateUp(self.s, x_flat, gb, ub, row_map, tiles, .{ .clamp_limit = clamp_lim, .wk = wide.wk, .wm = wide.wm, .wn = wide.wn, .tn = wide.tn });
                 if (act_f_opt) |act_f| {
                     defer _ = mlx.mlx_array_free(act_f);
                     const dn_f_opt = if (plan == .qmv4)
@@ -1642,6 +1647,9 @@ pub fn selectRowsFusedPlan(routes: usize, experts: usize, qmv_ok: bool) RowsFuse
 /// (e.g. Qwen3.8 I=640 = 5*128, where 3/4 SGs stall on the last pass) and routes are dense enough
 /// to keep the GPU busy, split across M (WK=1, WM=2, zero Ps/barrier) instead of K.
 pub fn selectRowsFusedDownOpts(tile_bm: c_int, inter_dim: usize, routes: usize, experts: usize) rows_fused.DnOpts {
+    if (tile_bm == rows_fused.WIDE_BM) {
+        return .{ .wk = 1, .wm = 2, .wn = 2, .tn = 2 };
+    }
     if (tile_bm == 16 and inter_dim % 512 != 0 and routes >= experts * 2) {
         return .{ .wk = 1, .wm = 2, .wn = 1, .tn = 4 };
     }
@@ -1665,4 +1673,10 @@ test "selectRowsFusedPlan: density-aware BM=4 / BM=8 / BM=16 and Down WK=1 selec
     try testing.expectEqual(@as(c_int, 1), selectRowsFusedDownOpts(16, 640, 1280, 512).wk);
     try testing.expectEqual(@as(c_int, 2), selectRowsFusedDownOpts(16, 640, 5120, 512).wm);
     try testing.expectEqual(@as(c_int, 4), selectRowsFusedDownOpts(16, 1024, 5120, 512).wk);
+    // Wide BM=32 tile keeps wm=2, wn=2, tn=2 so max_tm stays 2 (never silently falls back via max_tm=4).
+    const w32 = selectRowsFusedDownOpts(rows_fused.WIDE_BM, 512, 256 * 24, 256);
+    try testing.expectEqual(@as(c_int, 1), w32.wk);
+    try testing.expectEqual(@as(c_int, 2), w32.wm);
+    try testing.expectEqual(@as(c_int, 2), w32.wn);
+    try testing.expectEqual(@as(c_int, 2), w32.tn);
 }

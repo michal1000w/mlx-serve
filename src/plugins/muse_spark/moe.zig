@@ -146,12 +146,17 @@ fn runExperts(m: *const LayerMoe, g: *Graph, moe_in: Array, inds: Array, weights
     {
         const packed_routes = try packRoutes(g, inds, n_toks, top_k, num_e);
         const use_qmv = plan == .qmv4;
-        const bm: c_int = switch (plan) {
+        const base_bm: c_int = switch (plan) {
             .qmv4 => rows_fused.QMV_BM,
             .mma8 => 8,
             .direct, .mma16 => rows_fused.TILE_BM,
         };
-        var tiles = try rows_fused.buildTiles(s, packed_routes.eid, num_e, bm);
+        // 3-bit 4096x4096 latent MoE avoids register spill with tn=2 and promotes to BM=32 at avg>=32.
+        const wide = if (use_qmv)
+            rows_fused.WidePlan{ .bm = rows_fused.QMV_BM }
+        else
+            rows_fused.selectWideTile(@intCast(n_toks * top_k), num_e, @intCast(k_dim), @intCast(n_dim), @intCast(k_dim), base_bm, 2);
+        var tiles = try rows_fused.buildTiles(s, packed_routes.eid, num_e, wide.bm);
         defer tiles.deinit();
 
         const g_bank: rows_fused.Bank = .{
@@ -188,13 +193,13 @@ fn runExperts(m: *const LayerMoe, g: *Graph, moe_in: Array, inds: Array, weights
         const act_opt = if (use_qmv)
             try rows_fused.qmvGateUp(s, moe_in, g_bank, u_bank, packed_routes.xrow, tiles, .{})
         else
-            try rows_fused.fusedGateUp(s, moe_in, g_bank, u_bank, packed_routes.xrow, tiles, .{});
+            try rows_fused.fusedGateUp(s, moe_in, g_bank, u_bank, packed_routes.xrow, tiles, .{ .wk = wide.wk, .wm = wide.wm, .wn = wide.wn, .tn = wide.tn });
         if (act_opt) |act_raw| {
             const act = try g.adopt(act_raw);
             const dn_opt = if (use_qmv)
                 try rows_fused.qmvDown(s, act, d_bank, tiles)
             else
-                try rows_fused.fusedDownOpts(s, act, d_bank, tiles, .{});
+                try rows_fused.fusedDownOpts(s, act, d_bank, tiles, .{ .wk = wide.wk, .wm = wide.wm, .wn = wide.wn, .tn = wide.tn });
             if (dn_opt) |dn_raw| {
                 const dn_sorted = try g.adopt(dn_raw);
                 if (try kernels.postExpertNormCombine(s, dn_sorted, weights, m.post_expert_norm, packed_routes.inverse, n_toks, top_k, k_dim, m.post_norm_eps)) |comb| {

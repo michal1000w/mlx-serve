@@ -906,8 +906,9 @@ fn rowsFusedDown(w: *const Moe.Weights, g: *Graph, x_flat: Array, lhs: Array, ga
     const use_qmv = gate.qp.bits <= 3 and down.qp.bits <= 3 and routes <= 192 and routes * 2 <= bank_e and rows_fused.qmvServes(gate.qp.bits, gate.qp.group_size, inter, D, bank_e) and rows_fused.qmvServes(down.qp.bits, down.qp.group_size, D, inter, bank_e);
     // Below 8 rows (or below 32 without QMV), most experts hold <= 1 route so fewRowsDown avoids tile-builder overhead.
     if (x_rows < (if (use_qmv) @as(usize, 8) else @as(usize, 32))) return null;
-    const bm: c_int = if (use_qmv) rows_fused.QMV_BM else rows_fused.TILE_BM;
-    const tn: c_int = if (routes >= 2048) 2 else 4;
+    const default_tn: c_int = if ((inter >= 1024 and routes >= 256) or routes >= 2048) 2 else 4;
+    const wide = rows_fused.selectWideTile(routes, bank_e, D, inter, D, rows_fused.TILE_BM, default_tn);
+    const bm: c_int = if (use_qmv) rows_fused.QMV_BM else wide.bm;
     const row = try g.astype(lhs, .uint32);
     const eid = try g.astype(idx, .uint32);
     var tiles = try rows_fused.buildTiles(g.s, eid, bank_e, bm);
@@ -918,11 +919,11 @@ fn rowsFusedDown(w: *const Moe.Weights, g: *Graph, x_flat: Array, lhs: Array, ga
     const act = try g.adopt((if (use_qmv)
         try rows_fused.qmvGateUp(g.s, x_flat, gb, ub, row, tiles, .{ .clamp_limit = w.clamp_limit })
     else
-        try rows_fused.fusedGateUp(g.s, x_flat, gb, ub, row, tiles, .{ .clamp_limit = w.clamp_limit, .wk = 4, .tn = tn })) orelse return null);
+        try rows_fused.fusedGateUp(g.s, x_flat, gb, ub, row, tiles, .{ .clamp_limit = w.clamp_limit, .wk = wide.wk, .wm = wide.wm, .wn = wide.wn, .tn = wide.tn })) orelse return null);
     const y = try g.adopt((if (use_qmv)
         try rows_fused.qmvDown(g.s, act, db, tiles)
     else
-        try rows_fused.fusedDown(g.s, act, db, tiles, 4, tn)) orelse return null);
+        try rows_fused.fusedDownOpts(g.s, act, db, tiles, .{ .wk = wide.wk, .wm = wide.wm, .wn = wide.wn, .tn = wide.tn })) orelse return null);
     if (!rows_fused_logged) {
         rows_fused_logged = true;
         log.info("[moe] fused {s} sorted gather engaged (routes={d})\n", .{ if (use_qmv) "qmv" else "qmv-mma", ops.shape(idx)[0] });

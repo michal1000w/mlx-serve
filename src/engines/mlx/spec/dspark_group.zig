@@ -29,11 +29,24 @@ const specDecodeUnsupported = @import("verify.zig").specDecodeUnsupported;
 const SamplingParams = @import("../sampling/params.zig").SamplingParams;
 const sampleRows = @import("../sampling/lazy.zig").sampleRows;
 
-/// Slots one group round carries: up to 32 concurrent agents benefit from DSpark group drafting;
-/// larger crowds (`> 32`) are already GPU-saturated and route to compiled plain batched decode (`splitCrowds`).
-pub const MAX_SLOTS: usize = 32;
+/// Slots one group round carries: up to 64 concurrent agents benefit from ragged DSpark group drafting;
+/// larger crowds (`> 64`) route to compiled plain batched decode (`splitCrowds`), and TP caps at `region_rows`.
+pub const MAX_SLOTS: usize = 64;
 /// Maximum total verify rows (`sum(1 + drafts[k])`) in one DSpark group round.
-pub const MAX_VERIFY_ROWS: usize = 192;
+pub const MAX_VERIFY_ROWS: usize = 256;
+
+/// Effective DSpark group slot cap for `xfm`: tensor-parallel models cap at `region_rows` (16), single-host at `MAX_SLOTS`.
+pub fn maxSlotsFor(xfm: *const Transformer) usize {
+    const m = intree.dsv41(xfm) orelse return MAX_SLOTS;
+    return if (m.tp != null) dsv41_mod.region_rows else MAX_SLOTS;
+}
+
+/// Whether `xfm` is a tensor-parallel DeepSeek-V4.1 model (whose batched decode also caps at `region_rows`, so crowds
+/// wider than `region_rows` must stay in `runDsparkGroups` to chunk cleanly instead of joining `batchable_buf`).
+pub fn isTensorParallel(xfm: *const Transformer) bool {
+    const m = intree.dsv41(xfm) orelse return false;
+    return m.tp != null;
+}
 
 /// Whether `xfm` runs DSpark group rounds: a DeepSeek-V4.1 module with its stages that batches its states (resident,
 /// unpaired). Its DSpark slots keep drafting beside company instead of yielding to the plain batch.
@@ -71,9 +84,10 @@ pub fn runDsparkGroups(sch: *Scheduler, slots: []*Slot) !void {
     while (start < slots.len) {
         var end = start + 1;
         while (end < slots.len and slots[end].model == slots[start].model) end += 1;
+        const cap = if (slots[start].model.transformer) |xfm| maxSlotsFor(xfm) else MAX_SLOTS;
         var g0 = start;
         while (g0 < end) {
-            const sub = slots[g0..@min(end, g0 + MAX_SLOTS)];
+            const sub = slots[g0..@min(end, g0 + cap)];
             if (sub.len == 1) try runSingleDecodeTick(sch, sub[0]) else try runGroupTick(sch, sub);
             g0 += sub.len;
         }
@@ -119,9 +133,10 @@ fn runGroupTickInner(sch: *Scheduler, group: []*Slot) !void {
     }
     if (n == 0) return;
     if (n == 1) return runSingleDecodeTick(sch, live[0]);
-    var results: [MAX_SLOTS]DrafterStepResult = undefined;
-    try modules.call("dspark_group_round", .{ gens[0..n], allocs[0..n], results[0..n] });
-    for (live[0..n], gens[0..n], results[0..n]) |slot, gen, r| {
+    const results = try sch.allocator.alloc(DrafterStepResult, n);
+    defer sch.allocator.free(results);
+    try modules.call("dspark_group_round", .{ gens[0..n], allocs[0..n], results });
+    for (live[0..n], gens[0..n], results) |slot, gen, r| {
         defer slot.allocator.free(r.tokens);
         publishSpeculativeBlock(sch, slot, gen, r.tokens);
     }
@@ -162,7 +177,8 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
 
     // Drafts: the context's continuation where it holds one, else the stages for every slot that drafts, in one pass.
     var kinds: [MAX_SLOTS]Kind = undefined;
-    var drafts: [MAX_SLOTS]dsv41_mod.DsparkDraft = undefined;
+    const drafts = try gpa.alloc(dsv41_mod.DsparkDraft, n);
+    defer gpa.free(drafts);
     var caps: [MAX_SLOTS]u32 = undefined;
     var suffix: [MAX_SLOTS]u32 = @splat(0);
     var made: usize = 0;
@@ -205,9 +221,10 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             sids[i] = ids[k];
             t1s[i] = gens[k].next_token_id;
         }
-        var blocks: [MAX_SLOTS]dsv41_mod.DsparkDraft = undefined;
-        try dsv41_mod.dsparkDraftBatched(mdl, gpa, sts[0..n_stage], sids[0..n_stage], t1s[0..n_stage], false, blocks[0..n_stage]);
-        for (staged[0..n_stage], blocks[0..n_stage]) |k, b| {
+        const blocks = try gpa.alloc(dsv41_mod.DsparkDraft, n_stage);
+        defer gpa.free(blocks);
+        try dsv41_mod.dsparkDraftBatched(mdl, gpa, sts[0..n_stage], sids[0..n_stage], t1s[0..n_stage], false, blocks);
+        for (staged[0..n_stage], blocks) |k, b| {
             drafts[k].deinit(gpa);
             drafts[k] = b;
         }
@@ -216,7 +233,8 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     // The rows the group buys: each slot's drafts priced by the model-wide calibrated acceptance (shared across all
     // slots in the group so new requests do not start uncalibrated), never past its token budget.
     const cold_calib = xfm.dspark_group_obs < 16;
-    var probs: [MAX_SLOTS][dflash_policy.MAX_DRAFTS]f32 = undefined;
+    const probs = try gpa.alloc([dflash_policy.MAX_DRAFTS]f32, n);
+    defer gpa.free(probs);
     var p: [MAX_SLOTS][]const f32 = undefined;
     for (gens, drafts[0..n], kinds[0..n], 0..) |gen, d, kind, k| {
         const avail = @min(d.len, caps[k], dflash_policy.MAX_DRAFTS);
@@ -244,11 +262,16 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         rows += b + 1;
     }
 
+    const draw_params = try gpa.alloc(SamplingParams, n);
+    defer gpa.free(draw_params);
+
     // One verify: a round that verifies no draft is the group's plain step, with nothing to roll back.
     const verify_watch = io_util.Stopwatch.init(gens[0].timer.io);
     const drafted = rows > n;
     const logits = try dsv41_mod.extendBatched(mdl, gpa, states[0..n], ids[0..n], chunks[0..n], drafted);
     defer _ = mlx.mlx_array_free(logits);
+    var verify_open = drafted;
+    errdefer if (verify_open) for (states[0..n]) |st| st.dropVerify();
     // Each slot's accept on its own rows. A slot's `t1` alone draws its next token with the others' in one batch, as the
     // plain batched tick does.
     var greedy = false;
@@ -258,7 +281,6 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     var accepted: [MAX_SLOTS]u32 = @splat(0);
     var next: [MAX_SLOTS]u32 = undefined;
     var draw_rows: [MAX_SLOTS]mlx.mlx_array = undefined;
-    var draw_params: [MAX_SLOTS]SamplingParams = undefined;
     var draw_slot: [MAX_SLOTS]usize = undefined;
     var n_draw: usize = 0;
     defer for (draw_rows[0..n_draw]) |r| {
@@ -305,6 +327,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     if (drafted) {
         var keep_ns: [MAX_SLOTS]usize = undefined;
         for (0..n) |k| keep_ns[k] = accepted[k] + 1;
+        verify_open = false;
         try dsv41_mod.finishVerifyBatched(mdl, gpa, states[0..n], keep_ns[0..n]);
     }
 
@@ -339,11 +362,13 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         gen.dspark_group_rounds += 1;
     }
     // Group-level drafting feedback: compare total emitted tokens * plain_ms/tok against total round wall time.
+    // Once warm, pass uncapped `draft_ms` so backoff accurately trips if wide drafting becomes slower than plain AR.
     if (n_stage > 0) {
         const plain_ms = wide_cost.ms(n, n);
         const emitted: f32 = @floatFromInt(n + accepted_tot);
         const gain_ms = emitted * (plain_ms / @as(f32, @floatFromInt(n)));
-        xfm.dspark_group_drafting.record(gain_ms, capped_draft_ms + verify_ms);
+        const recorded_draft_ms = if (cold_calib) capped_draft_ms else draft_ms;
+        xfm.dspark_group_drafting.record(gain_ms, recorded_draft_ms + verify_ms);
     }
 }
 
@@ -472,4 +497,48 @@ test "WideGroupCost: saturates with rows and adapts online without blowing up on
     cost.sample(128, 384, std.math.nan(f32));
     cost.sample(128, 384, 1e9);
     try testing.expect(cost.scale <= 1.05);
+}
+
+test "chooseWideGroupRows: scales to N=64 within MAX_VERIFY_ROWS with ragged frontier priority" {
+    var cost: dflash_policy.WideGroupCost = .{};
+    const high = [_]f32{ 0.92, 0.88, 0.82, 0.72, 0.60 };
+    const low = [_]f32{ 0.25, 0.10, 0.05, 0.05, 0.05 };
+
+    // N=64 mixed confidence: high-confidence slots get more drafts than low-confidence slots; total <= MAX_VERIFY_ROWS.
+    var p64: [64][]const f32 = undefined;
+    for (0..64) |k| p64[k] = if (k < 32) &high else &low;
+    var d64: [64]u32 = undefined;
+    const tok64 = chooseWideGroupRows(&p64, &cost, 18.0, &d64);
+    var sum64: usize = 0;
+    var hi_sum: usize = 0;
+    var lo_sum: usize = 0;
+    for (d64, 0..) |d, k| {
+        sum64 += d;
+        if (k < 32) hi_sum += d else lo_sum += d;
+    }
+    try testing.expect(64 + sum64 <= MAX_VERIFY_ROWS);
+    try testing.expect(hi_sum > lo_sum);
+    try testing.expect(tok64 > 80.0);
+
+    // N=64 confident: drafts within MAX_VERIFY_ROWS=256, and falls back to 0 drafts when draft_ms is prohibitive.
+    for (&p64) |*pk| pk.* = &high;
+    const tok64_all = chooseWideGroupRows(&p64, &cost, 20.0, &d64);
+    var sum64_all: usize = 0;
+    for (d64) |d| sum64_all += d;
+    try testing.expect(sum64_all >= 64);
+    try testing.expect(64 + sum64_all <= MAX_VERIFY_ROWS);
+    try testing.expect(tok64_all > 120.0);
+
+    const tok64_slow = chooseWideGroupRows(&p64, &cost, 5000.0, &d64);
+    for (d64) |d| try testing.expectEqual(@as(u32, 0), d);
+    try testing.expectApproxEqAbs(@as(f32, 64.0), tok64_slow, 1e-4);
+}
+
+test "maxSlotsFor: returns region_rows for TP models and MAX_SLOTS otherwise" {
+    var xfm: Transformer = undefined;
+    xfm.plugin = null;
+    try testing.expectEqual(MAX_SLOTS, maxSlotsFor(&xfm));
+    try testing.expectEqual(@as(usize, 64), MAX_SLOTS);
+    try testing.expectEqual(@as(usize, 256), MAX_VERIFY_ROWS);
+    try testing.expectEqual(@as(usize, 16), dsv41_mod.region_rows);
 }
