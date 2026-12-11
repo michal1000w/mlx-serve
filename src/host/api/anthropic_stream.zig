@@ -49,6 +49,7 @@ const formatPerfBracket = @import("format.zig").formatPerfBracket;
 const jsonEscape = @import("format.zig").jsonEscape;
 const MropeData = @import("../media/encode.zig").MropeData;
 const beatStreamKeepalive = @import("../http/sse.zig").beatStreamKeepalive;
+const QueuedStream = @import("../http/sse.zig").QueuedStream;
 const sendAnthropicEvent = @import("anthropic.zig").sendAnthropicEvent;
 const anthropicStopReason = @import("anthropic.zig").anthropicStopReason;
 const anthropicRunFinish = @import("anthropic.zig").anthropicRunFinish;
@@ -111,7 +112,9 @@ pub fn handleAnthropicStreaming(
     const slot_ve_anth = ve_local;
     ve_local = null;
     const sch = http_server.launch().global_scheduler.?;
+    var queued: QueuedStream = .{ .stream = stream, .kind = "anthropic.messages", .allow_headers = SSE_ALLOW_HEADERS_ANTHROPIC, .style = .anthropic_ping };
     running = try mlx_engine.Running.submit(sch, .{
+        .on_wait = queued.waitBeat(),
         .model = lm,
         .prompt_ids = prompt_ids,
         .full_prompt = prompt_ids,

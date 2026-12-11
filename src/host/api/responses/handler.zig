@@ -75,6 +75,7 @@ const pickStreamMode = @import("../request_options.zig").pickStreamMode;
 const sendResponse = @import("../../http/respond.zig").sendResponse;
 const SSE_ALLOW_HEADERS_DEFAULT = @import("../../http/respond.zig").SSE_ALLOW_HEADERS_DEFAULT;
 const sendSseHeaders = @import("../../http/respond.zig").sendSseHeaders;
+const QueuedStream = @import("../../http/sse.zig").QueuedStream;
 const logHttpSseData = @import("../../http/respond.zig").logHttpSseData;
 const countRejected = @import("../../http/errors.zig").countRejected;
 const contextOverflowMessage = @import("../../http/errors.zig").contextOverflowMessage;
@@ -921,7 +922,10 @@ fn handleResponsesInner(
         const slot_mrope = mm.mrope;
         mm.mrope = .{};
         const sch = http_server.launch().global_scheduler.?;
+        // The stream is open already: a queued request keeps it alive.
+        var queued: QueuedStream = .{ .stream = stream, .kind = "responses", .allow_headers = "", .style = .sse_comment, .opened = true };
         running = try mlx_engine.Running.submit(sch, .{
+            .on_wait = if (is_stream and stream.ws_mode == null) queued.waitBeat() else null,
             .model = lm,
             .prompt_ids = prompt_ids,
             .full_prompt = prompt_ids,

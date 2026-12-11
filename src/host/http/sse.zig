@@ -174,6 +174,7 @@ pub fn sendStreamKeepalive(stream: *Conn) !void {
 
 /// Which no-op event a surface uses to prove liveness.
 const KeepaliveStyle = enum { sse_comment, anthropic_ping };
+const WaitBeat = @import("../gpu_thread/params.zig").WaitBeat;
 
 /// Emit a keepalive iff the socket has been SILENT for `STREAM_KEEPALIVE_MS`.
 ///
@@ -193,4 +194,59 @@ pub fn beatStreamKeepalive(stream: *Conn, style: KeepaliveStyle) !void {
     // The WS transport no-ops both senders; stamp regardless so a bridged
     // connection doesn't re-evaluate the deadline on every token.
     stream.heartbeat.noteWrite(nowMsMonotonic(stream.io));
+}
+
+/// A streaming request waiting in submit for room (`SubmitParams.on_wait`): the first beat sends the SSE head and
+/// `open` (the surface's first event), later beats a keepalive, so its client never waits in silence. The surface's
+/// own head after submit is then a no-op, and a refusal goes out as an SSE error event.
+pub const QueuedStream = struct {
+    stream: *Conn,
+    kind: []const u8,
+    allow_headers: []const u8,
+    style: KeepaliveStyle,
+    open: ?Open = null,
+    opened: bool = false,
+
+    pub const Open = struct { ctx: *anyopaque, call: *const fn (*anyopaque, *Conn) anyerror!void };
+
+    pub fn waitBeat(self: *QueuedStream) WaitBeat {
+        return .{ .ctx = self, .beat = beat };
+    }
+
+    fn beat(p: *anyopaque) void {
+        const q: *QueuedStream = @ptrCast(@alignCast(p));
+        if (q.opened) return beatStreamKeepalive(q.stream, q.style) catch {};
+        q.opened = true;
+        @import("respond.zig").sendSseHeaders(q.stream, q.kind, q.allow_headers) catch return;
+        if (q.open) |o| o.call(o.ctx, q.stream) catch {};
+    }
+};
+
+test "QueuedStream: a queued request's first beat sends the SSE head and its opening event, once" {
+    const testing = std.testing;
+    var sv: [2]std.posix.fd_t = undefined;
+    try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer _ = std.c.close(sv[1]);
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+    defer _ = std.c.close(sv[0]);
+    const Open = struct {
+        fn call(_: *anyopaque, c: *Conn) anyerror!void {
+            try c.writeAll("data: {\"role\":\"assistant\"}\n\n");
+        }
+    };
+    var dummy: u8 = 0;
+    var q: QueuedStream = .{ .stream = &conn, .kind = "test", .allow_headers = "", .style = .sse_comment, .open = .{ .ctx = &dummy, .call = Open.call } };
+    const b = q.waitBeat();
+    b.beat(b.ctx);
+    b.beat(b.ctx);
+    // The surface's own head after submit writes nothing more.
+    try @import("respond.zig").sendSseHeaders(&conn, "test", "");
+    var buf: [1024]u8 = undefined;
+    const n = std.c.recv(sv[1], &buf, buf.len, 0x80); // MSG_DONTWAIT
+    try testing.expect(n > 0);
+    const got = buf[0..@intCast(n)];
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, got, "HTTP/1.1 200 OK"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, got, "\"role\":\"assistant\""));
+    try testing.expect(q.opened);
 }

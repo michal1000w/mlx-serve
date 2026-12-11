@@ -58,6 +58,18 @@ const formatTimingsObject = @import("format.zig").formatTimingsObject;
 const formatPerfBracket = @import("format.zig").formatPerfBracket;
 const MropeData = @import("../media/encode.zig").MropeData;
 const sendStreamKeepalive = @import("../http/sse.zig").sendStreamKeepalive;
+const QueuedStream = @import("../http/sse.zig").QueuedStream;
+
+/// The role chunk a chat stream opens with, sent from the submit wait when the request queues.
+const RoleOpen = struct {
+    allocator: std.mem.Allocator,
+    chat_id: i64,
+    model_name: []const u8,
+    fn call(p: *anyopaque, stream: *Conn) anyerror!void {
+        const r: *RoleOpen = @ptrCast(@alignCast(p));
+        try sendSSEChunk(r.allocator, stream, r.chat_id, r.model_name, .{ .role = "assistant", .content = "" }, null, null, null, .{});
+    }
+};
 const beatStreamKeepalive = @import("../http/sse.zig").beatStreamKeepalive;
 
 /// Token-stream adapter that drives the streaming SSE state machine the same
@@ -240,7 +252,10 @@ pub fn handleStreamingGeneration(
     const slot_ve_s = ve_local;
     ve_local = null;
     const sch = http_server.launch().global_scheduler.?;
+    var role_open: RoleOpen = .{ .allocator = allocator, .chat_id = chat_id, .model_name = model_name };
+    var queued: QueuedStream = .{ .stream = stream, .kind = "chat.completions", .allow_headers = SSE_ALLOW_HEADERS_DEFAULT, .style = .sse_comment, .open = .{ .ctx = &role_open, .call = RoleOpen.call } };
     running = try mlx_engine.Running.submit(sch, .{
+        .on_wait = queued.waitBeat(),
         .model = lm,
         .prompt_ids = prompt_ids,
         .full_prompt = prompt_ids,
@@ -297,8 +312,8 @@ pub fn handleStreamingGeneration(
     };
     defer lps.deinit();
 
-    // First chunk: role announcement
-    try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = "assistant", .content = "" }, null, null, null, .{ .logprobs_json = try lps.take() });
+    // First chunk: role announcement (already sent if the request waited in the queue)
+    if (!queued.opened) try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = "assistant", .content = "" }, null, null, null, .{ .logprobs_json = try lps.take() });
 
     // Buffer for stop sequence and tool call detection
     var text_buf = std.ArrayList(u8).empty;

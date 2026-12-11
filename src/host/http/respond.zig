@@ -93,6 +93,7 @@ pub const UNAUTHORIZED_ALLOW_HEADERS = allowHeaders(", x-api-key");
 /// The one place a `text/event-stream` response head is written. Past this call a generation
 /// failure is an SSE `error` event; before it the stream answers like its non-streaming twin.
 pub fn sendSseHeaders(stream: *Conn, kind: []const u8, allow_headers: []const u8) !void {
+    if (stream.sse_headers_sent) return; // already opened while queued (`sse.QueuedStream`)
     try stream.writeAllNoFlush("HTTP/1.1 200 OK\r\n" ++
         "Content-Type: text/event-stream\r\n" ++
         "Cache-Control: no-cache\r\n" ++

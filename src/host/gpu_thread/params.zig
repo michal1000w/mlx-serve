@@ -178,8 +178,13 @@ pub const LoadParams = struct {
 /// slot so callers can free their copies immediately. `vision_embeddings`
 /// ownership transfers into the slot when non-null (the slot will free on
 /// deinit).
+/// Runs every `every_ms` while a submit waits for room (queue or session), the queue lock released: a streaming
+/// request opens its stream and keeps it alive instead of leaving its client in silence.
+pub const WaitBeat = struct { ctx: *anyopaque, beat: *const fn (*anyopaque) void, every_ms: u32 = 1000 };
+
 pub const SubmitParams = struct {
     prompt_ids: []const u32,
+    on_wait: ?WaitBeat = null,
     /// Where the request's events go (`abi.Event`): the host's stream. Null = the slot's own buffer only.
     sink: ?abi.Sink = null,
     /// Full original prompt for PLD lookup. When null, defaults to

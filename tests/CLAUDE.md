@@ -54,7 +54,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `test_validator_matrix.sh` llmprobe + pi html case per arch (pkills every mlx-serve)
 - `llmprobe_smoke_test.sh` conformance + speed per family x spec cell · `llmprobe_smoke_lib.mjs` + `.test.mjs` **H**
 - `sweep_all_archs.sh` every arch vs mlx-lm · `sweep_agent_memory.sh` the 11-turn memory test per arch
-- `integration_test.sh` 36 API checks · `pi_integration_run.sh` pi x streaming x thinking driver
+- `integration_test.sh` 36 API checks · `pi_integration_run.sh` pi x streaming x thinking driver · `test_queued_stream.sh` a stream past the submit queue opens at once and keeps alive
 - `test_mlxcore.sh` MLX Core app UI automation · `test_swift_agent.sh` app agent tools via TestServer
 
 **API surfaces**

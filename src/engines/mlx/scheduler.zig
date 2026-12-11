@@ -571,7 +571,7 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
     while (self.in_flight >= self.queue_cap and !self.shutdown.load(.acquire)) {
         if (!wait) return error.QueueFull;
         blocked.enter(&self.submit_waiting);
-        self.submit_cond.waitUncancelable(self.io, &self.queue_mu);
+        waitOrBeat(self, &self.submit_cond, params.on_wait);
     }
     if (self.shutdown.load(.acquire)) return error.Shutdown;
 
@@ -582,7 +582,7 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
         while (params.model.session_claims >= cap and !self.shutdown.load(.acquire)) {
             if (!wait) return error.QueueFull;
             blocked.enter(&self.submit_waiting);
-            self.session_cond.waitUncancelable(self.io, &self.queue_mu);
+            waitOrBeat(self, &self.session_cond, params.on_wait);
         }
         if (self.shutdown.load(.acquire)) return error.Shutdown;
         params.model.session_claims += 1;
@@ -618,6 +618,17 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
 
 /// One `submit` call's share of `submit_waiting`: counted at its first wait, however many waits follow, and given
 /// back when the call returns.
+/// One wait on `cond` (caller holds `queue_mu`); with a beat, the wait times out each `every_ms` and the beat runs
+/// with the lock released.
+fn waitOrBeat(self: *Scheduler, cond: *std.Io.Condition, beat: ?@import("../../host/gpu_thread/params.zig").WaitBeat) void {
+    const b = beat orelse return cond.waitUncancelable(self.io, &self.queue_mu);
+    cond.waitTimeout(self.io, &self.queue_mu, .{ .duration = .{ .raw = .fromMilliseconds(b.every_ms), .clock = .boot } }) catch {
+        self.queue_mu.unlock(self.io);
+        defer self.queue_mu.lockUncancelable(self.io);
+        b.beat(b.ctx);
+    };
+}
+
 const Blocked = struct {
     counted: bool = false,
 
@@ -657,6 +668,32 @@ test "submitNow: a full queue is refused at once, where submit would wait for th
     sch.in_flight = 2;
     // Refused before the request is read: nothing of it is touched.
     try testing.expectError(error.QueueFull, submitNow(&sch, undefined));
+}
+
+test "waitOrBeat: a submit waiting for queue room beats with the lock released until room frees" {
+    var sch: Scheduler = undefined;
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.submit_cond = .init;
+    sch.queue_cap = 1;
+    sch.in_flight = 1;
+    const Ctx = struct {
+        n: u32 = 0,
+        sch: *Scheduler,
+        fn beat(p: *anyopaque) void {
+            const c: *@This() = @ptrCast(@alignCast(p));
+            c.n += 1;
+            // Takes the lock: the waiter must have let go of it.
+            c.sch.queue_mu.lockUncancelable(c.sch.io);
+            defer c.sch.queue_mu.unlock(c.sch.io);
+            if (c.n == 3) c.sch.in_flight = 0;
+        }
+    };
+    var ctx: Ctx = .{ .sch = &sch };
+    sch.queue_mu.lockUncancelable(sch.io);
+    defer sch.queue_mu.unlock(sch.io);
+    while (sch.in_flight >= sch.queue_cap) waitOrBeat(&sch, &sch.submit_cond, .{ .ctx = &ctx, .beat = Ctx.beat, .every_ms = 2 });
+    try testing.expectEqual(@as(u32, 3), ctx.n);
 }
 
 /// Give back the slot's session claim. Caller holds `queue_mu`.

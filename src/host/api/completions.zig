@@ -70,6 +70,7 @@ const formatPerfBracket = @import("format.zig").formatPerfBracket;
 const jsonEscape = @import("format.zig").jsonEscape;
 const formatCompletionsLogprobs = @import("logprobs.zig").formatCompletionsLogprobs;
 const sendStreamKeepalive = @import("../http/sse.zig").sendStreamKeepalive;
+const QueuedStream = @import("../http/sse.zig").QueuedStream;
 
 /// The vocabulary a request's token ids index. An embedded engine's stub config keeps the
 /// default vocab; its ids are the engine's, and an id past its vocab aborts inside llama.cpp.
@@ -545,7 +546,9 @@ fn handleStreamingCompletion(
     defer if (running) |r| r.done();
 
     const sch = http_server.launch().global_scheduler.?;
+    var queued: QueuedStream = .{ .stream = stream, .kind = "completions", .allow_headers = SSE_ALLOW_HEADERS_DEFAULT, .style = .sse_comment };
     running = try mlx_engine.Running.submit(sch, .{
+        .on_wait = queued.waitBeat(),
         .model = lm,
         .prompt_ids = prompt_ids,
         .full_prompt = prompt_ids,

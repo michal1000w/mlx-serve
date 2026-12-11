@@ -80,3 +80,5 @@ Sampling + logprobs + streams:
 LAN + console:
 - **LAN**: per-INTERFACE dns_sd callbacks, loopback-first fetches, eviction via `attemptKnown`; proxying bounded by the TUNNEL MARKER (`isTunneledRequest` at gate AND dispatch, ONE hop, `error.SelfFetch`).
 - **Console** (`app-web/`, Svelte): `src/html/index.html` is BUILT, never hand-edited: change the source, `npm run build`, commit both. Rules + guards: `app-web/CLAUDE.md`; `tests/test_index_page.sh` serves it headless. Metrics are on when `GET /metrics.json` is not 503.
+- **A streaming request blocked in `Scheduler.submit` (queue past `--max-concurrent` + 32) opens its stream from the wait** (`SubmitParams.on_wait`,
+  `sse.QueuedStream`: head + first event after 1 s, then keepalives); silence there timed clients out. Guard: `tests/test_queued_stream.sh`.
