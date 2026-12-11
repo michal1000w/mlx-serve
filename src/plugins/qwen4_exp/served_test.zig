@@ -420,13 +420,13 @@ test "qwen4_exp served: a prefill files a checkpoint at its leading-block cut" {
     var slot: Slot = undefined;
     try slot.init(p.scfg.num_hidden_layers);
     defer slot.deinit(&p.served);
-    var prompt: [300]u32 = undefined;
+    var prompt: [1300]u32 = undefined;
     for (&prompt, 0..) |*t, i| t.* = @intCast(3 + i % 120);
     var tok: Tokenizer = undefined;
-    var gen = try Generator.initWithOptions(testing.io, a, &p.served, &tok, &prompt, 4, .{ .temperature = 0 }, &.{}, .{ .ctx = slot.ctx, .ssm_checkpoint_stride = 8192, .boundary_cut = 77 });
+    var gen = try Generator.initWithOptions(testing.io, a, &p.served, &tok, &prompt, 4, .{ .temperature = 0 }, &.{}, .{ .ctx = slot.ctx, .ssm_checkpoint_stride = 8192, .boundary_cut = 600, .pinned_prefill_chunk = 512 });
     defer gen.deinit(a);
     var at_cut = false;
-    for (gen.ssm_checkpoints.items) |cp| at_cut = at_cut or cp.pos == 77;
+    for (gen.ssm_checkpoints.items) |cp| at_cut = at_cut or cp.pos == 600;
     try testing.expect(at_cut);
 }
 

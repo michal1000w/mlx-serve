@@ -51,6 +51,7 @@ const mtpDraftGreedyFor = @import("../spec/mtp/depth.zig").mtpDraftGreedyFor;
 const mtpEvCosts = @import("../spec/mtp/ev_costs.zig").mtpEvCosts;
 const nextChunkEnd = @import("prefill_chunk.zig").nextChunkEnd;
 const chunkEndAtCut = @import("../fusion.zig").chunkEndAtCut;
+const fusion = @import("../fusion.zig");
 const pickLookupPromptSource = @import("../spec/pld.zig").pickLookupPromptSource;
 const promptLogprobs = @import("../sampling/logprobs.zig").promptLogprobs;
 const reservedPrefillTokens = @import("prefill_chunk.zig").reservedPrefillTokens;
@@ -462,14 +463,11 @@ pub fn initWithOptions(
             if ((want_ssm_cp or options.branch_by_plugin) and options.branch_hook != null and c > ssm_cp_offset and c - ssm_cp_offset < loop_end) c - ssm_cp_offset else null
         else
             null;
-        const boundary_rel: ?usize = if (options.boundary_cut) |c|
-            if (want_ssm_cp and c > ssm_cp_offset and c - ssm_cp_offset < loop_end) c - ssm_cp_offset else null
-        else
-            null;
+        const one_chunk = loop_end == 0 or nextChunkEnd(0, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid) == loop_end;
+        const boundary_rel: ?usize = if (want_ssm_cp) fusion.boundaryInLoop(options.boundary_cut, ssm_cp_offset, loop_end, one_chunk) else null;
 
         // A one-chunk prompt joins the batched prefill: its forwards and snapshot come back as rows.
-        if (options.prefill_rows) |group| if (options.write_through_hook == null and branch_rel == null and boundary_rel == null and
-            (loop_end == 0 or nextChunkEnd(0, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid) == loop_end))
+        if (options.prefill_rows) |group| if (options.write_through_hook == null and branch_rel == null and one_chunk)
             try group.arrive(xfm, allocator, &ctx, ids_i32[0..loop_end], ids_i32[loop_end..], if (want_ssm_cp and loop_end > 0) ssm_cp_offset + loop_end else null);
 
         var pos: usize = 0;
