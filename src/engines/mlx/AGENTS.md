@@ -69,6 +69,9 @@ Memory bills + admission:
 
 Prefix cache (RAM + SSD):
 - Disabled prefix retention reserves zero bytes in context sizing, chunk sizing and reported cache budgets; the configured byte cap is not proof that the cache exists.
+- **State written in place commits every token it forwarded, so a token forwarded past a stop must be what the next turn re-renders**
+  (`canonicalLookahead`: the template's post-stop token; an MTP round ends at an accepted stop, `mtpRoundBoundary`). A turn
+  differing from its entry only in the last token replaces it (`supersededAt`); a parallel server keeps ≥ 2 entries per slot.
 - **The hot-cache budget is CLAMPED at load, a HARD cap, and FOLLOWS residency** (#364, `clampedPrefixCacheMem`, `reviseHotCacheBudgets`). Guard: `tests/test_prefix_cache_budget_revisit.sh`.
 - **An auto context leaves the hot cache the share it was sized beside** (`ctxCacheShare` of the idle figure): the clamp took the whole context's
   KV, not yet allocated, out of what was free after the load, and a 32 GB Mac's cache held no long turn.

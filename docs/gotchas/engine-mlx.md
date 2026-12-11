@@ -100,6 +100,17 @@ yet (`isModuleRung` looks for a longer RESIDENT entry) and, just restored, it wa
 pass took another conversation's tip. Fix: `incoming_tip` names the commit in progress and `isModuleRung` counts
 what it extends. Guard: `at the count cap a new turn takes its own conversation's previous tip, never another's`.
 
+### Eight agents on Qwen4 re-read 1.7k tokens a turn, and the forwarded stop decided it
+Defect: eight agents round-robin on one `--max-concurrent 8` server, app default `--prefix-cache-entries 8`: 3 of 24
+turns restored their previous turn; the rest fell back to a fork point or a chunk (mean 1.7k tokens re-read).
+Cause: qwen4's state is written in place, so the commit keys the stop and the tokens forwarded past it (a pipelined
+lookahead, an MTP round's accepted drafts). The next turn re-renders a different token there, misses the decode-end
+checkpoint by one, and commits a NEW entry, so the count cap evicted the tip of the agent due next.
+Fix: a stop's lookahead is the template's post-stop token, an MTP round ends at an accepted stop, a turn that differs
+only in its last token replaces its entry, and entries are at least 2x `--max-concurrent`.
+Guards: `stopLookahead`, `mtpRoundBoundary`, `HotPrefixCache: a turn that differs ... replaces it in place`,
+`prefixCacheEntriesFor`.
+
 ### Every DeepSeek-V4.1 turn rewrote the conversation's whole state to the SSD (#1124)
 Defect: macOS flagged mlx-serve for 550 GB of disk writes in 18 hours of agent use; the 20 GB tier turned over 27
 times and 7,826 superseded records were written and deleted. Cause: a module record is immutable, each commit
