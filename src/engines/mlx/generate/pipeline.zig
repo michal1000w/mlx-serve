@@ -406,6 +406,41 @@ pub fn pushSsmLag(self: *Generator) void {
     self.ssm_lag[1] = oldest;
 }
 
+/// `sampled`, or `post` where `pending` (the token it follows) is a stop: a stop's forwarded lookahead is then the token
+/// the next turn's re-render writes after it, not a sample. Consumes `sampled`, on error too.
+pub fn stopLookahead(pending: mlx.mlx_array, sampled: mlx.mlx_array, eos: []const u32, post: u32, s: mlx.mlx_stream) !mlx.mlx_array {
+    var out = sampled;
+    errdefer _ = mlx.mlx_array_free(out);
+    const post_i = mlx.mlx_array_new_int(@intCast(post));
+    defer _ = mlx.mlx_array_free(post_i);
+    var post_arr = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(post_arr);
+    try mlx.check(mlx.mlx_astype(&post_arr, post_i, mlx.mlx_array_dtype(sampled), s));
+    for (eos) |e| {
+        const e_arr = mlx.mlx_array_new_int(@intCast(e));
+        defer _ = mlx.mlx_array_free(e_arr);
+        var hit = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(hit);
+        try mlx.check(mlx.mlx_equal(&hit, pending, e_arr, s));
+        var next = mlx.mlx_array_new();
+        mlx.check(mlx.mlx_where(&next, hit, post_arr, out, s)) catch |err| {
+            _ = mlx.mlx_array_free(next);
+            return err;
+        };
+        _ = mlx.mlx_array_free(out);
+        out = next;
+    }
+    return out;
+}
+
+/// The lookahead this step forwards: canonical after a stop where the commit keeps it (`forwarded_stop`).
+pub fn canonicalLookahead(self: *const Generator, sampled: mlx.mlx_array) !mlx.mlx_array {
+    const post = self.post_stop orelse return sampled;
+    if (!self.has_pending_token or self.eos_token_ids.len == 0) return sampled;
+    if (!ssmWrittenInPlace(self) and !self.xfm.ownsModuleDecodeState()) return sampled;
+    return stopLookahead(self.pending_token, sampled, self.eos_token_ids, post, self.xfm.s);
+}
+
 pub fn ssmWrittenInPlace(self: *const Generator) bool {
     if (self.ctx.ssm_entries == null) return false;
     const b = self.xfm.config.plugin orelse return false;
@@ -423,6 +458,24 @@ pub fn rollbackSsmTo(self: *Generator, pos: usize) bool {
         return true;
     }
     return false;
+}
+
+test "stopLookahead: after a stop the forwarded lookahead is the post-stop token, else the sample" {
+    const s = mlx.gpuStream();
+    const eos = [_]u32{ 99, 100 };
+    for ([_][2]i32{ .{ 99, 198 }, .{ 100, 198 }, .{ 7, 5 } }) |case| {
+        const pending = mlx.mlx_array_new_data(&case[0], &[_]c_int{1}, 1, .int32);
+        defer _ = mlx.mlx_array_free(pending);
+        const five: i32 = 5;
+        const sampled = mlx.mlx_array_new_data(&five, &[_]c_int{1}, 1, .int32);
+        const out = try stopLookahead(pending, sampled, &eos, 198, s);
+        defer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_eval(out));
+        var v: i32 = 0;
+        try mlx.check(mlx.mlx_array_item_int32(&v, out));
+        try std.testing.expectEqual(case[1], v);
+        try std.testing.expectEqual(mlx.mlx_dtype.int32, mlx.mlx_array_dtype(out));
+    }
 }
 
 test "Generator.sampleLazy: scripted think block samples first answer token at answer temperature while pipelined" {

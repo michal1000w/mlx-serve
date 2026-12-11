@@ -11,6 +11,7 @@ const prefix_cache_mod = @import("cache/prefix_cache.zig");
 const restore_dump = @import("cache/restore_dump.zig");
 const kv_disk_cache = @import("cache/ssd/disk_tier.zig");
 const log = @import("../../sdk/util/log.zig");
+const postStopToken = @import("../../sdk/request/stops.zig").postStopToken;
 const io_util = @import("../../sdk/util/io_util.zig");
 const plugin_driver = @import("plugin/driver.zig");
 const plugin_abi = @import("../../abi/plugin.zig");
@@ -674,6 +675,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             .branch_hook = if (branch_cut != null) .{ .ctx = &branch_ctx, .call = fusion_branch.BranchCtx.call } else null,
             .branch_by_plugin = branch_cut != null and fusion_branch.cutByPlugin(slot),
             .boundary_cut = boundary_cut,
+            .post_stop = postStopToken(slot.full_prompt, slot.eos_token_ids),
             .chunk_width_hook = if (scheduler_mod.prefill_chunk_adapt != null and !slot.prompt_logprobs)
                 .{ .ctx = &width_ctx, .call = chunkWidthCb, .confirm = chunkWidenConfirmCb }
             else

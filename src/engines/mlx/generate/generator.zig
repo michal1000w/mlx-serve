@@ -277,6 +277,8 @@ pub const Generator = struct {
     /// forwarded, and the commit keys them so the decode-end checkpoint lands where the state is.
     forwarded_stop: [2]u32 = .{ 0, 0 },
     forwarded_stop_len: u32 = 0,
+    /// The token the prompt's template writes after a stop (`postStopToken`): the lookahead a stop forwards.
+    post_stop: ?u32 = null,
     /// Stats: cumulative draft tokens accepted (excluding always-accepted t1).
     dflash_accepted_tokens: u64 = 0,
     /// Per-phase wall-time trace (diag dflash-trace; else untouched).
@@ -1104,6 +1106,7 @@ pub const Generator = struct {
     pub const updateMtpEvRound = @import("../spec/mtp/planner.zig").updateMtpEvRound;
     pub const mtpTraceRoundEnd = @import("../spec/mtp/planner.zig").mtpTraceRoundEnd;
     pub const pushSsmLag = @import("pipeline.zig").pushSsmLag;
+    pub const canonicalLookahead = @import("pipeline.zig").canonicalLookahead;
     pub const rollbackSsmTo = @import("pipeline.zig").rollbackSsmTo;
     pub const ssmWrittenInPlace = @import("pipeline.zig").ssmWrittenInPlace;
     pub const next = @import("step.zig").next;

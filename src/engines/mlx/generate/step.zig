@@ -76,7 +76,7 @@ pub fn next(self: *Generator, allocator: std.mem.Allocator) !?u32 {
         var next_vhead_ovf: mlx.mlx_array = .{};
         var next_vhead_hidden: mlx.mlx_array = .{};
         var has_next_vhead = false;
-        const lazy_token: mlx.mlx_array = blk: {
+        const lazy_token: mlx.mlx_array = try self.canonicalLookahead(blk: {
             if (step_is_vhead) {
                 const vhead_opt = self.xfm.vhead_bitplane.?.argmaxLazy(step_logits, self.sampling.suppress_mask, self.xfm.s) catch |e| {
                     _ = mlx.mlx_array_free(step_logits);
@@ -98,7 +98,7 @@ pub fn next(self: *Generator, allocator: std.mem.Allocator) !?u32 {
             const lt = self.sampleLazy(step_logits);
             _ = mlx.mlx_array_free(step_logits);
             break :blk lt;
-        };
+        });
 
         var adopted = false;
         defer if (!adopted) {

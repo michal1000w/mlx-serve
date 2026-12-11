@@ -7,6 +7,13 @@ pub fn isEosId(id: u32, eos: []const u32) bool {
     return false;
 }
 
+/// PURE: the token the prompt's template writes after a turn's stop token (its first one in `prompt`), the one the
+/// next turn's re-render puts after this turn's stop; null when the prompt holds no finished turn.
+pub fn postStopToken(prompt: []const u32, eos: []const u32) ?u32 {
+    for (prompt, 0..) |id, i| if (isEosId(id, eos)) return if (i + 1 < prompt.len) prompt[i + 1] else null;
+    return null;
+}
+
 /// Token-only stop conditions of `checkStop`; `consecutive_pad` is carried state reset by any real token.
 pub fn tokenStops(next_token_id: u32, eos_token_ids: []const u32, consecutive_pad: *u32) bool {
     if (isEosId(next_token_id, eos_token_ids)) return true;
@@ -61,4 +68,12 @@ test "StallClock: progress resets the deadline, silence expires it, 0 disables" 
     var off = StallClock{};
     try std.testing.expect(!off.expired(0, 0, 0));
     try std.testing.expect(!off.expired(10_000 * s, 0, 0));
+}
+
+test "postStopToken: the token after the prompt's first stop token" {
+    const t = std.testing;
+    try t.expectEqual(@as(?u32, 198), postStopToken(&.{ 1, 5, 7, 99, 198, 2, 9 }, &.{ 99, 100 }));
+    try t.expectEqual(@as(?u32, 3), postStopToken(&.{ 1, 100, 3, 99, 198 }, &.{ 99, 100 }));
+    try t.expectEqual(@as(?u32, null), postStopToken(&.{ 1, 5, 99 }, &.{99}));
+    try t.expectEqual(@as(?u32, null), postStopToken(&.{ 1, 5, 7 }, &.{99}));
 }

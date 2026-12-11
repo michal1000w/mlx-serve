@@ -79,6 +79,7 @@ pub const verify_rows_max: usize = @max(mtp_group_planner.MAX_DEPTH + 1, dflash_
 fn finishGen(gen: Generator, options: InitOptions) Generator {
     var g = gen;
     g.recall_loopback = options.recall_loopback;
+    g.post_stop = options.post_stop;
     return g;
 }
 
