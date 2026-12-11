@@ -224,7 +224,7 @@ CODE=$(curl -s -o /tmp/lan_props_$$.json -w "%{http_code}" -m 5 "http://$LAN_IP:
 [ "$CODE" = "200" ] && python3 -c '
 import json,sys
 d = json.load(open(sys.argv[1]))
-assert set(d) == {"total_slots", "max_concurrent", "batching", "prefix_cache"}, sorted(d)' "/tmp/lan_props_$$.json"
+assert set(d) == {"total_slots", "max_concurrent", "parallel_decode", "batching", "prefix_cache"}, sorted(d)' "/tmp/lan_props_$$.json"
 check "LAN client: /props is the public subset only (200, got $CODE)" $?
 rm -f "/tmp/lan_props_$$.json"
 # Loopback keeps full local behavior (metrics off => 503, never 403).

@@ -101,6 +101,18 @@ fn batchVerdictWith(entry: *const LoadedModel, launch_serial: bool) scheduler_mo
     return if (mlx_engine.api().batches_decode(cfg)) .ok else .arch;
 }
 
+/// Requests this server decodes at once for a model: every request in flight (`--max-concurrent` + the submit queue)
+/// shares one batch, up to a group and an engine's sessions; a model that does not batch decodes one at a time.
+fn parallelDecode(why: scheduler_mod.BatchVerdict, in_flight_cap: u32, sessions: ?u32) u32 {
+    if (why != .ok) return @min(sessions orelse 1, 1);
+    return @max(1, @min(in_flight_cap, scheduler_mod.MAX_BATCH_GROUP, sessions orelse std.math.maxInt(u32)));
+}
+
+fn parallelDecodeFor(entry: *const LoadedModel) u32 {
+    const cap = if (http_server.launch().global_scheduler) |sch| sch.queue_cap else http_server.max_concurrent;
+    return parallelDecode(batchVerdictFor(entry), cap, entry.sessionCapacity());
+}
+
 /// The /props "batching" object: whether the loaded model rides the batched
 /// decode kernel, and why not when it does not.
 fn batchingPropsJson(allocator: std.mem.Allocator, why: scheduler_mod.BatchVerdict) ![]u8 {
@@ -353,7 +365,7 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     defer allocator.free(hardware_json);
     const nax_json = try hardware.naxAttentionJson(allocator, hardware.naxAttentionFor(hardware.current(), naxModelFor(lm), hardware.naxAttentionKilled()));
     defer allocator.free(nax_json);
-    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s}{s}{s},\"server_version\":\"{s}\",\"plugins\":{s},\"registry_generation\":{d}", .{ engine_json, batching_json, settings_json, cluster_json, cache_transfer_json, hardware_json, nax_json, build_options.version, plugins_json, registryGeneration() });
+    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s},\"parallel_decode\":{d}{s}{s}{s}{s}{s},\"server_version\":\"{s}\",\"plugins\":{s},\"registry_generation\":{d}", .{ engine_json, batching_json, parallelDecodeFor(lm), settings_json, cluster_json, cache_transfer_json, hardware_json, nax_json, build_options.version, plugins_json, registryGeneration() });
     defer allocator.free(extra_json);
 
     const kv_cache_mem: u64 = if (http_server.launch().global_scheduler) |sch|
@@ -384,26 +396,29 @@ fn residentWeightsBytes(io: std.Io) u64 {
 
 /// What `/props` tells a LAN client: capacity only (the hot cache's configured bytes), never a path, a model's
 /// config or a memory counter.
-pub const PublicProps = struct { max_concurrent: u32, batching_supported: bool, prefix_cache_entries: u32, prefix_cache_mem_bytes: u64 };
+pub const PublicProps = struct { max_concurrent: u32, parallel_decode: u32, batching_supported: bool, prefix_cache_entries: u32, prefix_cache_mem_bytes: u64 };
 
 pub fn publicPropsJson(allocator: std.mem.Allocator, p: PublicProps) ![]u8 {
-    return std.fmt.allocPrint(allocator, "{{\"total_slots\":{d},\"max_concurrent\":{d},\"batching\":{{\"supported\":{}}},\"prefix_cache\":{{\"entries\":{d},\"mem_bytes\":{d}}}}}", .{
-        p.max_concurrent, p.max_concurrent, p.batching_supported, p.prefix_cache_entries, p.prefix_cache_mem_bytes,
+    return std.fmt.allocPrint(allocator, "{{\"total_slots\":{d},\"max_concurrent\":{d},\"parallel_decode\":{d},\"batching\":{{\"supported\":{}}},\"prefix_cache\":{{\"entries\":{d},\"mem_bytes\":{d}}}}}", .{
+        p.max_concurrent, p.max_concurrent, p.parallel_decode, p.batching_supported, p.prefix_cache_entries, p.prefix_cache_mem_bytes,
     });
 }
 
 /// `GET /props` for a LAN client: the public subset, read without loading a model.
 pub fn handlePublicProps(allocator: std.mem.Allocator, stream: *Conn, registry: *model_registry_mod.ModelRegistry) !void {
-    const batching = blk: {
-        const e = registry.resolveEntry("") catch break :blk false;
+    // An unshared or unready model reports no batching and one request at a time.
+    const parallel: u32 = blk: {
+        const e = registry.resolveEntry("") catch break :blk 1;
         registry.mutex.lockUncancelable(stream.io);
         defer registry.mutex.unlock(stream.io);
         const shared = if (http_server.g_lan) |l| l.sharedAllows(e.id) else false;
-        break :blk shared and e.state == .ready and batchVerdictFor(e) == .ok;
+        break :blk if (shared and e.state == .ready) parallelDecodeFor(e) else 1;
     };
+    const batching = parallel > 1;
     const capacity = http_server.launch().prefix_cache_capacity;
     const body = try publicPropsJson(allocator, .{
         .max_concurrent = http_server.max_concurrent,
+        .parallel_decode = parallel,
         .batching_supported = batching,
         .prefix_cache_entries = capacity,
         .prefix_cache_mem_bytes = if (capacity > 0 and http_server.launch().prefix_cache_ram_enabled) resolvedPrefixCacheMem() else 0,
@@ -460,6 +475,16 @@ pub fn handleStatusPage(stream: *Conn) !void {
 // `renderPropsBody` is the pure body-builder behind `handleProps`; these
 // tests pin the schema so a future "let's add it back" can't slip through
 // without flipping these assertions intentionally.
+
+test "parallelDecode: every request in flight decodes in one batch, a serial model one at a time" {
+    // Bar: a client read max_concurrent (1 by default) as the decode limit and ran every subagent serially.
+    try testing.expectEqual(@as(u32, 33), parallelDecode(.ok, 33, null));
+    try testing.expectEqual(@as(u32, scheduler_mod.MAX_BATCH_GROUP), parallelDecode(.ok, 2000, null));
+    try testing.expectEqual(@as(u32, 4), parallelDecode(.ok, 33, 4));
+    try testing.expectEqual(@as(u32, 1), parallelDecode(.launch_serial, 33, null));
+    try testing.expectEqual(@as(u32, 1), parallelDecode(.arch, 33, null));
+    try testing.expectEqual(@as(u32, 1), parallelDecode(.embedded_engine, 33, 1));
+}
 
 test "batchVerdictWith: --no-batched-decode wins over the model's answer" {
     const reg = try model_registry_mod.ModelRegistry.init(testing.allocator, std.Io.Threaded.global_single_threaded.io(), null, 8, 0, null);
@@ -729,12 +754,13 @@ test "renderPropsBody keeps fields the Swift app + integration tests rely on" {
 }
 
 test "publicPropsJson: the LAN's /props names capacity only" {
-    const body = try publicPropsJson(testing.allocator, .{ .max_concurrent = 8, .batching_supported = true, .prefix_cache_entries = 16, .prefix_cache_mem_bytes = 1 << 30 });
+    const body = try publicPropsJson(testing.allocator, .{ .max_concurrent = 8, .parallel_decode = 40, .batching_supported = true, .prefix_cache_entries = 16, .prefix_cache_mem_bytes = 1 << 30 });
     defer testing.allocator.free(body);
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
     const o = parsed.value.object;
-    try testing.expectEqual(@as(usize, 4), o.count());
+    try testing.expectEqual(@as(usize, 5), o.count());
+    try testing.expectEqual(@as(i64, 40), o.get("parallel_decode").?.integer);
     try testing.expectEqual(@as(i64, 8), o.get("total_slots").?.integer);
     try testing.expectEqual(@as(i64, 8), o.get("max_concurrent").?.integer);
     try testing.expect(o.get("batching").?.object.get("supported").?.bool);
