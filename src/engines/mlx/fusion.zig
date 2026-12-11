@@ -57,14 +57,16 @@ pub fn pickCut(live_best: usize, cached_best: usize, restored: usize, limit: usi
 }
 
 /// Where a prefill cuts at its prompt's leading-block end (`Slot.prefix_boundary`), exact (siblings part right there),
-/// when it lies at least `MIN_SHARED` past `restored` and within `limit`. Independent of Fusion.
-pub fn boundaryCut(boundary: usize, restored: usize, limit: usize) ?usize {
-    if (boundary < restored + MIN_SHARED or boundary > limit) return null;
+/// when it lies at least `MIN_SHARED` past `restored` and within `limit`. Independent of Fusion. `grouped`: the prompt
+/// rides a batched prefill group, whose one forward takes no cut, so it is not cut.
+pub fn boundaryCut(boundary: usize, restored: usize, limit: usize, grouped: bool) ?usize {
+    if (grouped or boundary < restored + MIN_SHARED or boundary > limit) return null;
     return boundary;
 }
 
 /// A share's cut moved up to the leading-block end (`boundaryCut`'s answer) the share covers, so the committed
 /// prefix is the whole block rather than the block floored to `CUT_ALIGN`.
+/// A share shorter than the block still cuts on the grid: a block can then hold two branch entries.
 pub fn snapCut(cut: ?usize, best_shared: usize, boundary: ?usize) ?usize {
     const c = cut orelse return null;
     const b = boundary orelse return c;
@@ -113,11 +115,12 @@ test "fusion: the cut is the shared length on the grid, past the restore by MIN_
 }
 
 test "fusion: a leading-block cut is exact, past the restore by MIN_SHARED, within the checkpoint range" {
-    try testing.expectEqual(@as(?usize, 9788), boundaryCut(9788, 0, 10300));
-    try testing.expectEqual(@as(?usize, 9788), boundaryCut(9788, 8192, 10300));
-    try testing.expectEqual(@as(?usize, null), boundaryCut(9788, 9300, 10300)); // the restore already covers it
-    try testing.expectEqual(@as(?usize, null), boundaryCut(9788, 0, 9700)); // past the last checkpoint position
-    try testing.expectEqual(@as(?usize, null), boundaryCut(0, 0, 10300));
+    try testing.expectEqual(@as(?usize, 9788), boundaryCut(9788, 0, 10300, false));
+    try testing.expectEqual(@as(?usize, 9788), boundaryCut(9788, 8192, 10300, false));
+    try testing.expectEqual(@as(?usize, null), boundaryCut(9788, 9300, 10300, false)); // the restore already covers it
+    try testing.expectEqual(@as(?usize, null), boundaryCut(9788, 0, 9700, false)); // past the last checkpoint position
+    try testing.expectEqual(@as(?usize, null), boundaryCut(0, 0, 10300, false));
+    try testing.expectEqual(@as(?usize, null), boundaryCut(1024, 0, 1900, true)); // keeps its batched prefill group
 }
 
 test "fusion: a share's cut moves up to a leading-block end it covers" {

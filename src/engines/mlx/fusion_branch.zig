@@ -85,9 +85,10 @@ pub fn cutFor(sch: *Scheduler, slot: *Slot, restored: usize) ?usize {
 }
 
 /// Where `slot`, having restored `restored` tokens, also cuts its prefill: its prompt's leading-block end.
-pub fn boundaryCutFor(slot: *const Slot, restored: usize) ?usize {
+pub fn boundaryCutFor(slot: *Slot, restored: usize) ?usize {
     if (slot.prefix_cache == null) return null;
-    return fusion.boundaryCut(slot.prefix_boundary, restored, slot.full_prompt.len -| (SSM_SNAPSHOT_BACKOFF + 2));
+    const grouped = @import("batched/prefill_rows.zig").forSlot(slot) != null;
+    return fusion.boundaryCut(slot.prefix_boundary, restored, slot.full_prompt.len -| (SSM_SNAPSHOT_BACKOFF + 2), grouped);
 }
 
 /// Whether `slot`'s cut is taken by its plugin (a module-owned state) rather than by the chunk loop's checkpoints.
