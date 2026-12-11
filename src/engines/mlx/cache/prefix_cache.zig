@@ -100,6 +100,15 @@ pub fn missKind(candidates: usize, best_raw: usize) MissKind {
     return .no_checkpoint;
 }
 
+/// PURE: how much of `entry` a commit of `tokens` keeps when the commit supersedes it: `tokens` extends it, or differs
+/// only in its last token, the lookahead a pipelined step forwarded past its stop that no re-rendered turn repeats.
+pub fn supersededAt(entry: []const u32, tokens: []const u32) ?usize {
+    if (entry.len > tokens.len) return null;
+    var shared: usize = 0;
+    while (shared < entry.len and entry[shared] == tokens[shared]) shared += 1;
+    return if (shared == entry.len or (shared > 0 and shared + 1 == entry.len)) shared else null;
+}
+
 /// The most tokens either side of one respelled span may take.
 const RESPELL_MAX_TOKENS = 64;
 
@@ -3173,19 +3182,18 @@ pub const HotPrefixCache = struct {
         }
 
         var replace_idx: ?usize = null;
+        // What the replaced entry shares with `tokens`: its checkpoints past it are dropped.
+        var replace_shared: usize = 0;
         for (self.entries.items, 0..) |*e, i| {
             if (e.module != null) continue;
             if (e.branch) continue;
             if (e.has_tools != has_tools) continue;
             if (mediaSharedBound(e.media, eff_media) < e.tokens.len) continue;
             if (!std.meta.eql(e.quant_config, quant_config)) continue;
-            if (e.tokens.len <= tokens.len) {
-                var shared: usize = 0;
-                while (shared < e.tokens.len and e.tokens[shared] == tokens[shared]) shared += 1;
-                if (shared == e.tokens.len) {
-                    replace_idx = i;
-                    break;
-                }
+            if (supersededAt(e.tokens, tokens)) |shared| {
+                replace_idx = i;
+                replace_shared = shared;
+                break;
             }
         }
 
@@ -3261,8 +3269,7 @@ pub const HotPrefixCache = struct {
                 // re-copy an identical multi-GB prefix every turn.
                 if (replace_idx) |idx| {
                     // ...unless the entry is checked out: its snapshot is empty, so fall through to the trim/replace.
-                    if (self.entries.items[idx].checked_out_by == null and
-                        self.entries.items[idx].tokens.len >= tl)
+                    if (self.entries.items[idx].checked_out_by == null and replace_shared >= tl)
                     {
                         // The resident entry already covers the trim target;
                         // the candidate's EXTRA tokens still belong on disk.
@@ -3501,12 +3508,13 @@ pub const HotPrefixCache = struct {
             // covered nearly the full prefix. (Reproducible by alternating
             // identical-prompt requests at ssm_checkpoint_stride > prompt_len.)
             const merged_cps: ?[]SSMCheckpoint = blk: {
-                const old = e.ssm_checkpoints orelse break :blk eff_cps;
+                const all_old = e.ssm_checkpoints orelse break :blk eff_cps;
                 // Detach old from its container either way: it is either moved
                 // wholesale or consumed by the merge, and the free-below must
                 // not touch it.
                 e.ssm_checkpoints = null;
-                const new = eff_cps orelse break :blk old;
+                const new = eff_cps orelse break :blk self.checkpointsAtOrBelow(all_old, replace_shared, true);
+                const old = self.checkpointsAtOrBelow(all_old, replace_shared, false) orelse break :blk new;
                 break :blk try self.mergeCheckpointLists(old, new, firstSpanStart(eff_media), new_snap.ringFloor(), if (new_tail) |*t| t else null);
             };
 
@@ -4367,6 +4375,30 @@ pub const HotPrefixCache = struct {
         // history: keep one.
         keepOnlyLatestQsaHistory(owned);
         return self.takeCpsIfQsaBank(owned);
+    }
+
+    /// Consumes `cps`: those at or below `limit`, null when none. `keep_bank` slices a dropped newest's QSA bank onto
+    /// the last kept one, which otherwise restores as a miss; without it the caller supplies a newer bank.
+    fn checkpointsAtOrBelow(self: *HotPrefixCache, cps: []SSMCheckpoint, limit: usize, keep_bank: bool) ?[]SSMCheckpoint {
+        var kept: usize = 0;
+        while (kept < cps.len and cps[kept].pos <= limit) kept += 1;
+        if (kept == cps.len) return if (keep_bank) self.takeCpsIfQsaBank(cps) else cps;
+        if (keep_bank and kept > 0 and checkpointHasQsaPooled(&cps[cps.len - 1])) {
+            sliceQsaHistoryOntoCheckpoint(&cps[kept - 1], &cps[cps.len - 1], cps[kept - 1].pos, mlx.gpuStream()) catch |err|
+                log.warn("  [hot-cache] QSA bank slice failed: {s}\n", .{@errorName(err)});
+        }
+        for (cps[kept..]) |*cp| cp.deinit(self.allocator);
+        if (kept == 0) {
+            self.allocator.free(cps);
+            return null;
+        }
+        const out = self.allocator.dupe(SSMCheckpoint, cps[0..kept]) catch {
+            for (cps[0..kept]) |*cp| cp.deinit(self.allocator);
+            self.allocator.free(cps);
+            return null;
+        };
+        self.allocator.free(cps);
+        return if (keep_bank) self.takeCpsIfQsaBank(out) else out;
     }
 
     fn takeCpsIfQsaBank(self: *HotPrefixCache, cps: []SSMCheckpoint) ?[]SSMCheckpoint {
@@ -8128,6 +8160,64 @@ test "HotPrefixCache: prefix-extend keeps ONE QSA history across turns" {
     try testing.expect(transformer_mod.checkpointHasQsaHistory(&merged[1]));
     try testing.expect(merged[1].layers[0].aux_state.ctx == null);
     try testing.expect(merged[1].layers[0].qsa_pooled.ctx != null);
+}
+
+test "HotPrefixCache: a turn that differs from the last entry only in its final token replaces it in place" {
+    // Bar: an agent's next step (re-rendered after the previous turn's stop lookahead) leaves one entry, not two.
+    const s = mlx.gpuStream();
+    const t1 = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    const t2 = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 99, 13, 14, 15, 16 };
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+    hc.qsa_history_required = true;
+
+    var c1 = try KVCache.init(testing.allocator, 3);
+    defer c1.deinit();
+    try testFillCache(&c1, s, 3, t1.len);
+    var l1 = pcBuildQsaHybrid(s, 12, 100.0);
+    defer pcFreeQsaHybrid(&l1);
+    const cps1 = try testing.allocator.alloc(SSMCheckpoint, 2);
+    cps1[0] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &l1, 4, s);
+    cps1[1] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &l1, 12, s);
+    try transformer_mod.attachQsaHistoryToLatest(cps1, &l1, s);
+    _ = try hc.commitWithState(&c1, &t1, false, &.{}, cps1, null, null);
+
+    var c2 = try KVCache.init(testing.allocator, 3);
+    defer c2.deinit();
+    try testFillCache(&c2, s, 3, t2.len);
+    var l2 = pcBuildQsaHybrid(s, 16, 200.0);
+    defer pcFreeQsaHybrid(&l2);
+    const cps2 = try testing.allocator.alloc(SSMCheckpoint, 1);
+    cps2[0] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &l2, 16, s);
+    try transformer_mod.attachQsaHistoryToLatest(cps2, &l2, s);
+    _ = try hc.commitWithState(&c2, &t2, false, &.{}, cps2, null, null);
+
+    try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
+    try testing.expectEqualSlices(u32, &t2, hc.entries.items[0].tokens);
+    const merged = hc.entries.items[0].ssm_checkpoints.?;
+    try testing.expectEqual(@as(usize, 2), merged.len);
+    try testing.expectEqual(@as(usize, 4), merged[0].pos);
+    try testing.expectEqual(@as(usize, 16), merged[1].pos);
+    try testing.expect(transformer_mod.checkpointHasQsaHistory(&merged[1]));
+
+    // The surviving low checkpoint still restores, its history sliced from the new bank.
+    const lookup = [_]u32{ 1, 2, 3, 4, 70, 71 };
+    var target_cache = try KVCache.init(testing.allocator, 3);
+    defer target_cache.deinit();
+    var target = pcEmptySsm();
+    defer pcFreeQsaHybrid(&target);
+    var moe_off: usize = 0;
+    const r = try hc.lookupAndRestore(&target_cache, &moe_off, &target, s, &lookup, false, &.{}, null, null);
+    try testing.expectEqual(@as(usize, 4), r.matched);
+    try testing.expectEqual(@as(c_int, 4), target[0].qsa_hist_rows);
+}
+
+test "HotPrefixCache: an entry is superseded by an extension or by a turn that differs only in its last token" {
+    try testing.expectEqual(@as(?usize, 3), supersededAt(&.{ 1, 2, 3 }, &.{ 1, 2, 3, 4 }));
+    try testing.expectEqual(@as(?usize, 2), supersededAt(&.{ 1, 2, 3 }, &.{ 1, 2, 9, 4 }));
+    try testing.expectEqual(@as(?usize, null), supersededAt(&.{ 1, 2, 3 }, &.{ 1, 9, 9, 4 }));
+    try testing.expectEqual(@as(?usize, null), supersededAt(&.{ 1, 2, 3, 4 }, &.{ 1, 2, 3 }));
+    try testing.expectEqual(@as(?usize, null), supersededAt(&.{1}, &.{ 9, 9 }));
 }
 
 test "HotPrefixCache: a handed-off QSA history commits, restores and bills exactly like the prefill-end copy" {
