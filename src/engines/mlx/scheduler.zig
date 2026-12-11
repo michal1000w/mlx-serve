@@ -616,8 +616,6 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
     return slot;
 }
 
-/// One `submit` call's share of `submit_waiting`: counted at its first wait, however many waits follow, and given
-/// back when the call returns.
 /// One wait on `cond` (caller holds `queue_mu`); with a beat, the wait times out each `every_ms` and the beat runs
 /// with the lock released.
 fn waitOrBeat(self: *Scheduler, cond: *std.Io.Condition, beat: ?@import("../../host/gpu_thread/params.zig").WaitBeat) void {
@@ -629,6 +627,8 @@ fn waitOrBeat(self: *Scheduler, cond: *std.Io.Condition, beat: ?@import("../../h
     };
 }
 
+/// One `submit` call's share of `submit_waiting`: counted at its first wait, however many waits follow, and given
+/// back when the call returns.
 const Blocked = struct {
     counted: bool = false,
 
