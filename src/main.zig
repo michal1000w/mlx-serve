@@ -29,6 +29,7 @@ const server_mod = @import("host/http/server.zig");
 const memory_ceiling = @import("host/registry/memory_ceiling.zig");
 const ablation_api = @import("host/api/ablation.zig");
 const launchSsmCheckpointStride = @import("engines/mlx/admission/hot_cache_plan.zig").launchSsmCheckpointStride;
+const prefixCacheEntriesFor = @import("engines/mlx/admission/hot_cache_plan.zig").prefixCacheEntriesFor;
 const scheduler_mod = @import("engines/mlx/scheduler.zig");
 const ane_lm = @import("engines/ane/lm.zig");
 const status = @import("host/status.zig");
@@ -428,7 +429,9 @@ fn printUsage(io: std.Io) void {
         \\                        Default 0.25; 0 = the old schedule.
         \\  --prefix-cache-entries <n>
         \\                      Hot prefix cache LRU capacity in entries
-        \\                        (default: 32). 0 disables all prefix reuse.
+        \\                        (default: 32; at least 2x --max-concurrent
+        \\                        when that is above 1). 0 disables all
+        \\                        prefix reuse.
         \\  --no-prefix-cache-ram
         \\                      Disable idle RAM retention; an enabled SSD tier
         \\                        still persists and restores reusable prefixes
@@ -2194,6 +2197,7 @@ fn withLaunchFlags(base: LoadParams, spec: SpecLoadFlags, kv: KVQuantConfig) Loa
     p.draft_block_size_explicit = spec.draft_block_size_explicit;
     p.kv_quant_config = kv;
     p.mtp_head_kv_quant = mlx_engine.settings().mtp_head_kv_quant;
+    l.prefix_cache_capacity = prefixCacheEntriesFor(l.prefix_cache_capacity, server_mod.max_concurrent);
     p.prefix_cache_capacity = l.prefix_cache_capacity;
     p.prefix_cache_ram_enabled = l.prefix_cache_ram_enabled;
     p.prefix_cache_mem_bytes = l.prefix_cache_mem_bytes;

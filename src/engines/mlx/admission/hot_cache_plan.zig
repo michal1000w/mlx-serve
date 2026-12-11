@@ -80,6 +80,13 @@ pub fn clearResolvedPrefixCacheMem() void {
     hotCacheMem_shared.get().store(HOT_CACHE_MEM_UNRESOLVED, .monotonic);
 }
 
+/// PURE: the hot cache's entry cap. Each concurrent slot leaves a branch tip and the prefix it forked from; under that,
+/// round-robin agents evict the tip of the one due next. 0 (no prefix reuse) and single-request servers keep their ask.
+pub fn prefixCacheEntriesFor(requested: u32, max_concurrent: u32) u32 {
+    if (requested == 0 or max_concurrent <= 1) return requested;
+    return @max(requested, 2 *| max_concurrent);
+}
+
 /// SSM checkpoints feed reusable prefix tiers; zero capacity disables all reuse.
 pub fn effectiveSsmCheckpointStride(stride: u32, cache_capacity: u32, ram_enabled: bool, disk_bytes: u64) u32 {
     if (cache_capacity == 0 or (!ram_enabled and disk_bytes == 0)) return 0;
@@ -438,6 +445,14 @@ test "prefix cache default capacity covers interleaved agent flows" {
     // still bounds memory.
     try testing.expect(http_server.launch().prefix_cache_capacity >= 4);
     try testing.expect(resolvedPrefixCacheMem() > 0);
+}
+
+test "prefixCacheEntriesFor: a parallel server keeps a tip and a forked prefix per slot" {
+    // Bar: 8 round-robin agents under --prefix-cache-entries 8 evicted the tip of the agent due next.
+    try testing.expectEqual(@as(u32, 16), prefixCacheEntriesFor(8, 8));
+    try testing.expectEqual(@as(u32, 64), prefixCacheEntriesFor(64, 8));
+    try testing.expectEqual(@as(u32, 1), prefixCacheEntriesFor(1, 1));
+    try testing.expectEqual(@as(u32, 0), prefixCacheEntriesFor(0, 8));
 }
 
 test "ungatedHotCacheAsk: a sliding-ring or hybrid arch asks for one whole session, every other arch keeps its ask" {
