@@ -2,7 +2,8 @@
 # test_agents_prefix_cache.sh — an agent fleet on a hybrid (in-place SSM) model keeps its prefix cache, read through
 # `usage.prompt_tokens_details.cached_tokens`:
 #   1. turn N+1 of a session restores to the end of turn N (prompt + completion, slack 16), MTP on and off;
-#   2. a sibling with the same system+tools block restores at least that block (the leading-block checkpoint).
+#   2. a sibling with the same system+tools block restores at least that block (the leading-block checkpoint);
+#   3. 8 agents taking turns on one cache key keep their tips in a cache first filled with one-off conversations.
 #
 #   AGENTS_CACHE_TEST_MODEL=<qwen4 / qwen3.5 dir> ./tests/test_agents_prefix_cache.sh [port]
 source "$(dirname "$0")/_lib_models.sh"
@@ -23,7 +24,7 @@ BINARY="${MLX_SERVE_BINARY:-./zig-out/bin/mlx-serve}"
 
 srv_preclean "$PORT"
 LOG=$(mktemp)
-"$BINARY" --model "$MODEL" --serve --port "$PORT" --host 127.0.0.1 --max-concurrent 8 --prefix-cache-disk off \
+"$BINARY" --model "$MODEL" --serve --port "$PORT" --host 127.0.0.1 --max-concurrent 8 --prefix-cache-entries 8 --prefix-cache-disk off \
     --log-level info --log-file off > "$LOG" 2>&1 &
 SRV=$!
 trap 'kill $SRV 2>/dev/null; wait $SRV 2>/dev/null; rm -f "$LOG"' EXIT
@@ -80,5 +81,22 @@ _, _, _, cached = chat([{"role": "system", "content": SYS}, {"role": "user", "co
 _, block_and_probe, _, _ = chat([{"role": "system", "content": SYS}, {"role": "user", "content": "x"}], max_tokens=1)
 # The probe's user turn "x" and the assistant header follow the block: about 20 tokens.
 check(cached >= block_and_probe - 24, f"a sibling restores the system+tools block ({cached} >= {block_and_probe - 24})")
+# A cache full of one-off conversations under other keys, then a fleet of 8 agents on one key, round-robin.
+for i in range(16):
+    chat([{"role": "system", "content": f"One-off assistant {i}. " + "Be brief. " * 60}, {"role": "user", "content": f"Say hi {i}."}], max_tokens=8)
+FLEET = "You are agent of fleet F. Answer in one short sentence or make exactly one tool call.\n\n" + \
+        "\n".join(f"Guide {i}: prefer small diffs in package {i} and test every change." for i in range(150))
+hist = [[{"role": "system", "content": FLEET}, {"role": "user", "content": f"Agent {a}: inspect package {a}." + TASK}] for a in range(8)]
+need = [None] * 8
+kept = total = 0
+for step in range(3):
+    for a in range(8):
+        msg, p, g, cached = chat(hist[a])
+        if need[a] is not None:
+            total += 1
+            kept += cached >= need[a] - 16
+        need[a] = p + g
+        hist[a] += follow(msg)
+check(kept >= total - 1, f"a fleet of 8 in a cache full of other keys keeps its tips ({kept}/{total})")
 sys.exit(1 if fails else 0)
 PY
