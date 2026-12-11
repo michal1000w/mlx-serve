@@ -37,7 +37,7 @@ fn mtpRoundBoundary(
     raw_accepted: u32,
     observed_limit: u32,
 ) RoundBoundary {
-    const stop_prefix = mtpStopPrefix(drafts, raw_accepted, if (self.mtp_planner_owned) self.eos_token_ids else &.{});
+    const stop_prefix = mtpStopPrefix(drafts, raw_accepted, self.eos_token_ids);
     if (stop_prefix.stop) |token| log.debug("[mtp-stop] accepted EOS token={d} accepted={d}->{d}\n", .{ token, raw_accepted, stop_prefix.accepted });
     var accepted = stop_prefix.accepted;
     var boundary_token: ?u32 = stop_prefix.stop;
@@ -774,4 +774,11 @@ test "mtpRoundBoundary: truncates at thinking phase change and does not score th
     const eos_before_close = mtpRoundBoundary(&gen, 5, &.{ 6, EOS, CLOSE, 8 }, 4, 4);
     try testing.expectEqual(@as(u32, 1), eos_before_close.accepted);
     try testing.expectEqual(@as(?u32, EOS), eos_before_close.boundary_token);
+
+    // Without the planner an accepted EOS still ends the round: no draft past it is forwarded.
+    gen.mtp_planner_owned = false;
+    gen.sampling.think_bound = null;
+    const solo = mtpRoundBoundary(&gen, 5, &.{ 6, EOS, 7, 8 }, 4, 4);
+    try testing.expectEqual(@as(u32, 1), solo.accepted);
+    try testing.expectEqual(@as(?u32, EOS), solo.boundary_token);
 }
