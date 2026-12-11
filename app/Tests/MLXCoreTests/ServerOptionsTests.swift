@@ -324,6 +324,23 @@ final class ServerOptionsTests: XCTestCase {
         XCTAssertEqual(ServerOptions.ramCappedPrefixCacheEntries(0, physicalMemoryBytes: 16 * Self.GiB), 1)
     }
 
+    /// Mirrors the server's `prefixCacheEntriesFor`: a parallel server keeps a tip and its shared block per slot.
+    func testParallelServerEmitsTwoEntriesPerSlotPlusTwo() {
+        var opts = ServerOptions()
+        opts.prefixCacheEntries = 8
+        opts.maxConcurrent = 8
+        XCTAssertTrue(contains(opts.toCLIArgs(physicalMemoryBytes: 512 * Self.GiB),
+                               flag: "--prefix-cache-entries", value: "18"))
+        XCTAssertTrue(contains(opts.toCLIArgs(physicalMemoryBytes: 32 * Self.GiB),
+                               flag: "--prefix-cache-entries", value: "18"))
+        opts.prefixCacheEntries = 64
+        XCTAssertTrue(contains(opts.toCLIArgs(physicalMemoryBytes: 512 * Self.GiB),
+                               flag: "--prefix-cache-entries", value: "64"))
+        opts.maxConcurrent = 1
+        XCTAssertTrue(contains(opts.toCLIArgs(physicalMemoryBytes: 32 * Self.GiB),
+                               flag: "--prefix-cache-entries", value: "8"))
+    }
+
     func testHotPrefixCacheToggleOwnsDisableInsteadOfTheEntryCount() {
         var opts = ServerOptions()
         opts.prefixCacheEntries = 0

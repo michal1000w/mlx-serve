@@ -670,6 +670,13 @@ struct ServerOptions: Codable, Equatable {
         return min(requested, ceiling)
     }
 
+    /// The entry cap the server runs with (Zig `prefixCacheEntriesFor`): a parallel server keeps a tip and the block
+    /// it shares per slot, past the RAM tier; the byte budget still bounds the memory.
+    static func launchPrefixCacheEntries(_ requested: Int, maxConcurrent: Int, physicalMemoryBytes: UInt64) -> Int {
+        let capped = ramCappedPrefixCacheEntries(requested, physicalMemoryBytes: physicalMemoryBytes)
+        return maxConcurrent > 1 ? max(capped, 2 * (maxConcurrent + 1)) : capped
+    }
+
     /// `--model-dir` per folder, in order: the one place the flag is spelled.
     static func modelDirArgs(_ dirs: [String]) -> [String] {
         dirs.filter { !$0.isEmpty }.flatMap { ["--model-dir", $0] }
@@ -790,7 +797,7 @@ struct ServerOptions: Codable, Equatable {
         // ALWAYS emit — the server's prefix-cache default is 32, NOT 1, so
         // omitting this silently launched a 32-entry cache that filled small
         // Macs. Emit the RAM-clamped value so the entry count stays bounded.
-        let cappedEntries = Self.ramCappedPrefixCacheEntries(prefixCacheEntries, physicalMemoryBytes: physicalMemoryBytes)
+        let cappedEntries = Self.launchPrefixCacheEntries(prefixCacheEntries, maxConcurrent: maxConcurrent, physicalMemoryBytes: physicalMemoryBytes)
         args += ["--prefix-cache-entries", "\(cappedEntries)"]
         if !hotPrefixCacheEnabled { args += ["--no-prefix-cache-ram"] }
         // Empty leaves the size to the server; any value, the old "2GB" default included, is sent.
