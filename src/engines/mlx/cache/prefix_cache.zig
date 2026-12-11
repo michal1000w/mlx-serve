@@ -780,6 +780,9 @@ pub const HotPrefixCache = struct {
     max_entries: u32,
     /// An entry untouched this long is evicted before the workload-fair rule applies.
     stale_after_ms: i64 = 30 * 60 * 1000,
+    /// Entries the workload-fair rule leaves to each cache key: a fleet's concurrent tips and the block they share
+    /// (`--max-concurrent` + 1). A key at or under it loses an entry only to plain LRU, once no key is over.
+    key_floor: usize = 0,
     /// The module commit that is making room: its tip is not resident yet, but the entries it extends are its
     /// rungs already. Without it a count-cap eviction took another conversation's tip on the same cache key (#1125).
     /// A module tip is written once it has gone this long without a turn, when it leaves RAM, or at shutdown: a
@@ -5079,7 +5082,7 @@ pub const HotPrefixCache = struct {
     /// Least-recently-used entry index, skipping the one whose `last_used` equals `protect`,
     /// and (when `skip_exporting` is true) skipping entries whose SSD module export is still
     /// `.registered` or `.exporting`.
-    /// Workload-fair: only entries of the `cache_key` holding the most eligible entries
+    /// Workload-fair: only entries of the `cache_key` holding the most eligible entries past `key_floor`
     /// (`incoming_key` counts as one more) are candidates, so a sweep evicts its own
     /// documents before another workload's conversation. One key = plain LRU. An entry idle past
     /// `stale_after_ms` goes first: a finished session's lone entry must not shield itself forever.
@@ -5129,8 +5132,20 @@ pub const HotPrefixCache = struct {
                 }
                 count += 1;
             }
+            if (count <= self.key_floor) continue;
             if (count > max_count or (count == max_count and e.last_used < best_used)) {
                 max_count = count;
+                best_used = e.last_used;
+                best = i;
+            }
+        }
+        if (best != null or self.key_floor == 0) return best;
+        // Every key at or under its floor: plain LRU.
+        for (self.entries.items, 0..) |*e, i| {
+            if (e.checked_out_by != null) continue;
+            if (skip_exporting and self.entryExportOwed(e)) continue;
+            if (protect) |p| if (e.last_used == p) continue;
+            if (e.last_used < best_used) {
                 best_used = e.last_used;
                 best = i;
             }
@@ -12844,6 +12859,48 @@ test "HotPrefixCache: eviction picks the LRU of the key holding the most entries
     // One workload = plain LRU: C goes first.
     for (cache.entries.items) |*e| e.cache_key = 0;
     try testing.expectEqual(@as(?usize, 0), cache.lruIndexExcluding(null, 0));
+}
+
+fn testBareEntry(cache: *HotPrefixCache, key: u64, used: u64) !void {
+    try cache.entries.append(testing.allocator, .{
+        .tokens = try testing.allocator.dupe(u32, &[_]u32{ 1, @intCast(used) }),
+        .has_tools = false,
+        .cache_key = key,
+        .snapshot = .{ .entries = try testing.allocator.alloc(transformer_mod.KVCacheEntry, 0), .step = 0, .allocator = testing.allocator, .config = transformer_mod.KVQuantConfig.dense },
+        .last_used = used,
+        .quant_config = kv_quant.KVQuantConfig.dense,
+        .kv_bytes = 0,
+        .ssm_checkpoints = null,
+        .ssm_bytes = 0,
+    });
+}
+
+test "HotPrefixCache: a fleet under its key floor takes the oldest entry of any key, a key over it pays itself" {
+    var cache = HotPrefixCache.init(testing.allocator, 16);
+    defer cache.deinit();
+    cache.key_floor = 9;
+    const fleet: u64 = 0xf;
+    // A cache full of one-off conversations (keys 1..13), then three agents of one fleet.
+    for (1..14) |k| try testBareEntry(&cache, k, k);
+    for (14..17) |used| try testBareEntry(&cache, fleet, used);
+    // The fleet's next tip: under its floor, so the oldest one-off goes, not the agent due next.
+    try testing.expectEqual(@as(?usize, 0), cache.lruIndexExcluding(null, fleet));
+    // Another session taking turns (newer than every fleet entry) keeps its tip once the one-offs are gone.
+    var busy = HotPrefixCache.init(testing.allocator, 16);
+    defer busy.deinit();
+    busy.key_floor = 9;
+    for (1..4) |used| try testBareEntry(&busy, fleet, used);
+    try testBareEntry(&busy, 0xc, 4);
+    try testing.expectEqual(@as(?usize, 0), busy.lruIndexExcluding(null, fleet));
+    busy.entries.items[0].checked_out_by = 7;
+    try testing.expectEqual(@as(?usize, 1), busy.lruIndexExcluding(null, fleet));
+    // A sweep over its floor pays with its own oldest doc; the lone conversation stays.
+    var sweep = HotPrefixCache.init(testing.allocator, 16);
+    defer sweep.deinit();
+    sweep.key_floor = 9;
+    try testBareEntry(&sweep, 0xc, 1);
+    for (2..12) |used| try testBareEntry(&sweep, 0x5, used);
+    try testing.expectEqual(@as(?usize, 1), sweep.lruIndexExcluding(null, 0x5));
 }
 
 test "HotPrefixCache: an idle single-entry key is evicted before the live workload's own entries" {

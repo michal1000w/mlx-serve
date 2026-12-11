@@ -1957,3 +1957,11 @@ Cause: the decode tick's pad-waste lengths sat in a literal `[32]u32` while `MAX
 has no bounds check, so the fill wrote past it. Fix: every batch-group array is sized by `MAX_BATCH_GROUP`
 (`interleaveDecodeTick` also stopped dropping the decoders past 32). Guard: `scripts/lint_pins.txt` forbids the literal
 in both files; `deepseek_v41 plugin: a batch wider than the compiled decode regions keeps each slot's row its own`.
+
+### A fleet in a cache full of one-off conversations evicted its own next tip
+
+Eight agents on one system+tools block kept 0 of 16 turns cached once earlier traffic had filled the hot cache with
+single-entry conversations under other keys. The workload-fair rule picks the key with the most entries, which was the
+fleet, so each commit evicted the tip of the agent due next, and that agent's miss evicted the following one.
+Fix: a key keeps `hotCacheKeyFloor` entries (a tip per slot + the shared block, at most half the cache) before the fair
+rule touches it; below every floor eviction is plain LRU. Guards: the `key floor` unit test, `tests/test_agents_prefix_cache.sh`.

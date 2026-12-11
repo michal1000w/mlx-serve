@@ -80,11 +80,18 @@ pub fn clearResolvedPrefixCacheMem() void {
     hotCacheMem_shared.get().store(HOT_CACHE_MEM_UNRESOLVED, .monotonic);
 }
 
-/// PURE: the hot cache's entry cap. Each concurrent slot leaves a branch tip and the prefix it forked from; under that,
-/// round-robin agents evict the tip of the one due next. 0 (no prefix reuse) and single-request servers keep their ask.
+/// PURE: the hot cache's entry cap. A fleet's key floor (`hotCacheKeyFloor`) and as much again for other keys; under
+/// that, round-robin agents evict the tip of the one due next. 0 (no prefix reuse) and single-request servers keep their ask.
 pub fn prefixCacheEntriesFor(requested: u32, max_concurrent: u32) u32 {
     if (requested == 0 or max_concurrent <= 1) return requested;
-    return @max(requested, 2 *| max_concurrent);
+    return @max(requested, 2 *| (max_concurrent +| 1));
+}
+
+/// PURE: entries the workload-fair eviction leaves each cache key: a tip per slot and the block they share, at most
+/// half the cache so the other keys keep the rest. 0 = plain workload-fair (one request at a time).
+pub fn hotCacheKeyFloor(max_entries: u32, max_concurrent: u32) usize {
+    if (max_concurrent <= 1) return 0;
+    return @min(max_concurrent + 1, max_entries / 2);
 }
 
 /// SSM checkpoints feed reusable prefix tiers; zero capacity disables all reuse.
@@ -449,10 +456,17 @@ test "prefix cache default capacity covers interleaved agent flows" {
 
 test "prefixCacheEntriesFor: a parallel server keeps a tip and a forked prefix per slot" {
     // Bar: 8 round-robin agents under --prefix-cache-entries 8 evicted the tip of the agent due next.
-    try testing.expectEqual(@as(u32, 16), prefixCacheEntriesFor(8, 8));
+    try testing.expectEqual(@as(u32, 18), prefixCacheEntriesFor(8, 8));
     try testing.expectEqual(@as(u32, 64), prefixCacheEntriesFor(64, 8));
     try testing.expectEqual(@as(u32, 1), prefixCacheEntriesFor(1, 1));
     try testing.expectEqual(@as(u32, 0), prefixCacheEntriesFor(0, 8));
+}
+
+test "hotCacheKeyFloor: a fleet keeps a tip per slot and its shared block, never past half the cache" {
+    // Bar: 8 agents on one key evicted each other's tips in a cache full of one-off conversations.
+    try testing.expectEqual(@as(usize, 9), hotCacheKeyFloor(18, 8));
+    try testing.expectEqual(@as(usize, 2), hotCacheKeyFloor(4, 8));
+    try testing.expectEqual(@as(usize, 0), hotCacheKeyFloor(16, 1));
 }
 
 test "ungatedHotCacheAsk: a sliding-ring or hybrid arch asks for one whole session, every other arch keeps its ask" {
