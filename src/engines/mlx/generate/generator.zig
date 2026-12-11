@@ -279,6 +279,8 @@ pub const Generator = struct {
     forwarded_stop_len: u32 = 0,
     /// The token the prompt's template writes after a stop (`postStopToken`): the lookahead a stop forwards.
     post_stop: ?u32 = null,
+    /// `post_stop`'s arrays, built at the first step that needs them.
+    stop_look: ?@import("pipeline.zig").StopLook = null,
     /// Stats: cumulative draft tokens accepted (excluding always-accepted t1).
     dflash_accepted_tokens: u64 = 0,
     /// Per-phase wall-time trace (diag dflash-trace; else untouched).
@@ -660,6 +662,7 @@ pub const Generator = struct {
         self.xfm.discardDeferredPle(&self.ctx);
         plugin_settle.release(self.xfm, &self.ctx);
         for (&self.ssm_lag) |*lag| lag.deinit(self.xfm.allocator);
+        if (self.stop_look) |*sl| sl.deinit();
         if (group_planner.enabled() and self.mtp_planner_owned) log.info("[mtp-planner-stats] tokens={d} plain={d} prime={d} spec={d} probes={d} max_gap_ms={d:.2} recovery={d}\n", .{ self.completion_tokens, self.mtp_planner_plain_ticks, self.mtp_planner_prime_ticks, self.mtp_planner_spec_rounds, self.mtp_planner_probes, self.mtp_planner_max_gap_ms, self.mtp_planner_recovery.rounds });
         if (self.last_logprob) |*lp| {
             allocator.free(lp.top_logprobs);
