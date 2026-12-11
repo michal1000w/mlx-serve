@@ -47,6 +47,7 @@ const lora_stack = @import("../../sdk/weights/lora.zig");
 fn renderPropsBody(
     allocator: std.mem.Allocator,
     config: *const model_mod.ModelConfig,
+    total_slots: u32,
     ctx_str: []const u8,
     active_mem: usize,
     peak_mem: usize,
@@ -70,10 +71,10 @@ fn renderPropsBody(
     // was invisible: the panel read 19.6 GB of `active_bytes` while the process
     // sat at 81.4 GB, and nothing we served named the other 61.
     return std.fmt.allocPrint(allocator,
-        \\{{"default_generation_settings":{{"model":"{s}","n_ctx":{s}}},"total_slots":1,"model_info":{{"vocab_size":{d},"hidden_size":{d},"num_hidden_layers":{d},"num_attention_heads":{d},"num_key_value_heads":{d},"head_dim":{d},"quantization_bits":{d},"quantization_group_size":{d},"max_position_embeddings":{d}}},"memory":{{"active_bytes":{d},"peak_bytes":{d},"available_bytes":{d},"max_safe_context":{d},"cache_bytes":{d},"weights_bytes":{d},"kv_cache_bytes":{d}}}{s}}}
+        \\{{"default_generation_settings":{{"model":"{s}","n_ctx":{s}}},"total_slots":{d},"model_info":{{"vocab_size":{d},"hidden_size":{d},"num_hidden_layers":{d},"num_attention_heads":{d},"num_key_value_heads":{d},"head_dim":{d},"quantization_bits":{d},"quantization_group_size":{d},"max_position_embeddings":{d}}},"memory":{{"active_bytes":{d},"peak_bytes":{d},"available_bytes":{d},"max_safe_context":{d},"cache_bytes":{d},"weights_bytes":{d},"kv_cache_bytes":{d}}}{s}}}
     , .{
         config.model_type,              ctx_str,
-        config.vocab_size,              config.hidden_size,
+        total_slots,                    config.vocab_size,              config.hidden_size,
         config.num_hidden_layers,       config.num_attention_heads,
         config.num_key_value_heads,     config.head_dim,
         config.quant_bits,              config.quant_group_size,
@@ -353,7 +354,7 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
         sch.resident_hot_cache_bytes.load(.monotonic) + sch.resident_live_kv_bytes.load(.monotonic)
     else
         0;
-    const body = try renderPropsBody(allocator, config, ctx_str, active_mem, peak_mem, available_mem, safe_ctx, cache_mem, residentWeightsBytes(stream.io), kv_cache_mem, extra_json);
+    const body = try renderPropsBody(allocator, config, http_server.max_concurrent, ctx_str, active_mem, peak_mem, available_mem, safe_ctx, cache_mem, residentWeightsBytes(stream.io), kv_cache_mem, extra_json);
     defer allocator.free(body);
     try sendResponse(stream, "200 OK", "application/json", body);
 }
@@ -373,6 +374,34 @@ fn residentWeightsBytes(io: std.Io) u64 {
     reg.mutex.lockUncancelable(io);
     defer reg.mutex.unlock(io);
     return reg.current_resident_bytes;
+}
+
+/// What `/props` tells a LAN client: capacity only, never a path, a model's config or host memory.
+pub const PublicProps = struct { max_concurrent: u32, batching_supported: bool, prefix_cache_entries: u32, prefix_cache_mem_bytes: u64 };
+
+pub fn publicPropsJson(allocator: std.mem.Allocator, p: PublicProps) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{{\"total_slots\":{d},\"max_concurrent\":{d},\"batching\":{{\"supported\":{}}},\"prefix_cache\":{{\"entries\":{d},\"mem_bytes\":{d}}}}}", .{
+        p.max_concurrent, p.max_concurrent, p.batching_supported, p.prefix_cache_entries, p.prefix_cache_mem_bytes,
+    });
+}
+
+/// `GET /props` for a LAN client: the public subset, read without loading a model.
+pub fn handlePublicProps(allocator: std.mem.Allocator, stream: *Conn, registry: *model_registry_mod.ModelRegistry) !void {
+    const batching = blk: {
+        const e = registry.resolveEntry("") catch break :blk false;
+        registry.mutex.lockUncancelable(stream.io);
+        defer registry.mutex.unlock(stream.io);
+        break :blk e.state == .ready and batchVerdictFor(e) == .ok;
+    };
+    const capacity = http_server.launch().prefix_cache_capacity;
+    const body = try publicPropsJson(allocator, .{
+        .max_concurrent = http_server.max_concurrent,
+        .batching_supported = batching,
+        .prefix_cache_entries = capacity,
+        .prefix_cache_mem_bytes = if (capacity > 0 and http_server.launch().prefix_cache_ram_enabled) resolvedPrefixCacheMem() else 0,
+    });
+    defer allocator.free(body);
+    try sendResponse(stream, "200 OK", "application/json", body);
 }
 
 /// Memory-only `/props` for a boot with no default chat model (headless
@@ -395,8 +424,8 @@ pub fn handlePropsNoModel(allocator: std.mem.Allocator, stream: *Conn) !void {
     const hardware_json = try hardware.propsJson(allocator, hardware.current());
     defer allocator.free(hardware_json);
     const body = try std.fmt.allocPrint(allocator,
-        \\{{"total_slots":1,"memory":{{"active_bytes":{d},"peak_bytes":{d},"available_bytes":{d},"max_safe_context":0,"weights_bytes":{d}}},"batching":{{"supported":false,"reason":"no_model","max_group":{d}}}{s}{s}{s},"server_version":"{s}","plugins":{s},"registry_generation":{d}}}
-    , .{ active_mem, peak_mem, available_mem, residentWeightsBytes(stream.io), scheduler_mod.MAX_BATCH_GROUP, cluster_json, cache_transfer_json, hardware_json, build_options.version, plugins_json, registryGeneration() });
+        \\{{"total_slots":{d},"memory":{{"active_bytes":{d},"peak_bytes":{d},"available_bytes":{d},"max_safe_context":0,"weights_bytes":{d}}},"batching":{{"supported":false,"reason":"no_model","max_group":{d}}}{s}{s}{s},"server_version":"{s}","plugins":{s},"registry_generation":{d}}}
+    , .{ http_server.max_concurrent, active_mem, peak_mem, available_mem, residentWeightsBytes(stream.io), scheduler_mod.MAX_BATCH_GROUP, cluster_json, cache_transfer_json, hardware_json, build_options.version, plugins_json, registryGeneration() });
     defer allocator.free(body);
     try sendResponse(stream, "200 OK", "application/json", body);
 }
@@ -437,7 +466,7 @@ test "renderPropsBody omits chat_template" {
     config.max_position_embeddings = 8192;
     config.model_type = "gemma4";
 
-    const body = try renderPropsBody(testing.allocator, &config, "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 7777, 8888, "");
+    const body = try renderPropsBody(testing.allocator, &config, 1, "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 7777, 8888, "");
     defer testing.allocator.free(body);
 
     try testing.expect(std.mem.indexOf(u8, body, "\"chat_template\"") == null);
@@ -455,7 +484,7 @@ test "anePropsJson: the /props ane object carries mode, coverage, the int8 bill 
     // Spliced into a props body it stays valid JSON with the object present.
     var config = model_mod.ModelConfig{};
     config.model_type = "qwen3_5_moe";
-    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, 0, frag);
+    const body = try renderPropsBody(testing.allocator, &config, 1, "4096", 1, 2, 3, 4, 5, 0, 0, frag);
     defer testing.allocator.free(body);
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
@@ -479,7 +508,7 @@ test "anePropsJson: the /props ane object carries mode, coverage, the int8 bill 
     };
     const dual = try anePropsJson(testing.allocator, "channel", 64, 48, 8192, 8192, 0.45, 9_469_231_104, &two);
     defer testing.allocator.free(dual);
-    const dual_body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, 0, dual);
+    const dual_body = try renderPropsBody(testing.allocator, &config, 1, "4096", 1, 2, 3, 4, 5, 0, 0, dual);
     defer testing.allocator.free(dual_body);
     var dual_parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, dual_body, .{});
     defer dual_parsed.deinit();
@@ -503,7 +532,7 @@ test "loraPropsJson: the /props lora object names identity, never a path" {
     // Spliced into a props body it stays valid JSON.
     var config = model_mod.ModelConfig{};
     config.model_type = "inkling2_loop";
-    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, 0, frag);
+    const body = try renderPropsBody(testing.allocator, &config, 1, "4096", 1, 2, 3, 4, 5, 0, 0, frag);
     defer testing.allocator.free(body);
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
@@ -544,7 +573,7 @@ test "settingsPropsJson: /props names the effective serving settings a benchmark
     defer testing.allocator.free(frag);
     var config = model_mod.ModelConfig{};
     config.model_type = "qwen3_5";
-    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, 0, frag);
+    const body = try renderPropsBody(testing.allocator, &config, 1, "4096", 1, 2, 3, 4, 5, 0, 0, frag);
     defer testing.allocator.free(body);
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
@@ -626,7 +655,7 @@ test "ngramWarmPropsJson: /props names how far the qwen4 ngram warm has got" {
 
     var config = model_mod.ModelConfig{};
     config.model_type = "qwen4_exp";
-    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, 0, frag);
+    const body = try renderPropsBody(testing.allocator, &config, 1, "4096", 1, 2, 3, 4, 5, 0, 0, frag);
     defer testing.allocator.free(body);
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
@@ -641,7 +670,7 @@ test "ngramWarmPropsJson: /props names how far the qwen4 ngram warm has got" {
     defer testing.allocator.free(ane);
     const both = try std.fmt.allocPrint(testing.allocator, "{s}{s}", .{ ane, frag });
     defer testing.allocator.free(both);
-    const body2 = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, 0, both);
+    const body2 = try renderPropsBody(testing.allocator, &config, 1, "4096", 1, 2, 3, 4, 5, 0, 0, both);
     defer testing.allocator.free(body2);
     var parsed2 = try std.json.parseFromSlice(std.json.Value, testing.allocator, body2, .{});
     defer parsed2.deinit();
@@ -662,12 +691,12 @@ test "renderPropsBody keeps fields the Swift app + integration tests rely on" {
     config.quant_group_size = 64;
     config.max_position_embeddings = 8192;
 
-    const body = try renderPropsBody(testing.allocator, &config, "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 7777, 8888, "");
+    const body = try renderPropsBody(testing.allocator, &config, 8, "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 7777, 8888, "");
     defer testing.allocator.free(body);
 
     // Hit every field a known consumer reads.
     try testing.expect(std.mem.indexOf(u8, body, "\"n_ctx\":4096") != null); // integration_test.sh
-    try testing.expect(std.mem.indexOf(u8, body, "\"total_slots\":1") != null); // integration_test.sh
+    try testing.expect(std.mem.indexOf(u8, body, "\"total_slots\":8") != null); // integration_test.sh, --max-concurrent
     try testing.expect(std.mem.indexOf(u8, body, "\"model_info\"") != null);
     try testing.expect(std.mem.indexOf(u8, body, "\"memory\"") != null);
     try testing.expect(std.mem.indexOf(u8, body, "\"active_bytes\":1234") != null); // Swift fetchProps
@@ -683,6 +712,23 @@ test "renderPropsBody keeps fields the Swift app + integration tests rely on" {
     try testing.expect(std.mem.indexOf(u8, body, "\"kv_cache_bytes\":8888") != null);
 }
 
+test "publicPropsJson: the LAN's /props names capacity only" {
+    const body = try publicPropsJson(testing.allocator, .{ .max_concurrent = 8, .batching_supported = true, .prefix_cache_entries = 16, .prefix_cache_mem_bytes = 1 << 30 });
+    defer testing.allocator.free(body);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    defer parsed.deinit();
+    const o = parsed.value.object;
+    try testing.expectEqual(@as(usize, 4), o.count());
+    try testing.expectEqual(@as(i64, 8), o.get("total_slots").?.integer);
+    try testing.expectEqual(@as(i64, 8), o.get("max_concurrent").?.integer);
+    try testing.expect(o.get("batching").?.object.get("supported").?.bool);
+    try testing.expectEqual(@as(usize, 1), o.get("batching").?.object.count());
+    const pc = o.get("prefix_cache").?.object;
+    try testing.expectEqual(@as(i64, 16), pc.get("entries").?.integer);
+    try testing.expectEqual(@as(i64, 1 << 30), pc.get("mem_bytes").?.integer);
+    try testing.expectEqual(@as(usize, 2), pc.count());
+}
+
 test "cacheTransferPropsJson advertises cache_transfer capability" {
     var config = model_mod.ModelConfig{};
     config.model_type = "deepseek_v41";
@@ -690,7 +736,7 @@ test "cacheTransferPropsJson advertises cache_transfer capability" {
         for ([_]bool{ false, true }) |rdma| {
             const frag = try cacheTransferPropsJson(testing.allocator, enabled, rdma);
             defer testing.allocator.free(frag);
-            const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, 0, frag);
+            const body = try renderPropsBody(testing.allocator, &config, 1, "4096", 1, 2, 3, 4, 5, 0, 0, frag);
             defer testing.allocator.free(body);
             var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
             defer parsed.deinit();

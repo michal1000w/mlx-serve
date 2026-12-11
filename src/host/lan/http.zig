@@ -47,7 +47,7 @@ pub fn isTunneledRequest(raw_headers: []const u8) bool {
 /// what would actually run.
 pub fn lanShareDenial(l: *lan_mod.Lan, registry: *ModelRegistry, method: []const u8, path: []const u8, body: []const u8, content_type: []const u8, tunneled: bool) ?[]const u8 {
     switch (lan_mod.routeClass(method, path)) {
-        .open => return null,
+        .open, .public_status => return null,
         .denied => return "This endpoint is host-local; LAN sharing exposes inference on shared models only",
         .model_gated => {},
     }

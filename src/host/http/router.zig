@@ -45,6 +45,7 @@ const handleGen = @import("../media_jobs/http.zig").handleGen;
 const handleUnloadModelStrict = @import("../api/models.zig").handleUnloadModelStrict;
 const handleProps = @import("../api/props.zig").handleProps;
 const handlePropsNoModel = @import("../api/props.zig").handlePropsNoModel;
+const handlePublicProps = @import("../api/props.zig").handlePublicProps;
 const handleStatusPage = @import("../api/props.zig").handleStatusPage;
 const handleEmbeddings = @import("../api/embeddings.zig").handleEmbeddings;
 const handleTokenize = @import("../api/tokenize.zig").handleTokenize;
@@ -343,6 +344,7 @@ pub fn handleConnection(
     //    non-loopback requests already died above and key-holders keep full
     //    access — so this gate only exists in keyless mode.
     if (!cache_internal and lanGateApplies(stream)) {
+        if (lan_mod.routeClass(method, path) == .public_status) return handlePublicProps(allocator, stream, registry);
         if (lanShareDenial(http_server.g_lan.?, registry, method, path, request_body, request_content_type, isTunneledRequest(request[0..header_end_pos]))) |denial| {
             log.debug("{s} {s} -> 403 (lan: {s})\n", .{ method, path, denial });
             try sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", denial, 403);

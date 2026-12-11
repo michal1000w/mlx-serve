@@ -47,7 +47,8 @@ pub fn splitRemoteId(id: []const u8) ?RemoteId {
 }
 
 /// What a non-loopback, non-API-key client may reach while sharing is on.
-pub const RouteClass = enum { open, model_gated, denied };
+/// `public_status`: answered with a public subset of what loopback reads there.
+pub const RouteClass = enum { open, model_gated, denied, public_status };
 
 pub fn routeClass(method: []const u8, path: []const u8) RouteClass {
     const eql = std.mem.eql;
@@ -55,6 +56,7 @@ pub fn routeClass(method: []const u8, path: []const u8) RouteClass {
     if (eql(u8, method, "GET")) {
         for ([_][]const u8{ "/health", "/v1/models", "/api/version", "/launch" }) |p|
             if (eql(u8, path, p)) return .open;
+        if (eql(u8, path, "/props")) return .public_status;
         return .denied;
     }
     if (eql(u8, method, "POST")) {
@@ -1343,7 +1345,9 @@ test "lan: routeClass allows exactly the shared inference surface" {
     try t.expectEqual(RouteClass.denied, routeClass("DELETE", "/v1/responses/resp_123"));
     try t.expectEqual(RouteClass.denied, routeClass("GET", "/api/tags"));
     try t.expectEqual(RouteClass.denied, routeClass("POST", "/api/pull"));
-    try t.expectEqual(RouteClass.denied, routeClass("GET", "/props"));
+    // `/props` answers the LAN with its public subset only (`publicPropsJson`).
+    try t.expectEqual(RouteClass.public_status, routeClass("GET", "/props"));
+    try t.expectEqual(RouteClass.denied, routeClass("POST", "/props"));
 }
 
 test "lan: SharedSet parses all|csv and matches basename-tolerantly" {
