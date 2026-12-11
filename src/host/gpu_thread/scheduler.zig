@@ -55,6 +55,8 @@ pub const BatchVerdict = enum {
     speech,
     /// The request names a `--lora-module` adapter: one forward serves one adapter, so it decodes alone.
     adapter,
+    /// `--no-batched-decode`: every model decodes one request at a time.
+    launch_serial,
 };
 
 /// Options for re-clamping the hot-cache budgets after residency changed.

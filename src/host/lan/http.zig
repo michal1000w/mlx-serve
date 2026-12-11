@@ -47,7 +47,9 @@ pub fn isTunneledRequest(raw_headers: []const u8) bool {
 /// what would actually run.
 pub fn lanShareDenial(l: *lan_mod.Lan, registry: *ModelRegistry, method: []const u8, path: []const u8, body: []const u8, content_type: []const u8, tunneled: bool) ?[]const u8 {
     switch (lan_mod.routeClass(method, path)) {
-        .open, .public_status => return null,
+        .open => return null,
+        // The router answers these with their public subset before this gate; anything reaching it is denied.
+        .public_status => return "This endpoint answers the LAN with its public subset only",
         .denied => return "This endpoint is host-local; LAN sharing exposes inference on shared models only",
         .model_gated => {},
     }
@@ -211,6 +213,8 @@ test "lanShareDenial: shared inference surface only, resolved like dispatch" {
     try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/load-model", "{}", "application/json", false) != null);
     try std.testing.expect(lanShareDenial(&l, reg, "GET", "/metrics", "", "application/json", false) != null);
     try std.testing.expect(lanShareDenial(&l, reg, "GET", "/", "", "application/json", false) != null);
+    // `/props` is answered by its public subset before this gate; reaching the gate fails closed.
+    try std.testing.expect(lanShareDenial(&l, reg, "GET", "/props", "", "application/json", false) != null);
 
     // Shared model allowed; unshared denied — on chat AND media surfaces.
     try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/chat/completions", "{\"model\":\"gemma-4-e4b-it-4bit\"}", "application/json", false) == null);

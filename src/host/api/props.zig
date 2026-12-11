@@ -89,6 +89,12 @@ fn renderPropsBody(
 /// The model-level half of `Scheduler.batchVerdict`: does this loaded model
 /// batch decode at all? Per-slot arms (spec, grammar, logprobs) come later.
 pub fn batchVerdictFor(entry: *const LoadedModel) scheduler_mod.BatchVerdict {
+    const serial = if (http_server.launch().global_scheduler) |sch| sch.no_batched_decode else false;
+    return batchVerdictWith(entry, serial);
+}
+
+fn batchVerdictWith(entry: *const LoadedModel, launch_serial: bool) scheduler_mod.BatchVerdict {
+    if (launch_serial) return .launch_serial;
     // An engine beside MLX batches its own requests where it says so (llama.cpp's sequences).
     if (entry.engine) |e| return if (e.caps().batches) .ok else .embedded_engine;
     const cfg = entry.config orelse return .arch;
@@ -376,7 +382,8 @@ fn residentWeightsBytes(io: std.Io) u64 {
     return reg.current_resident_bytes;
 }
 
-/// What `/props` tells a LAN client: capacity only, never a path, a model's config or host memory.
+/// What `/props` tells a LAN client: capacity only (the hot cache's configured bytes), never a path, a model's
+/// config or a memory counter.
 pub const PublicProps = struct { max_concurrent: u32, batching_supported: bool, prefix_cache_entries: u32, prefix_cache_mem_bytes: u64 };
 
 pub fn publicPropsJson(allocator: std.mem.Allocator, p: PublicProps) ![]u8 {
@@ -391,7 +398,8 @@ pub fn handlePublicProps(allocator: std.mem.Allocator, stream: *Conn, registry: 
         const e = registry.resolveEntry("") catch break :blk false;
         registry.mutex.lockUncancelable(stream.io);
         defer registry.mutex.unlock(stream.io);
-        break :blk e.state == .ready and batchVerdictFor(e) == .ok;
+        const shared = if (http_server.g_lan) |l| l.sharedAllows(e.id) else false;
+        break :blk shared and e.state == .ready and batchVerdictFor(e) == .ok;
     };
     const capacity = http_server.launch().prefix_cache_capacity;
     const body = try publicPropsJson(allocator, .{
@@ -452,6 +460,14 @@ pub fn handleStatusPage(stream: *Conn) !void {
 // `renderPropsBody` is the pure body-builder behind `handleProps`; these
 // tests pin the schema so a future "let's add it back" can't slip through
 // without flipping these assertions intentionally.
+
+test "batchVerdictWith: --no-batched-decode wins over the model's answer" {
+    const reg = try model_registry_mod.ModelRegistry.init(testing.allocator, std.Io.Threaded.global_single_threaded.io(), null, 8, 0, null);
+    defer reg.deinit();
+    const e = try reg.registerStub("m", "/m/m", 1);
+    try testing.expectEqual(scheduler_mod.BatchVerdict.launch_serial, batchVerdictWith(e, true));
+    try testing.expectEqual(scheduler_mod.BatchVerdict.arch, batchVerdictWith(e, false));
+}
 
 test "renderPropsBody omits chat_template" {
     var config = model_mod.ModelConfig{};
