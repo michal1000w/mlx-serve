@@ -396,25 +396,28 @@ fn residentWeightsBytes(io: std.Io) u64 {
 
 /// What `/props` tells a LAN client: capacity only (the hot cache's configured bytes), never a path, a model's
 /// config or a memory counter.
-pub const PublicProps = struct { max_concurrent: u32, parallel_decode: u32, batching_supported: bool, prefix_cache_entries: u32, prefix_cache_mem_bytes: u64 };
+/// `parallel_decode` null = the default model is not shared, loaded and ready: the field is left out.
+pub const PublicProps = struct { max_concurrent: u32, parallel_decode: ?u32, batching_supported: bool, prefix_cache_entries: u32, prefix_cache_mem_bytes: u64 };
 
 pub fn publicPropsJson(allocator: std.mem.Allocator, p: PublicProps) ![]u8 {
-    return std.fmt.allocPrint(allocator, "{{\"total_slots\":{d},\"max_concurrent\":{d},\"parallel_decode\":{d},\"batching\":{{\"supported\":{}}},\"prefix_cache\":{{\"entries\":{d},\"mem_bytes\":{d}}}}}", .{
-        p.max_concurrent, p.max_concurrent, p.parallel_decode, p.batching_supported, p.prefix_cache_entries, p.prefix_cache_mem_bytes,
+    var pd_buf: [48]u8 = undefined;
+    const pd = if (p.parallel_decode) |n| try std.fmt.bufPrint(&pd_buf, "\"parallel_decode\":{d},", .{n}) else "";
+    return std.fmt.allocPrint(allocator, "{{\"total_slots\":{d},\"max_concurrent\":{d},{s}\"batching\":{{\"supported\":{}}},\"prefix_cache\":{{\"entries\":{d},\"mem_bytes\":{d}}}}}", .{
+        p.max_concurrent, p.max_concurrent, pd, p.batching_supported, p.prefix_cache_entries, p.prefix_cache_mem_bytes,
     });
 }
 
 /// `GET /props` for a LAN client: the public subset, read without loading a model.
 pub fn handlePublicProps(allocator: std.mem.Allocator, stream: *Conn, registry: *model_registry_mod.ModelRegistry) !void {
-    // An unshared or unready model reports no batching and one request at a time.
-    const parallel: u32 = blk: {
-        const e = registry.resolveEntry("") catch break :blk 1;
+    // An unshared or unready model reports no batching and no parallel_decode.
+    const parallel: ?u32 = blk: {
+        const e = registry.resolveEntry("") catch break :blk null;
         registry.mutex.lockUncancelable(stream.io);
         defer registry.mutex.unlock(stream.io);
         const shared = if (http_server.g_lan) |l| l.sharedAllows(e.id) else false;
-        break :blk if (shared and e.state == .ready) parallelDecodeFor(e) else 1;
+        break :blk if (shared and e.state == .ready) parallelDecodeFor(e) else null;
     };
-    const batching = parallel > 1;
+    const batching = (parallel orelse 1) > 1;
     const capacity = http_server.launch().prefix_cache_capacity;
     const body = try publicPropsJson(allocator, .{
         .max_concurrent = http_server.max_concurrent,
@@ -769,6 +772,13 @@ test "publicPropsJson: the LAN's /props names capacity only" {
     try testing.expectEqual(@as(i64, 16), pc.get("entries").?.integer);
     try testing.expectEqual(@as(i64, 1 << 30), pc.get("mem_bytes").?.integer);
     try testing.expectEqual(@as(usize, 2), pc.count());
+    // An unshared or loading default model: no parallel_decode for a client to cache.
+    const cold = try publicPropsJson(testing.allocator, .{ .max_concurrent = 8, .parallel_decode = null, .batching_supported = false, .prefix_cache_entries = 16, .prefix_cache_mem_bytes = 0 });
+    defer testing.allocator.free(cold);
+    var cold_parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, cold, .{});
+    defer cold_parsed.deinit();
+    try testing.expect(cold_parsed.value.object.get("parallel_decode") == null);
+    try testing.expectEqual(@as(usize, 4), cold_parsed.value.object.count());
 }
 
 test "cacheTransferPropsJson advertises cache_transfer capability" {
