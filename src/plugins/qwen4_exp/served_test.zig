@@ -411,3 +411,49 @@ test "qwen4_exp served: an image prompt (M-RoPE table, rows spliced across a chu
     }
     try oracle.close();
 }
+
+test "qwen4_exp served: a prefill files a checkpoint at its leading-block cut" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const p = try Pair.open(.q4, 41);
+    defer p.close();
+    var slot: Slot = undefined;
+    try slot.init(p.scfg.num_hidden_layers);
+    defer slot.deinit(&p.served);
+    var prompt: [300]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast(3 + i % 120);
+    var tok: Tokenizer = undefined;
+    var gen = try Generator.initWithOptions(testing.io, a, &p.served, &tok, &prompt, 4, .{ .temperature = 0 }, &.{}, .{ .ctx = slot.ctx, .ssm_checkpoint_stride = 8192, .boundary_cut = 77 });
+    defer gen.deinit(a);
+    var at_cut = false;
+    for (gen.ssm_checkpoints.items) |cp| at_cut = at_cut or cp.pos == 77;
+    try testing.expect(at_cut);
+}
+
+test "qwen4_exp served: a stop on in-place state forwards the template's post-stop token after it" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const p = try Pair.open(.q4, 41);
+    defer p.close();
+    const prompt = [_]u32{ 3, 17, 42, 99, 7, 50, 1, 8, 66, 31 };
+    var tok: Tokenizer = undefined;
+    var toks: [3]u32 = undefined;
+    {
+        var slot: Slot = undefined;
+        try slot.init(p.scfg.num_hidden_layers);
+        defer slot.deinit(&p.served);
+        var gen = try Generator.initWithOptions(testing.io, a, &p.served, &tok, &prompt, 8, .{ .temperature = 0 }, &.{}, .{ .ctx = slot.ctx });
+        defer gen.deinit(a);
+        for (&toks) |*t| t.* = (try gen.next(a)).?;
+    }
+    var slot: Slot = undefined;
+    try slot.init(p.scfg.num_hidden_layers);
+    defer slot.deinit(&p.served);
+    const eos = [_]u32{toks[2]};
+    const post: u32 = if (toks[2] == 77) 78 else 77;
+    var gen = try Generator.initWithOptions(testing.io, a, &p.served, &tok, &prompt, 8, .{ .temperature = 0 }, &eos, .{ .ctx = slot.ctx, .post_stop = post });
+    defer gen.deinit(a);
+    while (try gen.next(a)) |_| {}
+    try testing.expectEqual(@as(u32, 2), gen.forwarded_stop_len);
+    try testing.expectEqual([2]u32{ toks[2], post }, gen.forwarded_stop);
+}
