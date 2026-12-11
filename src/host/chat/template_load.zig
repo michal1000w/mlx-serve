@@ -217,6 +217,38 @@ pub fn formatChat(
     return ids.toOwnedSlice(allocator);
 }
 
+/// Where a conversation's first request leaves its leading system turn and tools for its first user message: the
+/// prefix its sibling subagents share. 0 once the conversation has a reply, which restores at its own turns.
+pub fn leadingBlockEnd(
+    allocator: std.mem.Allocator,
+    tok: *const Tokenizer,
+    messages: []const Message,
+    chat_config: *const ChatConfig,
+    tools_json: ?[]const u8,
+    tool_choice_instruction: ?[]const u8,
+    enable_thinking: bool,
+    effort: ?[]const u8,
+    prompt: []const u32,
+) u32 {
+    var first_user: ?usize = null;
+    for (messages, 0..) |m, i| {
+        if (std.mem.eql(u8, m.role, "user")) {
+            if (first_user == null) first_user = i;
+        } else if (first_user != null) return 0;
+    }
+    const u = first_user orelse return 0;
+    // The same render with a first user message no real one starts with: they part where its text begins.
+    const probe = allocator.alloc(Message, u + 1) catch return 0;
+    defer allocator.free(probe);
+    @memcpy(probe[0..u], messages[0..u]);
+    probe[u] = .{ .role = "user", .content = "\x01" };
+    const ids = formatChat(allocator, tok, probe, chat_config, tools_json, tool_choice_instruction, enable_thinking, effort, false) catch return 0;
+    defer allocator.free(ids);
+    var n: usize = 0;
+    while (n < ids.len and n < prompt.len and ids[n] == prompt[n]) n += 1;
+    return @intCast(n);
+}
+
 /// A control token inside a user, system or tool turn is TEXT, never a turn marker (transformers'
 /// `sanitize_control_tokens`). Assistant turns are the model's own output, and the server writes their
 /// think tags itself (the Responses history), so they keep their specials, all but a media placeholder: only an
@@ -327,6 +359,23 @@ test "chat_template accepts HF's list-of-named-templates shape" {
         defer p.deinit();
         try std.testing.expect(chatTemplateFromValue(p.value.object.get("chat_template")) != null);
     }
+}
+
+test "leadingBlockEnd: a first request's system turn ends where its first user message's text begins" {
+    const a = std.testing.allocator;
+    var tok = try radioTestTokenizer(a);
+    defer tok.deinit();
+    const config = ChatConfig{ .chat_template = "{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a, .renders_tool_turn = true };
+    const first = [_]Message{ .{ .role = "system", .content = "You are a helper." }, .{ .role = "user", .content = "task one" } };
+    const ids = try formatChat(a, &tok, &first, &config, null, null, false, null, false);
+    defer a.free(ids);
+    const b = leadingBlockEnd(a, &tok, &first, &config, null, null, false, null, ids);
+    const head = try tok.decode(a, ids[0..b], false);
+    defer a.free(head);
+    try std.testing.expectEqualStrings("[system]You are a helper.[user]", head);
+
+    const later = [_]Message{ first[0], first[1], .{ .role = "assistant", .content = "ok" }, .{ .role = "user", .content = "next" } };
+    try std.testing.expectEqual(@as(u32, 0), leadingBlockEnd(a, &tok, &later, &config, null, null, false, null, ids));
 }
 
 test "formatChat: add_bos_token gives one BOS, also when the template writes its own (Gemma 3)" {

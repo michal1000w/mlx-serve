@@ -271,6 +271,7 @@ pub fn handleStreamingGeneration(
         .session = if (@import("../http/auth.zig").sessionTagAllowed(stream)) stream.session_key else 0,
         .client = stream.client,
         .priority = stream.priority,
+        .prefix_boundary = stream.prefix_boundary,
         .ablation = stream.ablation,
         .adapter_id = stream.adapter_id,
         .mrope_pos = mrope.pos,

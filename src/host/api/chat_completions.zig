@@ -90,6 +90,7 @@ const countRejected = @import("../http/errors.zig").countRejected;
 const contextOverflowMessage = @import("../http/errors.zig").contextOverflowMessage;
 const sendErrorResponse = @import("../http/errors.zig").sendErrorResponse;
 const cachedFormatChat = @import("format.zig").cachedFormatChat;
+const promptBoundary = @import("format.zig").promptBoundary;
 const speech_stream = @import("speech_stream.zig");
 const speech_api = @import("speech.zig");
 const cache_transfer = @import("cache_transfer.zig");
@@ -786,6 +787,7 @@ pub fn handleChatCompletions(
         prompt_ids_raw = try allocator.realloc(prompt_ids_raw, prompt_ids_raw.len + 1);
         prompt_ids_raw[prompt_ids_raw.len - 1] = config.speech().?.mixed_start;
     }
+    stream.prefix_boundary = promptBoundary(allocator, lm, tok, &render_config, messages.items, tools_json, tool_choice_instruction, enable_thinking, if (effort_cfg) |e| e.effort else null, prompt_ids_raw);
     const tokenize_ns = tokenize_sw.read();
 
     var max_tokens_desc_buf: [MAX_TOKENS_DESC_LEN]u8 = undefined;

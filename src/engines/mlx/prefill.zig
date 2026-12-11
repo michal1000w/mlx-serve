@@ -561,6 +561,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     var interleave_ctx = InterleaveCtx{ .sch = sch, .slot = slot, .chunk_sw = io_util.Stopwatch.init(sch.io) };
     var write_through_ctx = WriteThroughCtx{ .slot = slot };
     const branch_cut = fusion_branch.cutFor(sch, slot, hot_matched);
+    const boundary_cut = fusion_branch.boundaryCutFor(slot, hot_matched);
     var branch_ctx = fusion_branch.BranchCtx{ .sch = sch, .slot = slot };
     // What this request's numerics read, and where live memory or another request moved its width off the pin.
     if (slot.model.config) |cfg| repro.logLine(cfg.repro_inputs, .{
@@ -672,6 +673,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             .branch_cut = branch_cut,
             .branch_hook = if (branch_cut != null) .{ .ctx = &branch_ctx, .call = fusion_branch.BranchCtx.call } else null,
             .branch_by_plugin = branch_cut != null and fusion_branch.cutByPlugin(slot),
+            .boundary_cut = boundary_cut,
             .chunk_width_hook = if (scheduler_mod.prefill_chunk_adapt != null and !slot.prompt_logprobs)
                 .{ .ctx = &width_ctx, .call = chunkWidthCb, .confirm = chunkWidenConfirmCb }
             else

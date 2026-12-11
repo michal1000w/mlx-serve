@@ -461,9 +461,13 @@ pub fn initWithOptions(
             if ((want_ssm_cp or options.branch_by_plugin) and options.branch_hook != null and c > ssm_cp_offset and c - ssm_cp_offset < loop_end) c - ssm_cp_offset else null
         else
             null;
+        const boundary_rel: ?usize = if (options.boundary_cut) |c|
+            if (want_ssm_cp and c > ssm_cp_offset and c - ssm_cp_offset < loop_end) c - ssm_cp_offset else null
+        else
+            null;
 
         // A one-chunk prompt joins the batched prefill: its forwards and snapshot come back as rows.
-        if (options.prefill_rows) |group| if (options.write_through_hook == null and branch_rel == null and
+        if (options.prefill_rows) |group| if (options.write_through_hook == null and branch_rel == null and boundary_rel == null and
             (loop_end == 0 or nextChunkEnd(0, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid) == loop_end))
             try group.arrive(xfm, allocator, &ctx, ids_i32[0..loop_end], ids_i32[loop_end..], if (want_ssm_cp and loop_end > 0) ssm_cp_offset + loop_end else null);
 
@@ -512,7 +516,7 @@ pub fn initWithOptions(
             // chunk-locally. Boundary alignment is in ABSOLUTE position
             // (pos + offset), so the saved snapshot list is correct for
             // the full prompt, not the truncated tail.
-            const end = chunkEndAtCut(pos, nextChunkEnd(pos, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid), branch_rel);
+            const end = chunkEndAtCut(pos, chunkEndAtCut(pos, nextChunkEnd(pos, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid), branch_rel), boundary_rel);
             if (fold_tail and end == loop_end) {
                 folded_at = loop_end;
                 break;
@@ -665,7 +669,8 @@ pub fn initWithOptions(
             // already-resident state.
             const abs_end_for_cp2 = end + ssm_cp_offset;
             const at_branch = branch_rel != null and end == branch_rel.?;
-            if (want_ssm_cp and (at_branch or ssmCapturePos(ssm_cp_stride, abs_end_for_cp2, dense_low_grid))) {
+            const at_boundary = boundary_rel != null and end == boundary_rel.?;
+            if (want_ssm_cp and (at_branch or at_boundary or ssmCapturePos(ssm_cp_stride, abs_end_for_cp2, dense_low_grid))) {
                 const cp = try snapshotAt(allocator, &ctx, abs_end_for_cp2, xfm.s);
                 fileCheckpoint(allocator, &ssm_checkpoints, cp, options.ssm_checkpoint_max, cp_thin, options.ssm_low_anchors) catch |e| {
                     var doomed = cp;

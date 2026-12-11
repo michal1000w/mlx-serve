@@ -141,6 +141,7 @@ pub fn handleAnthropicStreaming(
         .cache_key = cache_key,
         .client = stream.client,
         .priority = stream.priority,
+        .prefix_boundary = stream.prefix_boundary,
         .mrope_pos = mrope.pos,
         .mrope_total = mrope.total,
         .mrope_delta = mrope.delta,

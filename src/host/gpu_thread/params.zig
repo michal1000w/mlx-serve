@@ -231,6 +231,8 @@ pub const SubmitParams = struct {
     client: metrics_mod.Client = .other,
     /// The request's `X-MLX-Priority: high` (`Conn.priority`).
     priority: bool = false,
+    /// Where the prompt's leading system block ends (`Conn.prefix_boundary`): a cold prefill checkpoints there. 0 = none.
+    prefix_boundary: u32 = 0,
     /// Qwen3-VL interleaved M-RoPE: server-computed flat [3 × mrope_total] i32
     /// position-id table + decode delta. Ownership of `mrope_pos` transfers to
     /// the slot; freed on slot.deinit. Null for non-image / non-Qwen requests.

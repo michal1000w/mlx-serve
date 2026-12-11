@@ -79,7 +79,15 @@ pub fn cutFor(sch: *Scheduler, slot: *Slot, restored: usize) ?usize {
     // The chunk loop checkpoints strictly before the prompt end less the final forward's window.
     const limit = slot.full_prompt.len -| (SSM_SNAPSHOT_BACKOFF + 2);
     const cached = hc.longestSharedPrefix(slot.full_prompt, slot.has_tools, slot.media, slot.cache.config);
-    return fusion.pickCut(siblings(sch, slot, std.math.maxInt(usize)).best, cached, restored, limit);
+    const live = siblings(sch, slot, std.math.maxInt(usize)).best;
+    const best = if (fusion.sharedCut(live, restored, limit) != null) live else cached;
+    return fusion.snapCut(fusion.pickCut(live, cached, restored, limit), best, boundaryCutFor(slot, restored));
+}
+
+/// Where `slot`, having restored `restored` tokens, also cuts its prefill: its prompt's leading-block end.
+pub fn boundaryCutFor(slot: *const Slot, restored: usize) ?usize {
+    if (slot.prefix_cache == null) return null;
+    return fusion.boundaryCut(slot.prefix_boundary, restored, slot.full_prompt.len -| (SSM_SNAPSHOT_BACKOFF + 2));
 }
 
 /// Whether `slot`'s cut is taken by its plugin (a module-owned state) rather than by the chunk loop's checkpoints.

@@ -78,6 +78,7 @@ const countRejected = @import("../http/errors.zig").countRejected;
 const contextOverflowMessage = @import("../http/errors.zig").contextOverflowMessage;
 const optionalReasonField = @import("../http/errors.zig").optionalReasonField;
 const cachedFormatChat = @import("format.zig").cachedFormatChat;
+const promptBoundary = @import("format.zig").promptBoundary;
 const formatAnthropicUsage = @import("format.zig").formatAnthropicUsage;
 const formatTimingsObject = @import("format.zig").formatTimingsObject;
 const formatPerfBracket = @import("format.zig").formatPerfBracket;
@@ -734,6 +735,7 @@ pub fn handleAnthropicMessages(
         }
         schema_proto_active = true;
     }
+    stream.prefix_boundary = promptBoundary(allocator, lm, tok, chat_config, messages.items, effective_tools_json, tool_choice_instruction, enable_thinking, effort_word, prompt_ids_raw);
     const tokenize_ns = tokenize_sw.read();
 
     var max_tokens_desc_buf: [MAX_TOKENS_DESC_LEN]u8 = undefined;

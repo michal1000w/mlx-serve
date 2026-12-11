@@ -117,6 +117,26 @@ pub fn cachedFormatChat(
     return ids;
 }
 
+/// `chat_mod.leadingBlockEnd` where a checkpoint there serves: a recurrent model on our own template (an embedded
+/// engine renders and caches its own). 0 elsewhere.
+pub fn promptBoundary(
+    allocator: std.mem.Allocator,
+    lm: *const LoadedModel,
+    tok: *const Tokenizer,
+    chat_config: *const chat_mod.ChatConfig,
+    messages: []const chat_mod.Message,
+    tools_json: ?[]const u8,
+    tool_choice_instruction: ?[]const u8,
+    enable_thinking: bool,
+    reasoning_effort: ?[]const u8,
+    prompt: []const u32,
+) u32 {
+    if (lm.engine != null or lm.prefix_cache == null) return 0;
+    const cfg = lm.config orelse return 0;
+    if (!cfg.hasSsmLayers()) return 0;
+    return chat_mod.leadingBlockEnd(allocator, tok, messages, chat_config, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, prompt);
+}
+
 /// `formatChatUsage` with `completion_tokens_details.reasoning_tokens` when the reply reasoned; a re-encoded count can
 /// overshoot the generated one, so it is capped at `completion_tokens`.
 pub fn formatChatUsageWithReasoning(allocator: std.mem.Allocator, prompt_tokens: u32, completion_tokens: u32, cached_tokens: u32, reasoning_tokens: u32) ![]u8 {

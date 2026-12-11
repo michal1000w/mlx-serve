@@ -82,6 +82,7 @@ const sendErrorResponse = @import("../../http/errors.zig").sendErrorResponse;
 const utf8TrailingIncomplete = @import("../format.zig").utf8TrailingIncomplete;
 const thinkHoldBackLen = @import("../format.zig").thinkHoldBackLen;
 const cachedFormatChat = @import("../format.zig").cachedFormatChat;
+const promptBoundary = @import("../format.zig").promptBoundary;
 const jsonEscape = @import("../format.zig").jsonEscape;
 const formatTimingsObject = @import("../format.zig").formatTimingsObject;
 const parseKvQuantOverride = @import("../sampling.zig").parseKvQuantOverride;
@@ -660,6 +661,7 @@ fn handleResponsesInner(
         }
         schema_proto_active = true;
     }
+    stream.prefix_boundary = promptBoundary(allocator, lm, tok, chat_config, pi.messages.items, active_tools_json, active_tool_choice_instruction, enable_thinking, effort_word, prompt_ids_raw);
     const tokenize_ns = tokenize_sw.read();
     log.info("POST /v1/responses ({d} msgs, max_out={d}, temp={d:.2}, stream={}, thinking={}, prev={?s})\n", .{
         pi.messages.items.len, max_tokens, temperature, is_stream, enable_thinking, prev_id,
@@ -945,6 +947,7 @@ fn handleResponsesInner(
             .cache_key = cache_key,
             .client = stream.client,
             .priority = stream.priority,
+            .prefix_boundary = stream.prefix_boundary,
             .mrope_pos = slot_mrope.pos,
             .mrope_total = slot_mrope.total,
             .mrope_delta = slot_mrope.delta,

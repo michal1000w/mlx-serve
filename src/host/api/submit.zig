@@ -98,6 +98,7 @@ pub fn nonStreamingViaScheduler(
         .session = if (conn) |c| (if (@import("../http/auth.zig").sessionTagAllowed(c)) c.session_key else 0) else 0,
         .client = if (conn) |c| c.client else .other,
         .priority = if (conn) |c| c.priority else false,
+        .prefix_boundary = if (conn) |c| c.prefix_boundary else 0,
         .ablation = if (conn) |c| c.ablation else null,
         .adapter_id = if (conn) |c| c.adapter_id else 0,
         .mrope_pos = mrope.pos,

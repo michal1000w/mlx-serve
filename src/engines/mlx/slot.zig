@@ -85,6 +85,8 @@ pub const Slot = struct {
     boundary_max_tail: ?usize = null,
     /// `X-MLX-Priority: high`: may be prefilled at another prefill's chunk boundary up to `PRIORITY_MAX_TAIL`.
     priority: bool = false,
+    /// Where the prompt's leading system block ends (`SubmitParams.prefix_boundary`); 0 = none.
+    prefix_boundary: u32 = 0,
     /// Qwen3-VL M-RoPE position-id table (flat [3 × mrope_total]) + decode delta.
     /// Owned by the slot; `mrope_pos` freed on deinit.
     mrope_pos: ?[]const i32,
@@ -393,6 +395,7 @@ pub const Slot = struct {
             .skip_prefix_cache = params.prompt_logprobs,
             .cache_variant = if (params.ablation) |a| a.key else params.adapter_id,
             .priority = params.priority,
+            .prefix_boundary = params.prefix_boundary,
         };
 
         // ForwardCtx points at fields owned by `slot` — must outlive the

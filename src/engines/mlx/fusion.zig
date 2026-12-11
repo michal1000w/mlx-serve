@@ -56,6 +56,21 @@ pub fn pickCut(live_best: usize, cached_best: usize, restored: usize, limit: usi
     return sharedCut(live_best, restored, limit) orelse sharedCut(cached_best, restored, limit);
 }
 
+/// Where a prefill cuts at its prompt's leading-block end (`Slot.prefix_boundary`), exact (siblings part right there),
+/// when it lies at least `MIN_SHARED` past `restored` and within `limit`. Independent of Fusion.
+pub fn boundaryCut(boundary: usize, restored: usize, limit: usize) ?usize {
+    if (boundary < restored + MIN_SHARED or boundary > limit) return null;
+    return boundary;
+}
+
+/// A share's cut moved up to the leading-block end (`boundaryCut`'s answer) the share covers, so the committed
+/// prefix is the whole block rather than the block floored to `CUT_ALIGN`.
+pub fn snapCut(cut: ?usize, best_shared: usize, boundary: ?usize) ?usize {
+    const c = cut orelse return null;
+    const b = boundary orelse return c;
+    return if (c < b and b <= best_shared) b else c;
+}
+
 /// A prefill chunk `[pos, end)` that would run past `cut` (positions relative to this prefill) ends at the cut, so
 /// the state there can be checkpointed; a chunk that starts at or past it is unchanged.
 pub fn chunkEndAtCut(pos: usize, end: usize, cut: ?usize) usize {
@@ -95,6 +110,22 @@ test "fusion: the cut is the shared length on the grid, past the restore by MIN_
     try testing.expectEqual(@as(?usize, 1984), sharedCut(5000, 0, 1990)); // an identical prompt: up to the limit
     try testing.expectEqual(@as(?usize, null), sharedCut(511, 0, 4000));
     try testing.expectEqual(@as(?usize, 512), sharedCut(512, 0, 4000));
+}
+
+test "fusion: a leading-block cut is exact, past the restore by MIN_SHARED, within the checkpoint range" {
+    try testing.expectEqual(@as(?usize, 9788), boundaryCut(9788, 0, 10300));
+    try testing.expectEqual(@as(?usize, 9788), boundaryCut(9788, 8192, 10300));
+    try testing.expectEqual(@as(?usize, null), boundaryCut(9788, 9300, 10300)); // the restore already covers it
+    try testing.expectEqual(@as(?usize, null), boundaryCut(9788, 0, 9700)); // past the last checkpoint position
+    try testing.expectEqual(@as(?usize, null), boundaryCut(0, 0, 10300));
+}
+
+test "fusion: a share's cut moves up to a leading-block end it covers" {
+    try testing.expectEqual(@as(?usize, 9785), snapCut(9728, 9788, 9785));
+    try testing.expectEqual(@as(?usize, 9728), snapCut(9728, 9780, 9785)); // the share stops short of the block
+    try testing.expectEqual(@as(?usize, 12032), snapCut(12032, 12050, 9785)); // a share past the block keeps its cut
+    try testing.expectEqual(@as(?usize, 9728), snapCut(9728, 9788, null));
+    try testing.expectEqual(@as(?usize, null), snapCut(null, 0, 9785));
 }
 
 test "fusion: a live sibling's share wins over a longer cached one; the cache alone still cuts" {
