@@ -39,7 +39,7 @@ def body(i, n):
 
 def hold(i):
     c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=900)
-    c.request("POST", "/v1/chat/completions", body(i, 300), {"Content-Type": "application/json"})
+    c.request("POST", "/v1/chat/completions", body(i, 600), {"Content-Type": "application/json"})
     c.getresponse().read()
 
 holders = [threading.Thread(target=hold, args=(i,), daemon=True) for i in range(FULL)]
@@ -53,11 +53,13 @@ r = c.getresponse()
 head_s = time.time() - t0
 lines = []
 first_data_s = None
+first_content_s = None
 while True:
     line = r.fp.readline()
     if not line: break
     line = line.decode().strip()
     if line.startswith("data:") and first_data_s is None: first_data_s = time.time() - t0
+    if first_content_s is None and '"content":"' in line and '"content":""' not in line: first_content_s = time.time() - t0
     lines.append(line)
     if line == "data: [DONE]": break
 total_s = time.time() - t0
@@ -70,7 +72,12 @@ def check(ok, msg):
 role = next((l for l in lines if l.startswith("data:") and '"role":"assistant"' in l), None)
 check(r.status == 200 and head_s < 3.0, f"a request past the queue gets its SSE head at once ({head_s:.1f}s, status {r.status})")
 check(role is not None and first_data_s is not None and first_data_s < 3.0, f"... and its role chunk ({first_data_s}s)")
-check(total_s > 5.0 and any(l.startswith(": keepalive") for l in lines), f"... and keepalives while it waits ({total_s:.1f}s)")
+check(total_s > 1.5, f"... after really waiting for queue room ({total_s:.1f}s)")
+# Keepalives come every 5 s (STREAM_KEEPALIVE_MS): only a wait for the first token longer than that must carry one.
+if first_content_s is not None and first_content_s > 6.5:
+    check(any(l.startswith(": keepalive") for l in lines), f"... and keepalives while it waits ({first_content_s:.1f}s to its first token)")
+else:
+    print(f"  (no keepalive required: first token after {first_content_s}s)")
 check(lines[-1:] == ["data: [DONE]"] and sum('"content"' in l for l in lines) >= 2, "... and completes once room frees")
 print(f"  ({busy} holders still running at the end)")
 sys.exit(1 if fails else 0)

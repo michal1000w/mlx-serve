@@ -101,10 +101,11 @@ fn batchVerdictWith(entry: *const LoadedModel, launch_serial: bool) scheduler_mo
     return if (mlx_engine.api().batches_decode(cfg)) .ok else .arch;
 }
 
-/// Requests this server decodes at once for a model: every request in flight (`--max-concurrent` + the submit queue)
-/// shares one batch, up to a group and an engine's sessions; a model that does not batch decodes one at a time.
+/// At most how many requests this server decodes at once for a model: every request in flight (`--max-concurrent` +
+/// the submit queue) may share one batch, up to a group and an engine's sessions; admission and padding waste can
+/// serialize fewer. A model that does not batch decodes one at a time (none for an engine with no session).
 fn parallelDecode(why: scheduler_mod.BatchVerdict, in_flight_cap: u32, sessions: ?u32) u32 {
-    if (why != .ok) return @min(sessions orelse 1, 1);
+    if (why != .ok) return if (sessions == 0) 0 else 1;
     return @max(1, @min(in_flight_cap, scheduler_mod.MAX_BATCH_GROUP, sessions orelse std.math.maxInt(u32)));
 }
 

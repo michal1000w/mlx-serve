@@ -107,8 +107,8 @@ Cause: qwen4's state is written in place, so the commit keys the stop and the to
 lookahead, an MTP round's accepted drafts). The next turn re-renders a different token there, misses the decode-end
 checkpoint by one, and commits a NEW entry, so the count cap evicted the tip of the agent due next.
 Fix: a stop's lookahead is the template's post-stop token, an MTP round ends at an accepted stop, a turn that differs
-only in its last token replaces its entry, and entries are at least 2x `--max-concurrent`.
-Guards: `stopLookahead`, `mtpRoundBoundary`, `HotPrefixCache: a turn that differs ... replaces it in place`,
+only in its last token replaces its entry, and entries are at least 2x (`--max-concurrent` + 1).
+Guards: `StopLook` (`canonicalLookahead`), `mtpRoundBoundary`, `HotPrefixCache: a turn that differs ... replaces it in place`,
 `prefixCacheEntriesFor`.
 
 ### Every DeepSeek-V4.1 turn rewrote the conversation's whole state to the SSD (#1124)

@@ -429,8 +429,8 @@ fn printUsage(io: std.Io) void {
         \\                        Default 0.25; 0 = the old schedule.
         \\  --prefix-cache-entries <n>
         \\                      Hot prefix cache LRU capacity in entries
-        \\                        (default: 32; at least 2x --max-concurrent
-        \\                        when that is above 1). 0 disables all
+        \\                        (default: 32; at least 2x (--max-concurrent
+        \\                        + 1) when that is above 1). 0 disables all
         \\                        prefix reuse.
         \\  --no-prefix-cache-ram
         \\                      Disable idle RAM retention; an enabled SSD tier

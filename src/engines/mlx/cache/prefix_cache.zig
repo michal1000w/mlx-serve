@@ -3497,13 +3497,12 @@ pub const HotPrefixCache = struct {
         if (replace_idx) |idx| {
             const e = &self.entries.items[idx];
 
-            // Phase 1: SSM checkpoint inheritance on prefix-extend. The
-            // replace path triggers when the new entry's tokens fully
-            // extend the old's (i.e., e.tokens is a prefix of `tokens`).
-            // The old SSM checkpoints were captured at positions inside
-            // e.tokens, so they're still valid for the new entry — those
-            // positions are a strict prefix of `tokens`. Inherit them and
-            // append any new checkpoints from this turn that don't overlap.
+            // Phase 1: SSM checkpoint inheritance. The new entry shares its
+            // first `replace_shared` tokens with the old one (all of the old
+            // entry on a prefix-extend; all but its tail when a turn differs
+            // only at the end). Old checkpoints at or below that point are
+            // still valid for the new entry: inherit them and append this
+            // turn's checkpoints that don't overlap.
             //
             // Without this, multi-turn flows lose checkpoints fast: turn 2's
             // prefill of the short tail captures few or no checkpoints, so

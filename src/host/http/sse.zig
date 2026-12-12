@@ -250,3 +250,26 @@ test "QueuedStream: a queued request's first beat sends the SSE head and its ope
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, got, "\"role\":\"assistant\""));
     try testing.expect(q.opened);
 }
+
+test "QueuedStream: a request refused after its stream opened while queued gets an error event, not a second head" {
+    const testing = std.testing;
+    const errors = @import("errors.zig");
+    inline for (.{ .openai, .anthropic }) |surface| {
+        var sv: [2]std.posix.fd_t = undefined;
+        try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+        defer _ = std.c.close(sv[0]);
+        var q: QueuedStream = .{ .stream = &conn, .kind = "test", .allow_headers = "", .style = .sse_comment };
+        const b = q.waitBeat();
+        b.beat(b.ctx);
+        try errors.sendGenerationError(testing.allocator, &conn, error.Shutdown, surface);
+        var buf: [4096]u8 = undefined;
+        const n = std.c.recv(sv[1], &buf, buf.len, 0x80); // MSG_DONTWAIT
+        try testing.expect(n > 0);
+        const got = buf[0..@intCast(n)];
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, got, "HTTP/1.1"));
+        try testing.expect(std.mem.indexOf(u8, got, "\"error\"") != null);
+    }
+}

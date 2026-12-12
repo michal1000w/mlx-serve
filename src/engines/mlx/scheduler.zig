@@ -111,6 +111,7 @@ pub const resolveDecodeShare = @import("prefill_interleave.zig").resolveDecodeSh
 pub const LlamaSettings = @import("scheduler/params.zig").LlamaSettings;
 pub const LoadParams = @import("scheduler/params.zig").LoadParams;
 pub const SubmitParams = @import("scheduler/params.zig").SubmitParams;
+const WaitBeat = @import("../../host/gpu_thread/params.zig").WaitBeat;
 pub const PromiseLedger = @import("scheduler/params.zig").PromiseLedger;
 pub const postEvictionPrefillChunk = @import("scheduler/params.zig").postEvictionPrefillChunk;
 pub const adaptiveChunkWidthFor = @import("scheduler/params.zig").adaptiveChunkWidthFor;
@@ -617,13 +618,18 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
 }
 
 /// One wait on `cond` (caller holds `queue_mu`); with a beat, the wait times out each `every_ms` and the beat runs
-/// with the lock released.
-fn waitOrBeat(self: *Scheduler, cond: *std.Io.Condition, beat: ?@import("../../host/gpu_thread/params.zig").WaitBeat) void {
+/// with the lock released. Uncancelable either way: only the timeout ends a wait early.
+fn waitOrBeat(self: *Scheduler, cond: *std.Io.Condition, beat: ?WaitBeat) void {
     const b = beat orelse return cond.waitUncancelable(self.io, &self.queue_mu);
-    cond.waitTimeout(self.io, &self.queue_mu, .{ .duration = .{ .raw = .fromMilliseconds(b.every_ms), .clock = .boot } }) catch {
-        self.queue_mu.unlock(self.io);
-        defer self.queue_mu.lockUncancelable(self.io);
-        b.beat(b.ctx);
+    const protection = self.io.swapCancelProtection(.blocked);
+    defer _ = self.io.swapCancelProtection(protection);
+    cond.waitTimeout(self.io, &self.queue_mu, .{ .duration = .{ .raw = .fromMilliseconds(b.every_ms), .clock = .boot } }) catch |err| switch (err) {
+        error.Canceled => unreachable,
+        error.Timeout => {
+            self.queue_mu.unlock(self.io);
+            defer self.queue_mu.lockUncancelable(self.io);
+            b.beat(b.ctx);
+        },
     };
 }
 

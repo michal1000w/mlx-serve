@@ -59,6 +59,7 @@ const formatPerfBracket = @import("format.zig").formatPerfBracket;
 const MropeData = @import("../media/encode.zig").MropeData;
 const sendStreamKeepalive = @import("../http/sse.zig").sendStreamKeepalive;
 const QueuedStream = @import("../http/sse.zig").QueuedStream;
+const beatStreamKeepalive = @import("../http/sse.zig").beatStreamKeepalive;
 
 /// The role chunk a chat stream opens with, sent from the submit wait when the request queues.
 const RoleOpen = struct {
@@ -70,7 +71,6 @@ const RoleOpen = struct {
         try sendSSEChunk(r.allocator, stream, r.chat_id, r.model_name, .{ .role = "assistant", .content = "" }, null, null, null, .{});
     }
 };
-const beatStreamKeepalive = @import("../http/sse.zig").beatStreamKeepalive;
 
 /// Token-stream adapter that drives the streaming SSE state machine the same
 /// way regardless of whether speculative decoding (PLD / drafter) is on. Each
