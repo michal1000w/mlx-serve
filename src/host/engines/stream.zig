@@ -8,6 +8,8 @@ const abi = @import("../../abi/engine.zig");
 const logprob = @import("../../sdk/request/logprob.zig");
 const ConstraintSpan = @import("../../sdk/grammar/protocol.zig").ConstraintSpan;
 const crt = @import("../../sdk/util/crt.zig");
+const Ledger = @import("../usage/ledger.zig").Ledger;
+const prices = @import("../usage/prices.zig");
 
 pub const LogprobResult = logprob.LogprobResult;
 pub const TokenLogprob = logprob.TokenLogprob;
@@ -72,6 +74,9 @@ pub const Stream = struct {
     prompt_logprobs_buf: std.ArrayList(LogprobResult) = .empty,
     /// Forwards `cancel` to the engine running the request.
     canceller: ?Canceller = null,
+    /// Where the request's final numbers are counted when the last holder lets go, under the id it ran as.
+    usage: ?*Ledger = null,
+    usage_model: []u8 = &.{},
 
     pub const Canceller = struct { ctx: *anyopaque, cancel: *const fn (ctx: *anyopaque) void };
 
@@ -91,7 +96,15 @@ pub const Stream = struct {
         if (self.refs.fetchSub(1, .acq_rel) == 1) self.free();
     }
 
+    /// Counts this request into `ledger` once it ends (`Ledger.record` skips one never prefilled).
+    pub fn countInto(self: *Stream, ledger: *Ledger, model_id: []const u8) !void {
+        self.usage_model = try self.allocator.dupe(u8, model_id);
+        self.usage = ledger;
+    }
+
     fn free(self: *Stream) void {
+        if (self.usage) |l| l.record(self.usage_model, self.prompt_tokens, self.cached_tokens, self.completion_tokens);
+        self.allocator.free(self.usage_model);
         if (self.error_code) |code| self.allocator.free(code);
         for (self.logprobs_buf.items) |*lp| self.allocator.free(lp.top_logprobs);
         self.logprobs_buf.deinit(self.allocator);
@@ -421,4 +434,33 @@ test "stream: awaitFinished waits for a cancelled request's finished and its tim
     defer c.release();
     c.cancel();
     try testing.expect(!c.awaitFinished(10));
+}
+
+test "stream: the last holder counts the request into the ledger once, cancelled ones too; no prefill, no count" {
+    const book = try prices.parse(testing.allocator,
+        \\{"version":1,"checked":"","currency":"USD","unit":"","models":[]}
+    );
+    defer book.deinit();
+    var ledger = Ledger.init(testing.allocator, testing.io, &book.value, "");
+    defer ledger.deinit();
+
+    const s = try Stream.create(testing.allocator, testing.io);
+    try s.countInto(&ledger, "m");
+    s.engineHolds();
+    _ = send(s, .{ .kind = .prefilled, .prompt_tokens = 7, .cached = 3 });
+    _ = send(s, .{ .kind = .tokens, .tokens = abi.span(u32, &.{ 4, 5 }) });
+    s.cancel();
+    _ = send(s, .{ .kind = .finished, .reason = .cancelled });
+    try testing.expectEqual(@as(usize, 0), ledger.pending.count());
+    s.release();
+
+    const refused = try Stream.create(testing.allocator, testing.io);
+    try refused.countInto(&ledger, "m");
+    refused.release();
+
+    const row = ledger.pending.get("m").?;
+    try testing.expectEqual(@as(u64, 1), row.requests);
+    try testing.expectEqual(@as(u64, 4), row.prompt);
+    try testing.expectEqual(@as(u64, 3), row.cached);
+    try testing.expectEqual(@as(u64, 2), row.completion);
 }

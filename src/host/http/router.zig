@@ -7,6 +7,7 @@ const startup_work = @import("../../sdk/util/startup_work.zig");
 const log = @import("../../sdk/util/log.zig");
 const media_mod = @import("../media_jobs/gen.zig");
 const instr = @import("../metrics/metrics.zig");
+const usage_prices = @import("../usage/prices.zig");
 const lan_mod = @import("../lan/lan.zig");
 const multipart = @import("multipart.zig");
 const ws_mod = @import("ws.zig");
@@ -146,6 +147,9 @@ const ROUTE_PATHS = [_][]const u8{
     "/v1/responses",
     "/v1/responses/compact",
     "/v1/unload-model",
+    "/v1/usage",
+    "/v1/usage/prices",
+    "/v1/usage/reset",
     "/v1/video/generations",
 };
 
@@ -409,6 +413,30 @@ pub fn handleConnection(
         } else {
             try sendResponse(stream, "503 Service Unavailable", "application/json", "{\"error\":\"metrics not enabled — start with --metrics\"}");
         }
+        return;
+    }
+    // Lifetime usage is the host's own business: a keyless LAN peer never reaches it (`lan.routeClass` denies it) and
+    // only this machine may zero it, key or not.
+    if (std.mem.eql(u8, method, "GET") and isRoute(path, "/v1/usage/prices")) {
+        try sendResponseQuiet(stream, "200 OK", "application/json", usage_prices.embedded);
+        return;
+    }
+    if (isRoute(path, "/v1/usage") or isRoute(path, "/v1/usage/reset")) {
+        const reset = isRoute(path, "/v1/usage/reset");
+        if (!std.mem.eql(u8, method, if (reset) "POST" else "GET"))
+            return sendErrorResponse(allocator, stream, "405 Method Not Allowed", "invalid_request_error", if (reset) "use POST" else "use GET", 405);
+        const ledger = http_server.g_usage orelse return sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", "usage is not ready", 503);
+        if (reset) {
+            if (!http_server.peerIsLoopback(stream)) return sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", "usage can only be reset from this machine", 403);
+            ledger.reset() catch |err| {
+                log.warn("[usage] reset failed: {s}\n", .{@errorName(err)});
+                return sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "could not reset usage", 500);
+            };
+            log.info("[usage] counters reset\n", .{});
+        }
+        const body = try ledger.render(allocator);
+        defer allocator.free(body);
+        try sendResponseQuiet(stream, "200 OK", "application/json", body);
         return;
     }
     if (std.mem.eql(u8, method, "OPTIONS")) {

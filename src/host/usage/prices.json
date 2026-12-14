@@ -1,0 +1,129 @@
+{
+  "version": 1,
+  "checked": "2026-12-14",
+  "currency": "USD",
+  "unit": "per 1M tokens",
+  "models": [
+    {
+      "key": "qwen4-35b-a3b",
+      "label": "Qwen4-35B-A3B",
+      "match": ["qwen4-35b-a3b"],
+      "provider": "Alibaba Cloud Model Studio",
+      "apiModel": "qwen4-35b-a3b",
+      "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
+      "basis": "official",
+      "note": "International list price. Alibaba publishes no cache-hit rate for this model, so cached tokens count as $0 (savings are a lower bound).",
+      "tiers": [{ "promptTokensUpTo": null, "input": 0.06, "cachedInput": 0, "output": 0.36 }]
+    },
+    {
+      "key": "qwen3.8-flash",
+      "label": "Qwen3.8-Flash-Next",
+      "match": ["qwen3.8-flash", "qwen-3.8-flash"],
+      "provider": "Alibaba Cloud Model Studio",
+      "apiModel": "qwen3.8-flash",
+      "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
+      "basis": "official",
+      "note": "qwen3.8-flash is the hosted version of Qwen3.8-Flash-Next. International list price. No published cache-hit rate, so cached tokens count as $0 (lower bound).",
+      "tiers": [{ "promptTokensUpTo": null, "input": 0.15, "cachedInput": 0, "output": 0.47 }]
+    },
+    {
+      "key": "deepseek-v4.1-flash",
+      "label": "DeepSeek-V4.1-Flash",
+      "match": ["deepseek-v4.1-flash"],
+      "provider": "DeepSeek",
+      "apiModel": "deepseek-flash",
+      "source": "https://api-docs.deepseek.com/quick_start/pricing",
+      "basis": "official",
+      "note": "DeepSeek charges by time of day; the off-peak rate (half of the 0.30 / 0.006 / 1.20 peak rate) is used, so savings are a lower bound.",
+      "tiers": [{ "promptTokensUpTo": null, "input": 0.15, "cachedInput": 0.003, "output": 0.60 }]
+    },
+    {
+      "key": "deepseek-v3.2-speciale",
+      "label": "DeepSeek-V3.2-Speciale",
+      "match": ["deepseek-v3.2-speciale"],
+      "provider": "DeepSeek",
+      "apiModel": "deepseek-v4-pro",
+      "source": "https://api-docs.deepseek.com/quick_start/pricing",
+      "basis": "nearest",
+      "note": "The Speciale endpoint was withdrawn on 2025-12-15. Priced at DeepSeek's current flagship, deepseek-v4-pro, at the peak list rate.",
+      "tiers": [{ "promptTokensUpTo": null, "input": 1.32, "cachedInput": 0.044, "output": 3.96 }]
+    },
+    {
+      "key": "glm-5.3-flash",
+      "label": "GLM-5.3-Flash",
+      "match": ["glm-5.3-flash"],
+      "provider": "Z.ai",
+      "apiModel": "GLM-5.3-Flash",
+      "source": "https://docs.z.ai/guides/overview/pricing",
+      "basis": "official",
+      "note": "",
+      "tiers": [{ "promptTokensUpTo": null, "input": 0.15, "cachedInput": 0.03, "output": 0.50 }]
+    },
+    {
+      "key": "gemma-4-26b-a4b",
+      "label": "Gemma 4 26B A4B",
+      "match": ["gemma-4-26b-a4b"],
+      "provider": "Google Cloud Vertex AI",
+      "apiModel": "Gemma 4 26B",
+      "source": "https://cloud.google.com/vertex-ai/generative-ai/pricing",
+      "basis": "official",
+      "note": "The Gemini API offers Gemma 4 only on its free tier; this is Vertex AI's paid rate.",
+      "tiers": [{ "promptTokensUpTo": null, "input": 0.15, "cachedInput": 0.015, "output": 0.60 }]
+    },
+    {
+      "key": "muse-spark",
+      "label": "Muse Spark Open",
+      "match": ["muse-spark"],
+      "provider": "Meta Model API",
+      "apiModel": "muse-spark-1.3",
+      "source": "https://dev.meta.ai/products/meta-model-api",
+      "basis": "nearest",
+      "note": "Meta sells the closed Muse Spark, not the open-weights release; priced at muse-spark-1.3.",
+      "tiers": [{ "promptTokensUpTo": null, "input": 1.25, "cachedInput": 0.15, "output": 4.25 }]
+    },
+    {
+      "key": "kimi-k2",
+      "label": "Kimi K2",
+      "match": ["kimi-k2"],
+      "provider": "Moonshot AI",
+      "apiModel": "kimi-k2.6",
+      "source": "https://platform.kimi.ai/docs/pricing/chat",
+      "basis": "nearest",
+      "note": "The original K2 snapshots are no longer sold; priced at kimi-k2.6.",
+      "tiers": [{ "promptTokensUpTo": null, "input": 0.95, "cachedInput": 0.16, "output": 4.00 }]
+    },
+    {
+      "key": "inkling-2-mini",
+      "label": "Inkling 2 Mini",
+      "match": ["inkling-2-mini"],
+      "provider": "Thinking Machines (Tinker Serving)",
+      "apiModel": "Inkling 2 Mini",
+      "source": "https://thinkingmachines.ai/tinker/pricing",
+      "basis": "official",
+      "note": "Tinker Serving is in beta.",
+      "tiers": [{ "promptTokensUpTo": null, "input": 0.15, "cachedInput": 0.015, "output": 0.50 }]
+    },
+    {
+      "key": "mistral-7b",
+      "label": "Mistral 7B Instruct",
+      "match": ["mistral-7b-instruct"],
+      "provider": "Mistral AI",
+      "apiModel": "open-mistral-7b",
+      "source": "https://docs.mistral.ai/inference/pricing",
+      "basis": "nearest",
+      "note": "The API served v0.3 and is retired; its listed rate is used. No cache discount.",
+      "tiers": [{ "promptTokensUpTo": null, "input": 0.25, "cachedInput": null, "output": 0.25 }]
+    },
+    {
+      "key": "qwen3-30b-a3b",
+      "label": "Qwen3-30B-A3B",
+      "match": ["qwen3-30b-a3b"],
+      "provider": "Alibaba Cloud Model Studio",
+      "apiModel": "qwen3.5-35b-a3b",
+      "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
+      "basis": "nearest",
+      "note": "Qwen3-30B-A3B is no longer listed; priced at the same size class, qwen3.5-35b-a3b. No cache discount listed.",
+      "tiers": [{ "promptTokensUpTo": null, "input": 0.25, "cachedInput": null, "output": 2.00 }]
+    }
+  ]
+}

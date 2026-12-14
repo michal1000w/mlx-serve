@@ -131,6 +131,8 @@ test {
     _ = @import("host/api/hardware.zig");
     _ = @import("engines/mlx/cache/restore_dump.zig");
     _ = @import("host/metrics/metrics.zig");
+    _ = @import("host/usage/prices.zig");
+    _ = @import("host/usage/ledger.zig");
     _ = @import("sdk/util/system.zig");
     _ = @import("engines/mlx/runtime/sleep_inhibit.zig");
     _ = @import("engines/mlx/cache/ssd/disk_tier.zig");

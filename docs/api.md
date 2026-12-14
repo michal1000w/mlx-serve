@@ -99,10 +99,27 @@ Stateful chains via `previous_response_id`, full streaming SSE with per-event `s
 - `POST /v1/models/rescan` — pick up models downloaded while the server runs (the app calls it after every download)
 - `POST /tokenize`, `POST /detokenize`, `GET /props` — tokenizer round-trip and llama.cpp-style server props
 - `GET /metrics`, `GET /metrics.json` — Prometheus + JSON (needs `--metrics`)
+- `GET /v1/usage` — lifetime usage per model and what the official paid API would have charged for it ([below](#usage-and-savings)); `GET /v1/usage/prices` — the price book; `POST /v1/usage/reset` — zero it (this machine only)
 - `GET /v1/responses/{id}`, `DELETE /v1/responses/{id}` — fetch / delete stored responses
 - `POST /v1/cache/export`, `POST /v1/cache/import`, `GET /v1/cache/rdma/info`, `POST /v1/cache/rdma/{offer,accept,pull,quiesce}`, `DELETE /v1/cache/rdma/offer/{id}` — opt-in peer KV-cache transfer ([below](#kv-cache-transfer))
 
 Every media endpoint takes `"stream": true` for SSE progress ending in a base64 `complete` payload. Image and video streams also accept `"preview": true` for a cheap JPEG on each denoise step (off by default; cached-velocity H3 video steps stay preview-less, and Mage-Flow image packs carry no Latent2RGB table). Media LoRAs use one grammar everywhere: `lora_paths` + `lora_scales`, up to 8, stacked. The paths are files on the server's disk, so only a client on the server's own machine may send them; from anyone else (LAN sharing, `--api-key`) a request carrying them is a 403.
+
+### Usage and savings
+
+Every generation request this server runs (chat completions, completions, Responses, Anthropic messages, Ollama, a request a LAN peer proxied here) is counted once, per model id, as soon as its prompt was prefilled, however it ended: finished, cancelled or failed. A request this server only proxies (to a LAN peer or a provider) is counted where it ran, or not at all. Embeddings and media jobs are not counted.
+
+`GET /v1/usage` (also saved as `~/.mlx-serve/usage.json`, at most a few seconds behind, so it survives restarts):
+
+```json
+{"version": 1, "since": "2026-12-14T09:30:00.000Z", "updated": "…", "currency": "USD", "unit": "per 1M tokens", "checked": "2026-12-14",
+ "models": [{"model": "mlx-community/Qwen4-35B-A3B-4bit", "label": "Qwen4-35B-A3B", "priced": true, "basis": "official",
+             "provider": "Alibaba Cloud Model Studio", "apiModel": "qwen4-35b-a3b", "source": "https://…", "note": "…",
+             "requests": 12, "promptTokens": 1000, "cachedTokens": 500, "completionTokens": 300, "cost": 0.0123}],
+ "totals": {"requests": 12, "promptTokens": 1000, "cachedTokens": 500, "completionTokens": 300, "cost": 0.0123, "unpricedRequests": 0}}
+```
+
+`promptTokens` are the prompt tokens the model computed, `cachedTokens` the ones restored from the prefix cache, `completionTokens` include reasoning. Each request is priced when it runs, at the tier its own prompt falls in: `(promptTokens × input + cachedTokens × cachedInput + completionTokens × output) / 1e6`, where a `cachedInput` of `null` means the API gives no cache discount (cached tokens cost `input`). `basis` is `official` (the model's own API) or `nearest` (a comparable model's price, explained in `note`). A model with no entry in the book is listed with `priced: false` and costs nothing; it is never guessed. The price book (`GET /v1/usage/prices`) matches an entry when one of its `match` strings occurs in the model id's last path segment, lowercased with `_` read as `-`; the longest match wins. LAN peers without the API key reach none of these, and only a client on this machine may reset (403 otherwise).
 
 ### Qwen3-TTS voice cloning limits
 

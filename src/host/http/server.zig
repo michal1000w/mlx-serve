@@ -32,6 +32,8 @@ const stb = @import("stb");
 const webp = @import("webp");
 const metrics = @import("../status.zig");
 const instr = @import("../metrics/metrics.zig");
+const usage_mod = @import("../usage/ledger.zig");
+const usage_prices = @import("../usage/prices.zig");
 
 const Tokenizer = tokenizer_mod.Tokenizer;
 const ModelRegistry = model_registry_mod.ModelRegistry;
@@ -48,6 +50,8 @@ pub var active_conn_threads = std.atomic.Value(u32).init(0);
 /// otherwise. Gates the gauge-sampler thread and the /metrics + /metrics.json
 /// routes. When null, `/metrics*` return 503, which the console reads as "metrics off".
 pub var g_metrics: ?*instr.Metrics = null;
+/// The lifetime usage ledger `serve()` owns, for the length of the serve. Every generation request counts into it.
+pub var g_usage: ?*usage_mod.Ledger = null;
 /// Optional global API key (`--api-key`). When set, every NON-LOOPBACK request
 /// (i.e. from another machine over the network) except the `/health` probe and
 /// CORS preflight requires the key — the OpenAI/Anthropic/Ollama APIs AND the
@@ -444,6 +448,21 @@ pub fn serve(
         return err;
     };
     defer server.deinit(io);
+
+    // Before the scheduler, so it outlives it: a stream the engine lets go of last counts itself in at that moment.
+    const book = try usage_prices.parse(allocator, usage_prices.embedded);
+    defer book.deinit();
+    var usage_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var usage_ledger = usage_mod.Ledger.init(allocator, io, &book.value, model_settings_mod.homeFile(&usage_path_buf, usage_mod.FILE_NAME));
+    defer usage_ledger.deinit();
+    defer usage_ledger.flush();
+    g_usage = &usage_ledger;
+    defer g_usage = null;
+    var usage_stop = std.atomic.Value(bool).init(false);
+    const usage_thread = try std.Thread.spawn(.{}, usageFlushLoop, .{ &usage_ledger, &usage_stop });
+    defer usage_thread.join();
+    defer usage_stop.store(true, .monotonic);
+
     var startup: StartupResponder = .{ .server = &server, .registry = load_params.registry, .allocator = allocator, .io = io };
     if (!load_params.no_initial_load) startup.start();
     defer startup.stop();
@@ -773,6 +792,21 @@ pub fn armShutdownDeadline(slot: *std.atomic.Value(i64), now_ms: i64, secs: u32)
 /// does not spin, capped at 30s so a long window still costs ~nothing.
 pub fn idleEvictTickMs(window_ms: i64) i64 {
     return @max(1000, @min(@divTrunc(window_ms, 4), 30_000));
+}
+
+/// How long counted usage may wait for its write: what a crash can lose.
+const USAGE_FLUSH_MS: u32 = 2000;
+
+/// Coalesces the ledger's writes to one per `USAGE_FLUSH_MS` at most; `crt.sleepMs` as in the gauge sampler.
+fn usageFlushLoop(ledger: *usage_mod.Ledger, stop: *std.atomic.Value(bool)) void {
+    var waited: u32 = 0;
+    while (!stop.load(.monotonic)) {
+        crt.sleepMs(250);
+        waited += 250;
+        if (waited < USAGE_FLUSH_MS) continue;
+        waited = 0;
+        ledger.flush();
+    }
 }
 
 const GaugeSamplerCtx = struct {

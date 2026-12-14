@@ -212,6 +212,9 @@ test "lanShareDenial: shared inference surface only, resolved like dispatch" {
     try std.testing.expect(lanShareDenial(&l, reg, "OPTIONS", "/v1/messages", "", "application/json", false) == null);
     try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/load-model", "{}", "application/json", false) != null);
     try std.testing.expect(lanShareDenial(&l, reg, "GET", "/metrics", "", "application/json", false) != null);
+    // Lifetime usage is the host's own: a peer neither reads nor resets it.
+    try std.testing.expect(lanShareDenial(&l, reg, "GET", "/v1/usage", "", "application/json", false) != null);
+    try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/usage/reset", "", "application/json", false) != null);
     try std.testing.expect(lanShareDenial(&l, reg, "GET", "/", "", "application/json", false) != null);
     // `/props` is answered by its public subset before this gate; reaching the gate fails closed.
     try std.testing.expect(lanShareDenial(&l, reg, "GET", "/props", "", "application/json", false) != null);
