@@ -519,6 +519,19 @@ class APIClient {
         return ThroughputSnapshot.parse(json, at: Date().timeIntervalSinceReferenceDate)
     }
 
+    /// `GET /v1/usage`, or `POST /v1/usage/reset` (which answers with the zeroed body). nil when the body
+    /// is not one this app reads.
+    func fetchSavings(port: UInt16, reset: Bool = false) async throws -> SavingsReport? {
+        var request = APIClient.request(serverURL(port: port, path: reset ? "/v1/usage/reset" : "/v1/usage"))
+        if reset { request.httpMethod = "POST" }
+        let (data, response) = try await pollSession.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            throw APIError.badStatus(code: (response as? HTTPURLResponse)?.statusCode ?? 0,
+                                     detail: APIError.errorDetail(fromBody: data))
+        }
+        return SavingsReport.decode(data)
+    }
+
     // MARK: - Benchmarking
 
     /// The server's own measurement of one completion.

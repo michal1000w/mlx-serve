@@ -33,6 +33,8 @@ enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
     case voice
     case sandbox
     case messaging
+    /// Read-only: what local inference saved against the paid APIs, as the server tallies it.
+    case savings
     case updates
     /// Links out to the project. Deliberately its own category rather than
     /// rows inside Updates: that section is `selfUpdate`-gated, so on a Mac
@@ -58,6 +60,7 @@ enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
         case .voice:             return "Voice & Transcribe"
         case .sandbox:           return "Agent Sandbox"
         case .messaging:         return "Messaging — Telegram bot"
+        case .savings:           return "Savings"
         case .updates:           return "Updates"
         case .about:             return "About MLX-Serve"
         }
@@ -89,6 +92,7 @@ enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
         case .voice:             return "waveform"
         case .sandbox:           return "shield.lefthalf.filled"
         case .messaging:         return "paperplane"
+        case .savings:           return "dollarsign.circle"
         case .updates:           return "arrow.down.circle"
         case .about:             return "star"
         }

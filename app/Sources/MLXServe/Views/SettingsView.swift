@@ -192,6 +192,13 @@ struct SettingsView: View {
             MessagingSectionContent(bridge: appState.telegramBridge)
         }
 
+        SettingsSection(
+            category: .savings,
+            subtitle: "What your local requests would have cost on each model's official paid API."
+        ) {
+            SavingsSectionContent()
+        }
+
         // The Mac App Store updates the app itself; a pane offering a
         // DMG self-update would be dead UI there (and an App Review flag).
         // `SettingsCategory.visible(selfUpdate:)` mirrors this so the

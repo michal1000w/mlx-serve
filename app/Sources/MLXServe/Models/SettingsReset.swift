@@ -35,7 +35,8 @@ enum SettingsReset {
         // each of its rows (appearance/accent/text size/compact/shortcut)
         // carries its own control default or Reset (the shortcut row's).
         // Providers live in providers.json, edited row by row in their own pane.
-        case .updates, .about, .interface, .providers:
+        // Savings holds counters, not settings, and clears them with its own Reset.
+        case .updates, .about, .interface, .providers, .savings:
             return []
 
         // The model folder rows inside Server live in `ModelRoots` (UserDefaults), not in
