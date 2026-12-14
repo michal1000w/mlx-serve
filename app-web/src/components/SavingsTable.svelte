@@ -2,9 +2,11 @@
   import { fmt } from "../lib/format";
   import { safeSource, usd, type SavingsRow, type Totals } from "../lib/core/savings";
   import { t } from "../lib/i18n/i18n";
+  import { language } from "../lib/i18n/language.svelte";
 
   // Each model's tokens and what its official API would have charged, with the price's basis and note beside it.
-  let { id, label, rows, total, priced = true }: { id: string; label: string; rows: SavingsRow[]; total: Totals; priced?: boolean } = $props();
+  let { id, label, rows, total, priced = true, currency = "USD" }: { id: string; label: string; rows: SavingsRow[]; total: Totals; priced?: boolean; currency?: string } = $props();
+  const money = (x: number) => usd(x, currency, language.current);
   const name = (r: SavingsRow) => r.entry?.label || (r.model.split("/").at(-1) ?? r.model);
 </script>
 
@@ -26,7 +28,9 @@
         <tr>
           <th scope="row">
             <span class="savings-model" title={r.model}>{name(r)}</span>
-            {#if r.entry}
+            {#if r.paid}
+              <span class="savings-basis"><span class="savings-badge unpriced">{t("Paid provider, not a saving")}</span> {r.paid}</span>
+            {:else if r.entry}
               <span class="savings-basis">
                 <span class="savings-badge" class:nearest={r.entry.basis === "nearest"}>{r.entry.basis === "official" ? t("Official price") : t("Nearest comparable")}</span>
                 {#if safeSource(r.entry.source)}
@@ -44,7 +48,7 @@
           <td class="num">{fmt(r.prompt)}</td>
           <td class="num">{fmt(r.cached)}</td>
           <td class="num">{fmt(r.completion)}</td>
-          <td class="num savings-cost" class:unpriced={!r.entry}>{priced && r.entry ? usd(r.cost) : "—"}</td>
+          <td class="num savings-cost" class:unpriced={!r.entry}>{priced && r.entry ? money(r.cost) : "—"}</td>
         </tr>
       {/each}
     </tbody>
@@ -56,7 +60,7 @@
           <td class="num">{fmt(total.prompt)}</td>
           <td class="num">{fmt(total.cached)}</td>
           <td class="num">{fmt(total.completion)}</td>
-          <td class="num savings-cost">{priced ? usd(total.cost) : "—"}</td>
+          <td class="num savings-cost">{priced ? money(total.cost) : "—"}</td>
         </tr>
       </tfoot>
     {/if}

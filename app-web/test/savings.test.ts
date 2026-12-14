@@ -22,15 +22,27 @@ const book = parseBook({
       ],
     },
     { key: "acme-7b-pro", label: "Acme Pro", match: ["acme-7b-pro"], basis: "nearest", tiers: [{ input: 3, cachedInput: null, output: 6 }] },
-    { key: "broken", match: ["broken"], tiers: [{ input: -1, output: 1 }] },
   ],
 })!;
+const entry = (tiers: unknown[], match: unknown[] = ["x"]) => ({ version: 1, models: [{ key: "x", match, tiers }] });
 
 describe("price book", () => {
-  it("refuses anything but a version-1 book and drops entries that cannot price", () => {
+  it("refuses, as the server does, anything but a version-1 book whose every entry can price", () => {
     expect(parseBook({ version: 2, models: [] })).toBeNull();
     expect(parseBook("nope")).toBeNull();
     expect(book.models.map((m) => m.key)).toEqual(["acme-7b", "acme-7b-pro"]);
+    expect(parseBook(entry([{ input: 1, output: 1 }]))).not.toBeNull();
+    for (const bad of [
+      entry([]),
+      entry([{ input: -1, output: 1 }]),
+      entry([{ input: 1, cachedInput: -1, output: 1 }]),
+      entry([{ input: 1, output: 1 }], []),
+      entry([{ input: 1, output: 1 }], [""]),
+      entry([{ promptTokensUpTo: 10, input: 1, output: 1 }]),
+      entry([{ promptTokensUpTo: 10, input: 1, output: 1 }, { promptTokensUpTo: 10, input: 1, output: 1 }, { input: 1, output: 1 }]),
+      entry([{ input: 1, output: 1 }, { promptTokensUpTo: 10, input: 1, output: 1 }]),
+    ])
+      expect(parseBook(bad)).toBeNull();
   });
   it("matches the longest string on the id's last segment, lowercase with _ as -", () => {
     expect(normalizeModel("org/ACME_7B-4bit")).toBe("acme-7b-4bit");
@@ -78,6 +90,22 @@ describe("a chat's savings", () => {
     expect(s.total.cost).toBeCloseTo(s.rows[0]!.cost, 12);
     expect(chatSavings([{ billing: [{ prompt: 1, cached: 0, completion: 0 }] }], "acme-7b", null).rows[0]!.entry).toBeNull();
   });
+  it("prices a LAN peer's model as a saving and never a paid provider's", () => {
+    const s = chatSavings(
+      [
+        { model: "org/acme-7b-4bit@studio", billing: [{ prompt: 100, cached: 0, completion: 0 }] },
+        { model: "acme-7b@acme-cloud", paid: "acme-cloud", billing: [{ prompt: 1000, cached: 0, completion: 10 }] },
+      ],
+      "x",
+      book,
+    );
+    const peer = s.rows.find((r) => r.model.endsWith("@studio"))!,
+      paid = s.rows.find((r) => r.paid)!;
+    expect(peer.entry?.key).toBe("acme-7b");
+    expect(peer.cost).toBeCloseTo(100 / 1e6, 12);
+    expect(paid).toMatchObject({ model: "acme-7b@acme-cloud", paid: "acme-cloud", entry: null, cost: 0, requests: 1 });
+    expect(s.total.cost).toBeCloseTo(peer.cost, 12);
+  });
 });
 
 describe("lifetime usage", () => {
@@ -105,12 +133,15 @@ describe("lifetime usage", () => {
 });
 
 describe("formatting", () => {
-  it("shows cents from one cent up, four places below and a floor under that", () => {
+  it("shows cents from one cent up, four places below and a floor under that, in the book's currency", () => {
     expect(usd(0)).toBe("$0.00");
     expect(usd(-1)).toBe("$0.00");
     expect(usd(1234.567)).toBe("$1,234.57");
     expect(usd(0.0042)).toBe("$0.0042");
     expect(usd(0.00001)).toBe("<$0.0001");
+    expect(usd(1234.567, "EUR", "en")).toBe("€1,234.57");
+    expect(usd(2, "USD", "zh-Hans")).toBe("US$2.00");
+    expect(usd(2, "not a currency", "en")).toBe("$2.00");
   });
   it("links only an http(s) source", () => {
     expect(safeSource("https://acme.test/p")).toBe("https://acme.test/p");

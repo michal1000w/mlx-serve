@@ -110,6 +110,7 @@ function cleanSession(value: unknown, id: string, mediaIds?: Map<string, string>
           : {}),
         ...(m.error !== undefined ? { error: text(m.error) } : {}),
         ...(typeof m.model === "string" && m.model ? { model: text(m.model, 512) } : {}),
+        ...(typeof m.paid === "string" && m.paid ? { paid: text(m.paid, 512) } : {}),
         ...(Array.isArray(m.billing)
           ? {
               billing: m.billing.slice(0, 256).map((b: unknown) => ({

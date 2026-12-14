@@ -63,6 +63,26 @@ describe("Library archive", () => {
   });
 });
 
+describe("Library archive: chat costs", () => {
+  it("keeps each reply's model, paid provider and requests through export and import, at most 256 requests", async () => {
+    const library = new MemoryLibrary();
+    const billed = session("b");
+    billed.messages[1] = {
+      ...billed.messages[1]!,
+      model: "org/acme-7b",
+      paid: "acme-cloud",
+      billing: Array.from({ length: 300 }, (_, i) => ({ prompt: i, cached: 1, completion: 2 })),
+    };
+    await library.put("b", { type: "chat", server, model: "m/chat", prompt: "Plans", blob: new Blob([JSON.stringify(billed)], { type: "application/json" }) });
+    const copy = new MemoryLibrary();
+    await importArchive(copy.asLibrary, await archiveLibrary(library.asLibrary));
+    const reply = JSON.parse(await [...copy.items.values()][0]!.blob.text()).messages[1];
+    expect([reply.model, reply.paid]).toEqual(["org/acme-7b", "acme-cloud"]);
+    expect(reply.billing).toHaveLength(256);
+    expect(reply.billing[255]).toEqual({ prompt: 255, cached: 1, completion: 2 });
+  });
+});
+
 describe("chat export", () => {
   it("writes Markdown with speaker headings, reasoning in details and attachments as images", () => {
     const s = cleanSession(session("c"), "c");

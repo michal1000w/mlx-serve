@@ -55,6 +55,7 @@ export class MonitorWorkspace {
   #poller: MetricsPoller<Feed> | undefined;
   #modelPoller: MetricsPoller<Record<string, unknown>[]> | undefined;
   #usagePoller: MetricsPoller<UsageReport | null> | undefined;
+  #usageShown = false;
   #storage: HistoryStorage | undefined;
   #generation = 0;
   #lastSave = 0;
@@ -116,7 +117,13 @@ export class MonitorWorkspace {
     );
     this.#poller.setVisible(true);
     this.#modelPoller.setVisible(true);
-    this.#usagePoller.setVisible(true);
+    this.#usagePoller.setVisible(this.#usageShown);
+  }
+
+  /** Lifetime usage is read only while the Monitoring pane shows it. */
+  showUsage(shown: boolean) {
+    this.#usageShown = shown;
+    this.#usagePoller?.setVisible(shown);
   }
 
   async save() {

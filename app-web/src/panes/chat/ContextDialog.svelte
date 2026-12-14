@@ -4,6 +4,7 @@
   import { usd } from "../../lib/core/savings";
   import { getApp } from "../../lib/app.svelte";
   import { t } from "../../lib/i18n/i18n";
+  import { language } from "../../lib/i18n/language.svelte";
 
   let { onclose }: { onclose: () => void } = $props();
   const chat = getApp().chat;
@@ -32,15 +33,15 @@
       <dd>{message?.tokensPerSecond ? number(message.tokensPerSecond) + " tok/sec" : t("Not reported")}</dd>
     </dl>
     <p>{t("Reported by the last completed request; includes no estimate for your draft.")}</p>
-    <h3 class="savings-title">{t("Estimated API cost of this chat")}</h3>
+    <h3 class="savings-title">{t("Estimated API cost of this chat as it stands")}</h3>
     {#if savings.rows.length}
-      <p class="savings-headline" id="chat-savings-total"><strong>{chat.prices ? usd(savings.total.cost) : "—"}</strong> {t("at official API prices, saved by running locally")}</p>
-      <SavingsTable id="chat-savings" label={t("Estimated API cost of this chat")} rows={savings.rows} total={savings.total} priced={!!chat.prices} />
+      <p class="savings-headline" id="chat-savings-total"><strong>{chat.prices ? usd(savings.total.cost, chat.prices.currency, language.current) : "—"}</strong> {t("at official API prices, saved by running locally")}</p>
+      <SavingsTable id="chat-savings" label={t("Estimated API cost of this chat")} rows={savings.rows} total={savings.total} priced={!!chat.prices} currency={chat.prices?.currency} />
       <p class="section-description">
         {chat.prices
           ? t("Prices per 1M tokens, checked %@. Prompt counts uncached tokens; Generated includes reasoning.", [chat.prices.checked]) +
             " " +
-            t("A chat saved before costs were tracked counts only each reply's last request.")
+            t("An older reply counts only its last request, at the chat's current model.")
           : t("This server publishes no price book, so only tokens are shown.")}
       </p>
     {:else}

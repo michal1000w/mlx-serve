@@ -1380,7 +1380,10 @@ const ZH: Record<string, string> = {
   "Each request is priced when it runs.": "每个请求在运行时计价。",
   "%@ requests ran on models with no official API price and count as $0.": "%@ 个请求运行在无官方 API 价格的模型上，按 $0 计。",
   "at official API prices, saved by running locally": "按官方 API 价格计，本地运行所节省",
-  "A chat saved before costs were tracked counts only each reply's last request.": "开始记录费用之前保存的对话，每条回复只计最后一个请求。",
+  "An older reply counts only its last request, at the chat's current model.": "较早的回复只计最后一个请求，按对话当前的模型计价。",
+  "Estimated API cost of this chat as it stands": "此对话目前的预估 API 费用",
+  "1 request ran on a model with no official API price and counts as $0.": "1 个请求运行在无官方 API 价格的模型上，按 $0 计。",
+  "Paid provider, not a saving": "付费服务商，不计为节省",
   "This server publishes no price book, so only tokens are shown.": "此服务器未提供价目表，因此只显示令牌数。",
   "No completed requests in this chat yet.": "此对话尚无已完成的请求。",
 };

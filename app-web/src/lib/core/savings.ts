@@ -17,30 +17,40 @@ export type PriceBook = { checked: string; currency: string; unit: string; model
 /** One request's tokens: `prompt` excludes the cached ones, `completion` includes reasoning. */
 export type TokenSplit = { prompt: number; cached: number; completion: number };
 export type Totals = TokenSplit & { requests: number; cost: number };
-export type SavingsRow = Totals & { model: string; entry: PriceEntry | null };
+/** `paid` names the cloud provider a request was sent to: money spent, never a saving. */
+export type SavingsRow = Totals & { model: string; entry: PriceEntry | null; paid?: string };
 
 const count = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0);
 const price = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
 const str = (v: unknown) => (typeof v === "string" ? v : "");
 
-/** The server's `/v1/usage/prices`, or null when it is not a version-1 book. An entry that cannot price is dropped. */
+/**
+ * The server's `/v1/usage/prices`, or null when it is not a version-1 book the server itself would accept: every entry
+ * has match strings and tiers, every price is finite and not negative, and tier bounds ascend to an unbounded last tier.
+ */
 export function parseBook(value: unknown): PriceBook | null {
   const b = record(value);
   if (b.version !== 1 || !Array.isArray(b.models)) return null;
   const models: PriceEntry[] = [];
   for (const raw of b.models) {
     const e = record(raw);
-    const match = (Array.isArray(e.match) ? e.match : []).filter((m): m is string => typeof m === "string" && m.length > 0);
+    const rawMatch = Array.isArray(e.match) ? e.match : [];
+    const match = rawMatch.filter((m): m is string => typeof m === "string" && m.length > 0);
+    const rawTiers = Array.isArray(e.tiers) ? e.tiers : [];
+    if (!match.length || match.length !== rawMatch.length || !rawTiers.length) return null;
     const tiers: Tier[] = [];
-    for (const rt of Array.isArray(e.tiers) ? e.tiers : []) {
+    for (const [i, rt] of rawTiers.entries()) {
       const t = record(rt),
         input = price(t.input),
         output = price(t.output),
-        upTo = t.promptTokensUpTo == null ? null : price(t.promptTokensUpTo);
-      if (input === null || output === null || (t.promptTokensUpTo != null && upTo === null)) continue;
-      tiers.push({ promptTokensUpTo: upTo, input, output, cachedInput: t.cachedInput == null ? null : price(t.cachedInput) ?? input });
+        cachedInput = t.cachedInput == null ? null : price(t.cachedInput),
+        upTo = t.promptTokensUpTo == null ? null : price(t.promptTokensUpTo),
+        last = i === rawTiers.length - 1,
+        prev = tiers.at(-1)?.promptTokensUpTo ?? -1;
+      if (input === null || output === null || (t.cachedInput != null && cachedInput === null)) return null;
+      if ((t.promptTokensUpTo == null) !== last || (upTo !== null && upTo <= prev) || (t.promptTokensUpTo != null && upTo === null)) return null;
+      tiers.push({ promptTokensUpTo: upTo, input, output, cachedInput });
     }
-    if (!match.length || !tiers.length) continue;
     models.push({
       key: str(e.key),
       label: str(e.label) || str(e.key),
@@ -89,7 +99,7 @@ export function splitOf(usage: unknown): TokenSplit | null {
   return { prompt: prompt - cached, cached, completion: count(u.completion_tokens) };
 }
 
-type Billed = { model?: string; billing?: TokenSplit[]; usage?: Record<string, unknown> };
+type Billed = { model?: string; paid?: string; billing?: TokenSplit[]; usage?: Record<string, unknown> };
 
 /** A message's requests: every one it recorded, else (a chat saved before) the last one its `usage` reported. */
 export function messageRequests(m: Billed): TokenSplit[] {
@@ -107,15 +117,19 @@ function add(t: Totals, s: TokenSplit, cost: number) {
   t.cost += cost;
 }
 
-/** A chat's requests per model (a message without a model ran on the chat's), priced by `book` when there is one. */
+/**
+ * A chat's requests per model (a message without a model ran on the chat's), priced by `book` when there is one. A LAN
+ * peer runs on the user's own hardware and is priced like this server; a paid provider's requests are never a saving.
+ */
 export function chatSavings(messages: Billed[], chatModel: string, book: PriceBook | null) {
   const rows = new Map<string, SavingsRow>();
   const total = zero();
   for (const m of messages) {
-    const model = m.model || chatModel;
+    const model = m.model || chatModel,
+      key = (m.paid ? "paid:" : "") + model;
     for (const s of messageRequests(m)) {
-      let row = rows.get(model);
-      if (!row) rows.set(model, (row = { model, entry: book ? lookup(book, model) : null, ...zero() }));
+      let row = rows.get(key);
+      if (!row) rows.set(key, (row = m.paid ? { model, entry: null, paid: m.paid, ...zero() } : { model, entry: book ? lookup(book, model) : null, ...zero() }));
       const cost = row.entry ? requestCost(row.entry, s) : 0;
       add(row, s, cost);
       add(total, s, cost);
@@ -177,13 +191,14 @@ export async function fetchUsage(client: Client, signal?: AbortSignal) {
   return parseUsage(await client.json("/v1/usage", { signal, timeoutMs: 5000 }));
 }
 
-/** Dollars at the precision a small saving needs: cents from one cent up, four places below, a floor under that. */
-export function usd(x: number) {
-  const f = (n: number, d: number) => "$" + n.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+/** Money at the precision a small saving needs: cents from one cent up, four places below, a floor under that. */
+export function usd(x: number, currency = "USD", lang = "en") {
+  const code = /^[A-Z]{3}$/.test(currency) ? currency : "USD";
+  const f = (n: number, d: number) => new Intl.NumberFormat(lang, { style: "currency", currency: code, minimumFractionDigits: d, maximumFractionDigits: d }).format(n);
   if (!(x > 0)) return f(0, 2);
   if (x >= 0.01) return f(x, 2);
   if (x >= 0.0001) return f(x, 4);
-  return "<$0.0001";
+  return "<" + f(0.0001, 4);
 }
 
 /** A source link is shown only for an http(s) address. */

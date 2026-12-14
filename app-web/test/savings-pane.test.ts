@@ -1,7 +1,7 @@
 import { flushSync } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { assertInert, HOSTILE, HOSTILE_LINE } from "./support/inert";
-import { mockApi } from "./support/mock-api";
+import { chatModel, mockApi } from "./support/mock-api";
 import { mountApp } from "./support/mount";
 
 let ui: Awaited<ReturnType<typeof mountApp>> | undefined;
@@ -67,6 +67,32 @@ describe("a chat's API cost", () => {
     expect(text(ui.q("#chat-savings tbody tr"))).toContain("Nearest comparable");
   });
 
+  it("counts a paid provider's chat as money spent, not a saving", async () => {
+    const api = mockApi([{ ...chatModel, id: "chat-pro@cloud", provider: "cloud", state: "remote" }]);
+    api.state.prices = book();
+    ui = await mountApp({ api });
+    await ask("one");
+    expect(ui.app.chat.c.active.messages.at(-1)).toMatchObject({ model: "chat-pro@cloud", paid: "cloud" });
+    expect(ui.q("#chat-savings-chip")!.hidden).toBe(true);
+    await ui.click("#chat-context");
+    flushSync();
+    const row = text(ui.q("#chat-savings tbody tr"));
+    expect(row).toContain("Paid provider, not a saving");
+    expect(row).not.toContain("Official price");
+    expect(row).toMatch(/—$/);
+  });
+
+  it("prices a model a LAN peer runs like one this server runs", async () => {
+    const api = mockApi([{ ...chatModel, id: "m/chat@studio", lan_peer: "studio" }]);
+    api.state.prices = book();
+    ui = await mountApp({ api });
+    await ask("one");
+    await vi.waitFor(() => expect(text(ui!.q("#chat-savings-chip"))).toBe("$0.02"));
+    await ui.click("#chat-savings-chip");
+    flushSync();
+    expect(text(ui.q("#chat-savings tbody tr"))).toContain("Official price");
+  });
+
   it("shows only tokens when the server publishes no price book", async () => {
     ui = await mountApp({ api: mockApi() });
     await ask("one");
@@ -107,6 +133,22 @@ describe("lifetime savings in Monitoring", () => {
     // A source that is not http(s) is shown as text, never linked.
     expect(ui.q("#monitor-savings-table a")).toBeNull();
     expect(text(ui.q("#monitor-savings"))).toContain("3 requests ran on models with no official API price");
+  });
+
+  it("says one request in the singular, and polls usage only while Monitoring is shown", async () => {
+    const api = mockApi();
+    api.state.usage = { ...usage([{ model: "local", priced: false, requests: 1, promptTokens: 1, cachedTokens: 0, completionTokens: 1, cost: 0 }]), totals: { requests: 1, unpricedRequests: 1 } };
+    ui = await mountApp({ api });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(api.requests.some((r) => r.path === "/v1/usage")).toBe(false);
+    ui.app.go("monitoring");
+    flushSync();
+    await vi.waitFor(() => expect(text(ui!.q("#monitor-savings"))).toContain("1 request ran on a model with no official API price"));
+    ui.app.go("chat");
+    flushSync();
+    const seen = api.requests.filter((r) => r.path === "/v1/usage").length;
+    await new Promise((r) => setTimeout(r, 50));
+    expect(api.requests.filter((r) => r.path === "/v1/usage").length).toBe(seen);
   });
 
   it("says when the server has no usage to give", async () => {

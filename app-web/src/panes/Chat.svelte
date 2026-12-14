@@ -4,6 +4,7 @@
   import MessageRow from "../components/MessageRow.svelte";
   import type { App } from "../lib/app.svelte";
   import { displayName, t } from "../lib/i18n/i18n";
+  import { language } from "../lib/i18n/language.svelte";
   import { canThink } from "../lib/state/chat-state.svelte";
   import { launchAgents } from "../lib/core/console";
   import { usd } from "../lib/core/savings";
@@ -244,8 +245,8 @@
         <button class="context-button" id="chat-context" aria-label={t("Context window")} title={t("Context window")} hidden={!model?.contextLength} onclick={() => (dialog = "context")}
           >{typeof used === "number" && model?.contextLength ? ((used / model.contextLength) * 100).toFixed(1) + "%" : ""}</button
         >
-        <button class="savings-chip" id="chat-savings-chip" hidden={!saved?.cost} title={t("Estimated API cost of this chat")} aria-label={t("Estimated API cost of this chat: %@", [usd(saved?.cost ?? 0)])} onclick={() => (dialog = "context")}
-          >{saved?.cost ? usd(saved.cost) : ""}</button
+        <button class="savings-chip" id="chat-savings-chip" hidden={!saved?.cost} title={t("Estimated API cost of this chat")} aria-label={t("Estimated API cost of this chat: %@", [usd(saved?.cost ?? 0, chat.prices?.currency, language.current)])} onclick={() => (dialog = "context")}
+          >{saved?.cost ? usd(saved.cost, chat.prices?.currency, language.current) : ""}</button
         >
         <span class="composer-spacer"></span>
         <button

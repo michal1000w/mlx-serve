@@ -78,6 +78,32 @@ describe("ChatController", () => {
     expect(chat.active.title).toBe("hi");
   });
 
+  it("records every request of a tool turn for its cost, and which model and paid provider ran it", async () => {
+    let round = 0;
+    const usage = (prompt: number, cached: number) => ({ prompt_tokens: prompt, completion_tokens: 2, prompt_tokens_details: { cached_tokens: cached } });
+    const stream = async function* () {
+      const first = round++ === 0;
+      if (first) yield { type: "tools", delta: [{ index: 0, id: "c1", function: { name: "lookup", arguments: "{}" } }] };
+      else yield { type: "content", text: "done" };
+      yield { type: "finish", reason: first ? "tool_calls" : "stop" };
+      yield { ...done(), usage: first ? usage(10, 0) : usage(30, 12) };
+    };
+    const { chat } = setup({ stream: stream as never, push() {}, end() {} });
+    chat.tools = { tools: [{ type: "function", function: { name: "lookup" } }], execute: async () => ({ text: "ok" }) };
+    chat.active.settings.toolsEnabled = true;
+    await chat.send("hi", [], model, client);
+    const reply = chat.active.messages.at(-1)!;
+    expect(reply.billing).toEqual([
+      { prompt: 10, cached: 0, completion: 2 },
+      { prompt: 18, cached: 12, completion: 2 },
+    ]);
+    expect(reply.model).toBe("m");
+    expect(reply.paid).toBeUndefined();
+    round = 1;
+    await chat.send("again", [], { ...model, id: "gpt@cloud", provider: "cloud" }, client);
+    expect(chat.active.messages.at(-1)).toMatchObject({ model: "gpt@cloud", paid: "cloud" });
+  });
+
   it("saves every session through the library and reloads it", async () => {
     const { chat, library, stream } = setup();
     stream.push({ type: "content", text: "ok" });

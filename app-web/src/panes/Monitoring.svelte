@@ -9,6 +9,7 @@
   import { bytes, fmt, level } from "../lib/format";
   import { displayName, N, t } from "../lib/i18n/i18n";
   import { RANGES } from "../lib/state/monitor-workspace.svelte";
+  import { language } from "../lib/i18n/language.svelte";
 
   let { app }: { app: App } = $props();
   const ws = $derived(app.monitor);
@@ -62,6 +63,11 @@
   const prefillBar = $derived((g.requests_prefilling ?? 0) > 0 && g.prefill_tokens_expected != null && g.prefill_tokens_expected > 0 && g.prefill_tokens_live != null ? (100 * g.prefill_tokens_live) / g.prefill_tokens_expected : null);
   const badge = $derived(ws.feed ? t("Live") : !ws.status || ws.status === "Connecting to metrics…" ? t("Connecting") : t("Unavailable"));
   const usage = $derived(ws.usage);
+  $effect(() => {
+    const monitor = ws;
+    monitor.showUsage(true);
+    return () => monitor.showUsage(false);
+  });
   const day = (iso: string | null) => (iso && !Number.isNaN(Date.parse(iso)) ? new Date(iso).toLocaleDateString() : "—");
   const phase = (name: string) => ({ prefill: t("Prefilling"), decode: t("Decoding"), cached: t("In cache") })[name] ?? name;
 
@@ -196,12 +202,12 @@
     {:else if !usage.rows.length}
       <p class="section-description">{t("Nothing counted yet. Every chat, agent and API request this machine serves adds to it.")}</p>
     {:else}
-      <p class="savings-headline"><strong id="savings-total">{usd(usage.total.cost)}</strong> {t("saved since %@", [day(usage.since)])}</p>
-      <SavingsTable id="monitor-savings-table" label={t("Savings by model")} rows={usage.rows} total={usage.total} />
+      <p class="savings-headline"><strong id="savings-total">{usd(usage.total.cost, usage.currency, language.current)}</strong> {t("saved since %@", [day(usage.since)])}</p>
+      <SavingsTable id="monitor-savings-table" label={t("Savings by model")} rows={usage.rows} total={usage.total} currency={usage.currency} />
       <p class="section-description">
         {t("Prices per 1M tokens, checked %@. Prompt counts uncached tokens; Generated includes reasoning.", [usage.checked])}
         {t("Each request is priced when it runs.")}
-        {#if usage.unpriced}{t("%@ requests ran on models with no official API price and count as $0.", [fmt(usage.unpriced)])}{/if}
+        {#if usage.unpriced === 1}{t("1 request ran on a model with no official API price and counts as $0.")}{:else if usage.unpriced}{t("%@ requests ran on models with no official API price and count as $0.", [fmt(usage.unpriced)])}{/if}
       </p>
     {/if}
   </section>
