@@ -72,7 +72,8 @@ pub const Book = struct {
 
 pub const Parsed = std.json.Parsed(Book);
 
-/// A book that cannot price anything sensibly (no tiers, a negative or non-finite price) is refused whole.
+/// A book that cannot price anything sensibly (no tiers, a negative or non-finite price, tier bounds that do not
+/// ascend to an unbounded last tier) is refused whole.
 pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) !Parsed {
     const p = try std.json.parseFromSlice(Book, gpa, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
     errdefer p.deinit();
@@ -80,9 +81,13 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) !Parsed {
     for (p.value.models) |e| {
         if (e.tiers.len == 0 or e.match.len == 0) return error.InvalidPriceBook;
         for (e.match) |m| if (m.len == 0) return error.InvalidPriceBook;
-        for (e.tiers) |t| {
+        for (e.tiers, 0..) |t, i| {
             if (!price(t.input) or !price(t.output)) return error.InvalidPriceBook;
             if (t.cachedInput) |c| if (!price(c)) return error.InvalidPriceBook;
+            // Bounds ascend; only the last tier is unbounded.
+            const last = i + 1 == e.tiers.len;
+            if ((t.promptTokensUpTo == null) != last) return error.InvalidPriceBook;
+            if (i > 0 and t.promptTokensUpTo != null and t.promptTokensUpTo.? <= e.tiers[i - 1].promptTokensUpTo.?) return error.InvalidPriceBook;
         }
     }
     return p;
@@ -150,6 +155,21 @@ test "usage prices: a book that cannot price is refused" {
     try testing.expectError(error.InvalidPriceBook, parse(testing.allocator,
         \\{"version":1,"checked":"","currency":"USD","unit":"","models":[{"key":"a","label":"a","match":["a"],"provider":"","apiModel":"","source":"","basis":"official","tiers":[{"input":-1,"output":1}]}]}
     ));
+    // Bounds must ascend and the last tier must cover every prompt past them.
+    for ([_][]const u8{
+        \\[{"promptTokensUpTo":10,"input":1,"output":1}]
+        ,
+        \\[{"promptTokensUpTo":10,"input":1,"output":1},{"promptTokensUpTo":10,"input":1,"output":1},{"input":1,"output":1}]
+        ,
+        \\[{"input":1,"output":1},{"promptTokensUpTo":10,"input":1,"output":1}]
+        ,
+    }) |tiers| {
+        const book = try std.fmt.allocPrint(testing.allocator,
+            \\{{"version":1,"checked":"","currency":"USD","unit":"","models":[{{"key":"a","label":"a","match":["a"],"provider":"","apiModel":"","source":"","basis":"official","tiers":{s}}}]}}
+        , .{tiers});
+        defer testing.allocator.free(book);
+        try testing.expectError(error.InvalidPriceBook, parse(testing.allocator, book));
+    }
 }
 
 test "usage prices: the shipped book parses and every entry is reachable by its own match strings" {

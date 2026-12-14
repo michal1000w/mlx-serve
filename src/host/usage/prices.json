@@ -12,8 +12,8 @@
       "apiModel": "qwen4-35b-a3b",
       "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
       "basis": "official",
-      "note": "International list price. Alibaba publishes no cache-hit rate for this model, so cached tokens count as $0 (savings are a lower bound).",
-      "tiers": [{ "promptTokensUpTo": null, "input": 0.06, "cachedInput": 0, "output": 0.36 }]
+      "note": "International list price. Alibaba publishes no cache-hit rate for this model, so cached tokens are billed at the input rate.",
+      "tiers": [{ "promptTokensUpTo": null, "input": 0.06, "cachedInput": null, "output": 0.36 }]
     },
     {
       "key": "qwen3.8-flash",
@@ -23,8 +23,8 @@
       "apiModel": "qwen3.8-flash",
       "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
       "basis": "official",
-      "note": "qwen3.8-flash is the hosted version of Qwen3.8-Flash-Next. International list price. No published cache-hit rate, so cached tokens count as $0 (lower bound).",
-      "tiers": [{ "promptTokensUpTo": null, "input": 0.15, "cachedInput": 0, "output": 0.47 }]
+      "note": "qwen3.8-flash is the hosted version of Qwen3.8-Flash-Next. International list price. No published cache-hit rate, so cached tokens are billed at the input rate.",
+      "tiers": [{ "promptTokensUpTo": null, "input": 0.15, "cachedInput": null, "output": 0.47 }]
     },
     {
       "key": "deepseek-v4.1-flash",
@@ -34,8 +34,8 @@
       "apiModel": "deepseek-flash",
       "source": "https://api-docs.deepseek.com/quick_start/pricing",
       "basis": "official",
-      "note": "DeepSeek charges by time of day; the off-peak rate (half of the 0.30 / 0.006 / 1.20 peak rate) is used, so savings are a lower bound.",
-      "tiers": [{ "promptTokensUpTo": null, "input": 0.15, "cachedInput": 0.003, "output": 0.60 }]
+      "note": "Standard (peak) list rate. DeepSeek charges half outside its weekday peak hours (01:00-04:00 and 06:00-10:00 UTC).",
+      "tiers": [{ "promptTokensUpTo": null, "input": 0.30, "cachedInput": 0.006, "output": 1.20 }]
     },
     {
       "key": "deepseek-v3.2-speciale",
@@ -45,7 +45,7 @@
       "apiModel": "deepseek-v4-pro",
       "source": "https://api-docs.deepseek.com/quick_start/pricing",
       "basis": "nearest",
-      "note": "The Speciale endpoint was withdrawn on 2025-12-15. Priced at DeepSeek's current flagship, deepseek-v4-pro, at the peak list rate.",
+      "note": "The Speciale endpoint was withdrawn on 2025-12-15. Priced at DeepSeek's current flagship, deepseek-v4-pro, at the standard (peak) list rate; DeepSeek charges half outside its weekday peak hours (01:00-04:00 and 06:00-10:00 UTC).",
       "tiers": [{ "promptTokensUpTo": null, "input": 1.32, "cachedInput": 0.044, "output": 3.96 }]
     },
     {

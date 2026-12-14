@@ -221,7 +221,7 @@ private struct SavingsModelTable: View {
     }
 
     /// Whose price this row was costed at (linked to its source), on what basis, and the price book's note:
-    /// a "nearest" or zero-cache price makes the figure a lower bound, so it is shown, not hidden in a tooltip.
+    /// a "nearest" price is an estimate, so its basis is shown, not hidden in a tooltip.
     @ViewBuilder
     private func priceLine(_ r: SavingsReport.Row) -> some View {
         if r.priced {

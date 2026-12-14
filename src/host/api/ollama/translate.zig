@@ -19,6 +19,7 @@
 //! is ignored (residency is managed by the registry's LRU).
 
 const std = @import("std");
+const io_util = @import("../../../sdk/util/io_util.zig");
 const chat_mod = @import("../../chat/chat.zig");
 const ALLOW_HEADERS = @import("../../http/respond.zig").ALLOW_HEADERS;
 
@@ -412,26 +413,7 @@ fn stringifyValue(allocator: std.mem.Allocator, v: std.json.Value) ![]u8 {
 
 // ── Time formatting ─────────────────────────────────────────────────────
 
-/// Fixed-width RFC3339 UTC with millisecond precision, e.g.
-/// "2026-07-01T12:34:56.789Z". Buffer must hold >= 24 bytes.
-pub fn formatIso8601(buf: []u8, ms: i64) []const u8 {
-    const clamped: i64 = if (ms < 0) 0 else ms;
-    const secs: u64 = @intCast(@divFloor(clamped, 1000));
-    const msec: u64 = @intCast(@mod(clamped, 1000));
-    const es = std.time.epoch.EpochSeconds{ .secs = secs };
-    const yd = es.getEpochDay().calculateYearDay();
-    const md = yd.calculateMonthDay();
-    const ds = es.getDaySeconds();
-    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z", .{
-        yd.year,
-        md.month.numeric(),
-        @as(u32, md.day_index) + 1,
-        ds.getHoursIntoDay(),
-        ds.getMinutesIntoHour(),
-        ds.getSecondsIntoMinute(),
-        msec,
-    }) catch "1970-01-01T00:00:00.000Z";
-}
+pub const formatIso8601 = io_util.formatIso8601;
 
 // ── Name resolution ─────────────────────────────────────────────────────
 

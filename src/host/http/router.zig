@@ -8,6 +8,7 @@ const log = @import("../../sdk/util/log.zig");
 const media_mod = @import("../media_jobs/gen.zig");
 const instr = @import("../metrics/metrics.zig");
 const usage_prices = @import("../usage/prices.zig");
+const usage_global = @import("../usage/global.zig");
 const lan_mod = @import("../lan/lan.zig");
 const multipart = @import("multipart.zig");
 const ws_mod = @import("ws.zig");
@@ -209,6 +210,35 @@ pub fn payloadTooLargeMessage(buf: []u8, got: usize, cap: usize) []const u8 {
     return std.fmt.bufPrint(buf, "Request body too large: {d} MB exceeds this endpoint's {d} MB limit", .{
         got / mb + @intFromBool(got % mb != 0), cap / mb,
     }) catch "Request body too large";
+}
+
+pub const UsageVerdict = enum { other, prices, read, reset, wrong_method, remote_reset, foreign_origin };
+
+/// The usage routes' answer before the ledger is asked. A preflight is left to the OPTIONS handler. A reset must come
+/// from this machine and, from a browser, from a page this server served under a loopback name: an empty POST is a
+/// CORS simple request any site could send, and a rebound name would match its own Host.
+pub fn usageRouteVerdict(method: []const u8, path: []const u8, loopback: bool, origin: ?[]const u8, host: []const u8) UsageVerdict {
+    const reset = isRoute(path, "/v1/usage/reset");
+    const prices = isRoute(path, "/v1/usage/prices");
+    if (!reset and !prices and !isRoute(path, "/v1/usage")) return .other;
+    if (std.mem.eql(u8, method, "OPTIONS")) return .other;
+    if (!std.mem.eql(u8, method, if (reset) "POST" else "GET")) return .wrong_method;
+    if (prices) return .prices;
+    if (!reset) return .read;
+    if (!loopback) return .remote_reset;
+    if (origin) |o| if (!ownLoopbackOrigin(o, host)) return .foreign_origin;
+    return .reset;
+}
+
+fn ownLoopbackOrigin(origin: []const u8, host: []const u8) bool {
+    const rest = if (std.ascii.startsWithIgnoreCase(origin, "http://")) origin[7..] else if (std.ascii.startsWithIgnoreCase(origin, "https://")) origin[8..] else return false;
+    if (host.len == 0 or !std.ascii.eqlIgnoreCase(rest, host)) return false;
+    const name = if (std.mem.startsWith(u8, host, "[")) host[0 .. (std.mem.indexOfScalar(u8, host, ']') orelse return false) + 1] else host[0 .. std.mem.indexOfScalar(u8, host, ':') orelse host.len];
+    const port = host[name.len..];
+    if (port.len > 0 and (port[0] != ':' or port.len == 1)) return false;
+    for (port[@min(1, port.len)..]) |c| if (!std.ascii.isDigit(c)) return false;
+    for ([_][]const u8{ "localhost", "127.0.0.1", "[::1]" }) |n| if (std.ascii.eqlIgnoreCase(name, n)) return true;
+    return false;
 }
 
 fn keyGateCovers(stream: *const Conn, method: []const u8, path: []const u8) bool {
@@ -417,27 +447,26 @@ pub fn handleConnection(
     }
     // Lifetime usage is the host's own business: a keyless LAN peer never reaches it (`lan.routeClass` denies it) and
     // only this machine may zero it, key or not.
-    if (std.mem.eql(u8, method, "GET") and isRoute(path, "/v1/usage/prices")) {
-        try sendResponseQuiet(stream, "200 OK", "application/json", usage_prices.embedded);
-        return;
-    }
-    if (isRoute(path, "/v1/usage") or isRoute(path, "/v1/usage/reset")) {
-        const reset = isRoute(path, "/v1/usage/reset");
-        if (!std.mem.eql(u8, method, if (reset) "POST" else "GET"))
-            return sendErrorResponse(allocator, stream, "405 Method Not Allowed", "invalid_request_error", if (reset) "use POST" else "use GET", 405);
-        const ledger = http_server.g_usage orelse return sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", "usage is not ready", 503);
-        if (reset) {
-            if (!http_server.peerIsLoopback(stream)) return sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", "usage can only be reset from this machine", 403);
-            ledger.reset() catch |err| {
-                log.warn("[usage] reset failed: {s}\n", .{@errorName(err)});
-                return sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "could not reset usage", 500);
-            };
-            log.info("[usage] counters reset\n", .{});
-        }
-        const body = try ledger.render(allocator);
-        defer allocator.free(body);
-        try sendResponseQuiet(stream, "200 OK", "application/json", body);
-        return;
+    const usage_verdict = usageRouteVerdict(method, path, http_server.peerIsLoopback(stream), findHeaderValue(request[0..header_end_pos], "origin"), findHeaderValue(request[0..header_end_pos], "host") orelse "");
+    switch (usage_verdict) {
+        .other => {},
+        .prices => return sendResponseQuiet(stream, "200 OK", "application/json", usage_prices.embedded),
+        .wrong_method => return sendErrorResponse(allocator, stream, "405 Method Not Allowed", "invalid_request_error", if (isRoute(path, "/v1/usage/reset")) "use POST" else "use GET", 405),
+        .remote_reset => return sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", "usage can only be reset from this machine", 403),
+        .foreign_origin => return sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", "usage can only be reset from this server's own pages", 403),
+        .read, .reset => {
+            const ledger = usage_global.ledger orelse return sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", "usage is not ready", 503);
+            if (usage_verdict == .reset) {
+                ledger.reset() catch |err| {
+                    log.warn("[usage] reset failed: {s}\n", .{@errorName(err)});
+                    return sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "could not reset usage", 500);
+                };
+                log.info("[usage] counters reset\n", .{});
+            }
+            const body = try ledger.render(allocator);
+            defer allocator.free(body);
+            return sendResponseQuiet(stream, "200 OK", "application/json", body);
+        },
     }
     if (std.mem.eql(u8, method, "OPTIONS")) {
         log.debug("OPTIONS {s} -> 204\n", .{path});
@@ -963,6 +992,35 @@ test "/health answers warming while start-up work is owed, ok once none is left"
     try std.testing.expectEqualStrings("{\"status\":\"ok\"}", healthReply(false, 0).body);
     try std.testing.expectEqualStrings("200 OK", healthReply(false, 0).status);
     try std.testing.expectEqualStrings("{\"status\":\"gpu context lost\"}", healthReply(true, 0).body);
+}
+
+test "usage routes: reads for anyone the gates let in, a reset only from this machine's own pages, preflight passes" {
+    const testing = std.testing;
+    const V = UsageVerdict;
+    const host = "127.0.0.1:11234";
+    try testing.expectEqual(V.read, usageRouteVerdict("GET", "/v1/usage", false, null, host));
+    try testing.expectEqual(V.prices, usageRouteVerdict("GET", "/v1/usage/prices", false, "https://evil.test", host));
+    try testing.expectEqual(V.wrong_method, usageRouteVerdict("POST", "/v1/usage", true, null, host));
+    try testing.expectEqual(V.wrong_method, usageRouteVerdict("GET", "/v1/usage/reset", true, null, host));
+    try testing.expectEqual(V.wrong_method, usageRouteVerdict("DELETE", "/v1/usage/prices", true, null, host));
+    for ([_][]const u8{ "/v1/usage", "/v1/usage/reset", "/v1/usage/prices" }) |p|
+        try testing.expectEqual(V.other, usageRouteVerdict("OPTIONS", p, false, "https://evil.test", host));
+    try testing.expectEqual(V.other, usageRouteVerdict("GET", "/v1/models", true, null, host));
+    // No Origin: a client that is not a browser page (the app, curl).
+    try testing.expectEqual(V.reset, usageRouteVerdict("POST", "/v1/usage/reset", true, null, host));
+    try testing.expectEqual(V.reset, usageRouteVerdict("POST", "/v1/usage/reset", true, "http://127.0.0.1:11234", host));
+    try testing.expectEqual(V.reset, usageRouteVerdict("POST", "/v1/usage/reset", true, "http://LOCALHOST:8080", "localhost:8080"));
+    try testing.expectEqual(V.reset, usageRouteVerdict("POST", "/v1/usage/reset", true, "http://[::1]:9", "[::1]:9"));
+    try testing.expectEqual(V.remote_reset, usageRouteVerdict("POST", "/v1/usage/reset", false, null, host));
+    // Another site's page, a sandboxed one, another port, and a rebound name that only claims to be this server.
+    for ([_][2][]const u8{
+        .{ "https://evil.test", host },
+        .{ "null", host },
+        .{ "http://127.0.0.1:9999", host },
+        .{ "http://127.0.0.1:11234", "" },
+        .{ "http://evil.test:11234", "evil.test:11234" },
+        .{ "http://127.0.0.1:11234.evil.test", "127.0.0.1:11234.evil.test" },
+    }) |c| try testing.expectEqual(V.foreign_origin, usageRouteVerdict("POST", "/v1/usage/reset", true, c[0], c[1]));
 }
 
 test "routeExists answers endpoint existence without consulting the model" {

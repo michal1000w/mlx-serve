@@ -16,7 +16,7 @@ const params = @import("../gpu_thread/params.zig");
 const requests = @import("../gpu_thread/requests.zig");
 const LoadedModel = @import("../registry/registry.zig").LoadedModel;
 const Stream = @import("stream.zig").Stream;
-const http_server = @import("../http/server.zig");
+const usage = @import("../usage/global.zig");
 
 pub const Slot = handles.Slot;
 pub const Err = ?[]const u8;
@@ -354,7 +354,7 @@ pub const Running = struct {
         var q = p;
         q.sink = stream.sink();
         stream.prompt_len = (p.full_prompt orelse p.prompt_ids).len;
-        if (http_server.g_usage) |ledger| try stream.countInto(ledger, p.model.id);
+        if (usage.ledger) |ledger| try stream.countInto(ledger, p.model.id);
         stream.engineHolds();
         var out: ?*Slot = null;
         const failed = api().submit(sch, &q, &out);

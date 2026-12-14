@@ -62,6 +62,8 @@ check "price book served" "$(jq -r '.version, .unit' <<<"$P" | tr '\n' ' ')" "1 
 check "one checked date" "$(jq -r .checked <<<"$U")" "$(jq -r .checked <<<"$P")"
 check "POST /v1/usage is 405" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/v1/usage" -d '')" "405"
 check "GET /v1/usage/reset is 405" "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/v1/usage/reset")" "405"
+check "OPTIONS /v1/usage is a 204 preflight" "$(curl -s -o /dev/null -w '%{http_code}' -X OPTIONS "$BASE/v1/usage")" "204"
+check "OPTIONS /v1/usage/reset is a 204 preflight" "$(curl -s -o /dev/null -w '%{http_code}' -X OPTIONS "$BASE/v1/usage/reset")" "204"
 
 stop
 check "with nothing counted, a stop leaves the file as it was" "$(jq -r '.version, (.models | length), .totals' "$FILE" | tr '\n' ' ')" "1 2 null "
@@ -72,6 +74,8 @@ check "an unreadable file reads as empty" "$(curl -s "$BASE/v1/usage" | jq -r '.
 ASIDE=$(ls "$SCRATCH/.mlx-serve" | grep -c '^usage.json.bad-')
 check "and is moved aside, not deleted" "$ASIDE" "1"
 
+check "another site's page cannot reset" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Origin: https://example.com' "$BASE/v1/usage/reset" -d '')" "403"
+check "this server's own page can" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Origin: $BASE" "$BASE/v1/usage/reset" -d '')" "200"
 R=$(curl -s -X POST "$BASE/v1/usage/reset" -d '')
 check "reset answers the empty body" "$(jq -r '.since, (.models | length)' <<<"$R" | tr '\n' ' ')" "null 0 "
 check "reset writes the file" "$(jq -r '.models | length' "$FILE")" "0"
