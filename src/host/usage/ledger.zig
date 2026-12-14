@@ -92,16 +92,19 @@ pub const Ledger = struct {
     newer: bool = false,
     /// The last write failed; the next failure is not logged again.
     failing: bool = false,
+    /// A reset this server answered but could not write: the next write starts from an empty file.
+    reset_owed: bool = false,
 
     /// Reads the file; an unreadable one is moved aside and counting starts fresh.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, book: *const prices.Book, path: []const u8) Ledger {
         var self: Ledger = .{ .gpa = gpa, .io = io, .book = book, .path = path };
         if (path.len > 0) {
-            self.seen = sigOf(io, path);
-            self.base_since = self.readFile(&self.base) catch |err| blk: {
-                log.warn("[usage] {s} cannot be read for now ({s}); it is left in place\n", .{ path, @errorName(err) });
-                break :blk .{};
-            };
+            // Seen only once read, so a read that failed is tried again.
+            const sig = sigOf(io, path);
+            if (self.readFile(&self.base)) |since| {
+                self.base_since = since;
+                self.seen = sig;
+            } else |err| log.warn("[usage] {s} cannot be read for now ({s}); it is left in place\n", .{ path, @errorName(err) });
         }
         return self;
     }
@@ -162,7 +165,10 @@ pub const Ledger = struct {
             if (self.persist(true)) |_| {
                 // A newer server's file found during the write leaves the counts to clear in memory.
                 if (!self.newer) return;
-            } else |err| log.warn("[usage] reset could not write {s} ({s}); cleared in memory only\n", .{ self.path, @errorName(err) });
+            } else |err| {
+                log.warn("[usage] reset could not write {s} ({s}); the next write starts from zero\n", .{ self.path, @errorName(err) });
+                self.reset_owed = true;
+            }
         }
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -188,7 +194,7 @@ pub const Ledger = struct {
     /// Called with `write_mutex` held.
     fn persist(self: *Ledger, reset_all: bool) !void {
         if (self.newer) return;
-        if (!reset_all and self.pendingEmpty()) return self.refresh();
+        if (!reset_all and !self.reset_owed and self.pendingEmpty()) return self.refresh();
 
         self.mutex.lockUncancelable(self.io);
         var taken = self.pending;
@@ -211,10 +217,11 @@ pub const Ledger = struct {
                 self.giveBack(&taken, taken_since);
                 return;
             }
-            if (reset_all) {
+            if (reset_all or self.reset_owed) {
                 freeTable(self.gpa, &disk);
                 since = .{};
-            } else {
+            }
+            if (!reset_all) {
                 for (taken.keys(), taken.values()) |k, v| try addTo(self.gpa, &disk, k, v);
                 // Another server's reset can leave the file with no since while these counts carry none either.
                 if (since.len == 0) since = taken_since;
@@ -227,6 +234,7 @@ pub const Ledger = struct {
             defer self.gpa.free(body);
             try writeAtomic(self.io, self.gpa, self.path, body);
             self.seen = sigOf(self.io, self.path);
+            self.reset_owed = false;
         }
 
         self.mutex.lockUncancelable(self.io);
@@ -249,14 +257,17 @@ pub const Ledger = struct {
     /// Takes in what another server wrote since this one last looked; costs a stat when nothing changed.
     fn refresh(self: *Ledger) !void {
         const now = sigOf(self.io, self.path);
-        if (std.meta.eql(now, self.seen)) return;
+        if (self.reset_owed or std.meta.eql(now, self.seen)) return;
         var disk: Table = .empty;
         var since: Stamp = .{};
         {
             const lock = try self.lockFile();
             defer lock.close(self.io);
-            self.seen = sigOf(self.io, self.path);
+            const sig = sigOf(self.io, self.path);
+            // Seen only once read, so a read that failed is tried again.
+            self.seen = null;
             since = try self.readFile(&disk);
+            self.seen = sig;
         }
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -811,6 +822,35 @@ test "usage ledger: a lock held elsewhere fails the flush after a bounded wait a
     var again = Ledger.init(testing.allocator, testing.io, &book.value, path);
     defer again.deinit();
     const p = try renderParsed(&again);
+    defer p.deinit();
+    try testing.expectEqual(@as(i64, 1), rowOf(p.value, "acme-7b").?.get("requests").?.integer);
+}
+
+test "usage ledger: a reset it could not write is still owed: the old tally never comes back" {
+    const book = try fixtureBook();
+    defer book.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmpPath(&tmp, &pbuf);
+    var l = Ledger.init(testing.allocator, testing.io, &book.value, path);
+    defer l.deinit();
+    l.record("acme-7b", 10, 0, 0);
+    l.flush();
+    {
+        const held = try tmp.dir.createFile(testing.io, FILE_NAME ++ ".lock", .{ .lock = .exclusive, .truncate = false });
+        defer held.close(testing.io);
+        try l.reset();
+        const p = try renderParsed(&l);
+        defer p.deinit();
+        try testing.expectEqual(@as(usize, 0), p.value.object.get("models").?.array.items.len);
+    }
+    l.flush(); // idle: must not read the old tally back in
+    l.record("acme-7b", 10, 0, 0);
+    l.flush();
+    var fresh = Ledger.init(testing.allocator, testing.io, &book.value, path);
+    defer fresh.deinit();
+    const p = try renderParsed(&fresh);
     defer p.deinit();
     try testing.expectEqual(@as(i64, 1), rowOf(p.value, "acme-7b").?.get("requests").?.integer);
 }

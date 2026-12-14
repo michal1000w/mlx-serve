@@ -150,13 +150,16 @@ struct SavingsSectionContent: View {
             next = SavingsReport.read()
         }
         let nextSource = SavingsReport.Source(running: running, answered: answered)
-        if case .report = next, resetError != nil { resetError = nil }
-        // Store only what moved: an equal assignment still redraws the form.
-        if next != reading { reading = next }
+        // Store only what moved: an equal assignment still redraws the form. A changed tally retires a reset error.
+        if next != reading {
+            reading = next
+            if resetError != nil { resetError = nil }
+        }
         if nextSource != source { source = nextSource }
     }
 
     private func reset() async {
+        resetError = nil
         var failure: String?
         if running {
             do { _ = try await server.api.fetchSavings(port: server.port, reset: true) }
@@ -167,7 +170,7 @@ struct SavingsSectionContent: View {
             catch { failure = L10n.format("Could not reset savings: %@", error.localizedDescription) }
         }
         await refresh()
-        // Set after this refresh, which would clear it: the next one that finds a tally does.
+        // Set after this refresh, which would clear it: the next tally that changes does.
         resetError = failure
     }
 }
