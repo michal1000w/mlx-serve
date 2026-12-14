@@ -27,7 +27,7 @@ struct SavingsReport: Equatable {
         var source: URL?
         var note: String?
 
-        /// The model id, then the price's API, note and source: the row name's tooltip.
+        /// The model id, then the price's API, note and source: the row name's tooltip. No rates: `/v1/usage` rows carry none.
         var priceDetail: String {
             guard priced else { return model }
             let api = [provider, apiModel].compactMap { $0 }.joined(separator: " · ")
@@ -67,7 +67,7 @@ struct SavingsReport: Equatable {
     /// nil for anything but a version-1 object; past that, a field that is missing or mistyped reads as nil or 0.
     static func decode(_ data: Data) -> SavingsReport? {
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              (json["version"] as? NSNumber)?.intValue == supportedVersion else { return nil }
+              number(json["version"])?.intValue == supportedVersion else { return nil }
         var report = SavingsReport()
         report.since = (json["since"] as? String).flatMap(instant)
         report.updated = (json["updated"] as? String).flatMap(instant)
@@ -88,9 +88,15 @@ struct SavingsReport: Equatable {
     /// One row read as a sentence, with exact counts where the cells abbreviate.
     static func accessibilityLabel(_ row: Row, currency: String, locale: Locale = .current) -> String {
         func n(_ v: Int64) -> String { v.formatted(.number.locale(locale)) }
-        return L10n.format("%1$@, %2$@ requests, %3$@ prompt tokens, %4$@ cached tokens, %5$@ generated tokens, %6$@",
-                           row.displayName, n(row.requests), n(row.promptTokens), n(row.cachedTokens),
+        return L10n.format("%1$@, %2$@, %3$@ requests, %4$@ prompt tokens, %5$@ cached tokens, %6$@ generated tokens, %7$@",
+                           row.displayName, basis(row), n(row.requests), n(row.promptTokens), n(row.cachedTokens),
                            n(row.completionTokens), SavingsFormat.money(row.cost, currency: currency, locale: locale))
+    }
+
+    /// On what basis a row was costed, as its badge reads.
+    static func basis(_ row: Row) -> String {
+        !row.priced ? L10n.text("No official API price")
+            : row.isNearest ? L10n.text("Nearest comparable") : L10n.text("Official price")
     }
 
     enum Reading: Equatable {
@@ -173,7 +179,6 @@ struct SavingsReport: Equatable {
                    cost: amount(j["cost"]))
     }
 
-    // `as? NSNumber` rather than `as? Int64`: JSONSerialization hands back NSNumber, and a Bool is one too.
     /// A JSON number; `v is Bool` would also refuse 0 and 1, which JSONSerialization bridges to Bool.
     private static func number(_ v: Any?) -> NSNumber? {
         guard let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }

@@ -12,6 +12,12 @@ afterEach(() => {
   ui = undefined;
 });
 const text = (el: Element | null | undefined) => el?.textContent?.replace(/\s+/g, " ").trim() ?? "";
+// What a sighted reader sees: the text without the screen-reader-only copies.
+const seen = (el: Element | null | undefined) => {
+  const c = el?.cloneNode(true) as Element | undefined;
+  c?.querySelectorAll(".sr-only").forEach((e) => e.remove());
+  return text(c);
+};
 const done = () => vi.waitFor(() => expect(ui!.app.chat.c.run).toBeUndefined());
 
 // The mock replies report 5 prompt and 10 completion tokens: (5*2000 + 10*1000)/1e6 = $0.02 a request.
@@ -45,10 +51,10 @@ describe("a chat's API cost", () => {
     await ui.click("#chat-savings-chip");
     flushSync();
     expect(text(ui.q("#chat-savings-total"))).toContain("$0.04");
-    const row = text(ui.q("#chat-savings tbody tr"));
+    const row = seen(ui.q("#chat-savings tbody tr"));
     expect(row).toContain("Chat API");
     expect(row).toContain("Official price");
-    // The row stays short so the price column fits the dialog: the note and source sit in the list under the table.
+    // The row stays short so the price column fits the dialog: the note and source are the model cell's tooltip.
     expect(row).not.toContain("Cached tokens count as $0.");
     expect(ui.q("#chat-savings tbody tr a")).toBeNull();
     expect(ui.qa("#chat-savings tbody tr td.savings-cost").map(text)).toEqual(["$0.04"]);
@@ -59,7 +65,22 @@ describe("a chat's API cost", () => {
     expect(tip).toContain("Acme · chat-api");
     expect(tip).toContain("Cached tokens count as $0.");
     expect(tip).toContain("per 1M tokens");
+    // A single tier has no bound to name.
+    expect(tip).not.toMatch(/[≤>]/);
+    // A screen reader hears the tooltip too.
+    expect(ui.q("#chat-savings tbody tr th .sr-only")!.textContent).toBe(tip);
     expect(text(ui.q(".chat-dialog"))).toContain("checked 2000-01-02");
+  });
+
+  it("names each tier's prompt bound in the tooltip's rates", async () => {
+    const api = mockApi();
+    api.state.prices = book({ tiers: [{ promptTokensUpTo: 200000, input: 2000, cachedInput: 0, output: 1000 }, { promptTokensUpTo: null, input: 4000, cachedInput: 0, output: 2000 }] });
+    ui = await mountApp({ api });
+    await ask("one");
+    await ui.click("#chat-savings-chip");
+    flushSync();
+    const tip = ui.q("#chat-savings tbody tr .savings-model")!.getAttribute("title")!;
+    expect(tip).toContain("≤ 200K: $2,000.00 / $0.00 / $1,000.00; > 200K: $4,000.00 / $0.00 / $2,000.00");
   });
 
   it("prices a chat saved before costs were tracked from each reply's usage, on the chat's model", async () => {
@@ -170,7 +191,7 @@ describe("lifetime savings in Monitoring", () => {
     ui = await mountApp({ hash: "#monitoring", api });
     await vi.waitFor(() => expect(ui!.qa("#monitor-savings-table tbody tr").length).toBe(2));
     expect(text(ui.q("#savings-total"))).toBe("$1.50");
-    const [priced, unpriced] = ui.qa("#monitor-savings-table tbody tr").map(text);
+    const [priced, unpriced] = ui.qa("#monitor-savings-table tbody tr").map(seen);
     expect(priced).toContain("Nearest comparable");
     expect(priced).not.toContain("Priced at the closest model.");
     expect(ui.q("#monitor-savings-table-prices")).toBeNull();
@@ -183,6 +204,16 @@ describe("lifetime savings in Monitoring", () => {
     expect(ui.q("#monitor-savings-table a")).toBeNull();
     expect(ui.qa("#monitor-savings-table .savings-model").some((e) => e.getAttribute("title")!.includes("javascript:"))).toBe(false);
     expect(text(ui.q("#monitor-savings"))).toContain("3 requests ran on models with no official API price");
+  });
+
+  it("shows a count of 1e5 or more compactly, its title exact", async () => {
+    const api = mockApi();
+    api.state.usage = usage([{ model: "org/big", label: "Big", priced: false, requests: 1, promptTokens: 123456, cachedTokens: 0, completionTokens: 99999, cost: 0 }]);
+    ui = await mountApp({ hash: "#monitoring", api });
+    await vi.waitFor(() => expect(ui!.qa("#monitor-savings-table tbody tr").length).toBe(1));
+    const [, prompt, , generated] = ui.qa("#monitor-savings-table tbody tr td.num");
+    expect([text(prompt), prompt!.getAttribute("title")]).toEqual(["123.5K", "123,456"]);
+    expect([text(generated), generated!.getAttribute("title")]).toEqual(["99,999", "99,999"]);
   });
 
   it("says one request in the singular, and polls usage only while Monitoring is shown", async () => {

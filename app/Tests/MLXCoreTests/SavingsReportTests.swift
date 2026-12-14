@@ -315,12 +315,20 @@ final class SavingsReportTests: XCTestCase {
         row.requests = 12_345
         row.cost = 0.0042
         XCTAssertEqual(SavingsReport.accessibilityLabel(row, currency: "USD", locale: us),
-                       "Qwen4-35B-A3B, 12,345 requests, 1,000 prompt tokens, 500 cached tokens, 300 generated tokens, $0.0042")
+                       "Qwen4-35B-A3B, Official price, 12,345 requests, 1,000 prompt tokens, 500 cached tokens, 300 generated tokens, $0.0042")
         XCTAssertEqual(SavingsReport.accessibilityLabel(row, currency: "EUR", locale: us),
-                       "Qwen4-35B-A3B, 12,345 requests, 1,000 prompt tokens, 500 cached tokens, 300 generated tokens, €0.0042")
+                       "Qwen4-35B-A3B, Official price, 12,345 requests, 1,000 prompt tokens, 500 cached tokens, 300 generated tokens, €0.0042")
         row.label = nil
         XCTAssertTrue(SavingsReport.accessibilityLabel(row, currency: "USD", locale: us)
             .hasPrefix(ModelDisplayName.pretty(row.model) + ", "))
+    }
+
+    func testTheLabelSaysOnWhatBasisTheRowWasCosted() throws {
+        let report = try XCTUnwrap(decode(Self.fixture))
+        var nearest = report.models[0]
+        nearest.basis = "nearest"
+        XCTAssertTrue(SavingsReport.accessibilityLabel(nearest, currency: "USD").contains(", Nearest comparable, "))
+        XCTAssertTrue(SavingsReport.accessibilityLabel(report.models[1], currency: "USD").contains(", No official API price, "))
     }
 
     /// The table reuses the usage dashboard's compaction; this pins the sizes a savings row shows.

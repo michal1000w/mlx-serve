@@ -11,11 +11,6 @@ struct SavingsSectionContent: View {
     @State private var confirmReset = false
     @State private var resetError: String?
 
-    /// `reading` seeds the first draw (a snapshot render); the poll replaces it.
-    init(reading: SavingsReport.Reading = .missing) {
-        _reading = State(initialValue: reading)
-    }
-
     private struct PollKey: Equatable {
         let running: Bool
         let visible: Bool
@@ -182,7 +177,7 @@ struct SavingsSectionContent: View {
 
 /// One row per model plus a total. A row keeps to the name and its price's basis so the cost column keeps its place;
 /// its price's API, note and source are the name's tooltip.
-struct SavingsModelTable: View {
+private struct SavingsModelTable: View {
     let report: SavingsReport
 
     /// A narrow window drops Requests and Cached before it squeezes the names or wraps a price.
@@ -234,6 +229,7 @@ struct SavingsModelTable: View {
             // A GridRow hands its modifiers to each cell, so the first cell speaks for the row and the rest are hidden.
             .accessibilityElement(children: .combine)
             .accessibilityLabel(Text(verbatim: SavingsReport.accessibilityLabel(r, currency: report.currency)))
+            .accessibilityHint(Text(verbatim: r.priceDetail))
             Group {
                 if full { count(r.requests) }
                 count(r.promptTokens)
@@ -251,7 +247,7 @@ struct SavingsModelTable: View {
 
     /// On what basis this row was costed: a "nearest" price is an estimate, so it is shown, not hidden in a tooltip.
     private func priceLine(_ r: SavingsReport.Row) -> some View {
-        Text(!r.priced ? "No official API price" : r.isNearest ? "Nearest comparable" : "Official price")
+        Text(verbatim: SavingsReport.basis(r))
             .font(.app(.annotation))
             .foregroundStyle(r.priced && !r.isNearest ? Color.secondary : Color.orange)
             .lineLimit(1)

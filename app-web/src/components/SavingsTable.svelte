@@ -1,6 +1,6 @@
 <script lang="ts">
   import { fmt } from "../lib/format";
-  import { safeSource, usd, type PriceEntry, type SavingsRow, type Totals } from "../lib/core/savings";
+  import { safeSource, usd, type SavingsRow, type Totals } from "../lib/core/savings";
   import { t } from "../lib/i18n/i18n";
   import { language } from "../lib/i18n/language.svelte";
 
@@ -15,14 +15,15 @@
   const detail = (r: SavingsRow) => {
     const e = r.entry;
     if (!e || r.paid) return r.model;
-    const rates = e.tiers.map((x) => [x.input, x.cachedInput ?? x.input, x.output].map(money).join(" / ")).join("; ");
+    // A tiered price names each tier's prompt bound: "≤ 200K: …; > 200K: …" (the unbounded last tier keeps the one before).
+    let up = 0;
+    const rates = e.tiers
+      .map((x, _, a) => (a[1] ? (x.promptTokensUpTo ? "≤ " : "> ") + count((up = x.promptTokensUpTo ?? up)) + ": " : "") + [x.input, x.cachedInput ?? x.input, x.output].map(money).join(" / "))
+      .join("; ");
     return [r.model, [e.provider, e.apiModel].filter(Boolean).join(" · "), `${rates} ${t("per 1M tokens (input / cached / output)")}`, e.note, safeSource(e.source)].filter(Boolean).join("\n");
   };
 </script>
 
-{#snippet basis(e: PriceEntry)}
-  <span class="savings-badge" class:nearest={e.basis === "nearest"}>{e.basis === "official" ? t("Official price") : t("Nearest comparable")}</span>
-{/snippet}
 {#snippet cell(n: number, opt = false)}
   <td class="num" class:savings-opt={opt} title={fmt(n)}>{count(n)}</td>
 {/snippet}
@@ -42,15 +43,17 @@
     </thead>
     <tbody>
       {#each rows as r (r.key)}
+        {@const tip = detail(r)}
         <tr>
           <th scope="row">
-            <span class="savings-model" title={detail(r)}>{name(r)}</span>
+            <span class="savings-model" title={tip}>{name(r)}</span>
+            <span class="sr-only">{tip}</span>
             {#if r.paid}
               <span class="savings-badge unpriced" title={r.paid}>{t("Paid provider, not a saving")}</span>
             {:else if r.unverified}
               <span class="savings-badge unpriced">{t("Model source unknown, not counted")}</span>
             {:else if r.entry}
-              {@render basis(r.entry)}
+              <span class="savings-badge" class:nearest={r.entry.basis === "nearest"}>{r.entry.basis === "official" ? t("Official price") : t("Nearest comparable")}</span>
             {:else}
               <span class="savings-badge unpriced">{t("No official API price")}</span>
             {/if}
