@@ -221,7 +221,7 @@ const SharedView = struct {
     }
 };
 
-pub const UsageVerdict = enum { other, prices, read, lan, reset, wrong_method, remote_reset, foreign_origin };
+pub const UsageVerdict = enum { other, prices, read, lan, reset, wrong_method, remote_reset, remote_lan, foreign_origin };
 
 /// The usage routes' answer before the ledger is asked. A preflight is left to the OPTIONS handler. A reset must come
 /// from this machine, addressed by a loopback name (a rebound name could match its own Host), and from a browser only
@@ -234,15 +234,15 @@ pub fn usageRouteVerdict(method: []const u8, path: []const u8, loopback: bool, o
     if (std.mem.eql(u8, method, "OPTIONS")) return .other;
     if (!std.mem.eql(u8, method, if (reset) "POST" else "GET")) return .wrong_method;
     if (prices) return .prices;
-    if (lan) return .lan;
-    if (!reset) return .read;
-    if (!loopback) return .remote_reset;
+    if (!reset and !lan) return .read;
+    // The LAN sum asks peers with this machine's keys, so it is as local as a reset.
+    if (!loopback) return if (lan) .remote_lan else .remote_reset;
     if (!loopbackHost(host)) return .foreign_origin;
     if (origin) |o| {
         const rest = if (std.ascii.startsWithIgnoreCase(o, "http://")) o[7..] else if (std.ascii.startsWithIgnoreCase(o, "https://")) o[8..] else return .foreign_origin;
         if (!std.ascii.eqlIgnoreCase(rest, host)) return .foreign_origin;
     }
-    return .reset;
+    return if (lan) .lan else .reset;
 }
 
 /// `localhost`, `127.0.0.1` or `[::1]`, with an optional numeric port.
@@ -466,8 +466,9 @@ pub fn handleConnection(
         .other => {},
         .prices => return sendResponseQuiet(stream, "200 OK", "application/json", usage_prices.embedded),
         .wrong_method => return sendErrorResponse(allocator, stream, "405 Method Not Allowed", "invalid_request_error", if (isRoute(path, "/v1/usage/reset")) "use POST" else "use GET", 405),
+        .remote_lan => return sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", "the LAN usage total is read only on this machine", 403),
         .remote_reset => return sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", "usage can only be reset from this machine", 403),
-        .foreign_origin => return sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", "usage can only be reset at localhost, and from a browser only on this server's own pages", 403),
+        .foreign_origin => return sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", "usage can only be reset or summed across the LAN at localhost, and from a browser only on this server's own pages", 403),
         .lan => {
             const ledger = usage_global.ledger orelse return sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", "usage is not ready", 503);
             const own = try ledger.render(allocator);
@@ -1026,6 +1027,10 @@ test "usage routes: reads for anyone the gates let in, a reset only from this ma
     try testing.expectEqual(V.read, usageRouteVerdict("GET", "/v1/usage", false, null, host));
     try testing.expectEqual(V.prices, usageRouteVerdict("GET", "/v1/usage/prices", false, "https://evil.test", host));
     try testing.expectEqual(V.lan, usageRouteVerdict("GET", "/v1/usage/lan", true, null, host));
+    // The LAN sum reads peers with this machine's keys: it is answered only here, like a reset.
+    try testing.expectEqual(V.remote_lan, usageRouteVerdict("GET", "/v1/usage/lan", false, null, host));
+    try testing.expectEqual(V.foreign_origin, usageRouteVerdict("GET", "/v1/usage/lan", true, null, "rebound.test:11234"));
+    try testing.expectEqual(V.foreign_origin, usageRouteVerdict("GET", "/v1/usage/lan", true, "https://evil.test", host));
     try testing.expectEqual(V.wrong_method, usageRouteVerdict("POST", "/v1/usage/lan", true, null, host));
     try testing.expectEqual(V.wrong_method, usageRouteVerdict("POST", "/v1/usage", true, null, host));
     try testing.expectEqual(V.wrong_method, usageRouteVerdict("GET", "/v1/usage/reset", true, null, host));

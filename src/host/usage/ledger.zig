@@ -36,7 +36,7 @@ pub const Counts = struct {
         self.prompt +|= o.prompt;
         self.cached +|= o.cached;
         self.completion +|= o.completion;
-        self.cost += o.cost;
+        self.cost = @min(self.cost + o.cost, std.math.floatMax(f64));
     }
 };
 
@@ -422,8 +422,8 @@ fn parseInto(gpa: std.mem.Allocator, bytes: []const u8, out: *Table) !Stamp {
             .cached = try count(o, "cachedTokens"),
             .completion = try count(o, "completionTokens"),
             .cost = switch (o.get("cost") orelse std.json.Value{ .integer = 0 }) {
-                .integer => |v| if (v >= 0) @floatFromInt(v) else return error.BadRow,
-                .float => |v| if (std.math.isFinite(v) and v >= 0) v else return error.BadRow,
+                .integer => |v| if (v >= 0 and v <= COST_MAX) @floatFromInt(v) else return error.BadRow,
+                .float => |v| if (v >= 0 and v <= COST_MAX) v else return error.BadRow,
                 else => return error.BadRow,
             },
         });
@@ -431,9 +431,13 @@ fn parseInto(gpa: std.mem.Allocator, bytes: []const u8, out: *Table) !Stamp {
     return since;
 }
 
+/// Past these a row is not a real tally (a hostile peer's, or a damaged file): `inf` would break the JSON.
+const COST_MAX = 1e9;
+const COUNT_MAX = 1_000_000_000_000_000;
+
 fn count(o: std.json.ObjectMap, name: []const u8) !u64 {
     return switch (o.get(name) orelse return 0) {
-        .integer => |v| if (v >= 0) @intCast(v) else error.BadRow,
+        .integer => |v| if (v >= 0 and v <= COUNT_MAX) @intCast(v) else error.BadRow,
         else => error.BadRow,
     };
 }
@@ -493,6 +497,23 @@ pub fn validReport(gpa: std.mem.Allocator, bytes: []const u8) bool {
     return true;
 }
 
+/// A report as this server renders it: rows re-read (labels from `book`), totals recomputed, its `since` and `tally`
+/// kept, anything else dropped. Null when it does not read.
+pub fn normalize(gpa: std.mem.Allocator, book: *const prices.Book, bytes: []const u8, now_ms: i64) !?[]u8 {
+    var t: Table = .empty;
+    defer freeTable(gpa, &t);
+    const since = parseInto(gpa, bytes, &t) catch |err| return if (err == error.OutOfMemory) err else null;
+    const parsed = std.json.parseFromSlice(std.json.Value, gpa, bytes, .{}) catch return null;
+    defer parsed.deinit();
+    const tally: ?[]const u8 = switch (parsed.value.object.get("tally") orelse .null) {
+        .string => |x| if (x.len > 0 and x.len <= 32 and for (x) |c| {
+            if (!std.ascii.isHex(c)) break false;
+        } else true) x else null,
+        else => null,
+    };
+    return try renderTable(gpa, book, &t, since.get(), now_ms, tally);
+}
+
 /// One report summing `reports`, a row per price-book entry (a model with none keeps its own id), costs as each
 /// server counted them. A report that does not read is left out; callers check `validReport` first.
 pub fn combine(gpa: std.mem.Allocator, book: *const prices.Book, reports: []const []const u8, now_ms: i64) ![]u8 {
@@ -541,7 +562,7 @@ fn renderTable(gpa: std.mem.Allocator, book: *const prices.Book, t: *const Table
         totals.promptTokens +|= v.prompt;
         totals.cachedTokens +|= v.cached;
         totals.completionTokens +|= v.completion;
-        totals.cost += v.cost;
+        totals.cost = @min(totals.cost + v.cost, std.math.floatMax(f64));
         if (e == null) totals.unpricedRequests +|= v.requests;
     }
     std.mem.sort(Row, rows, {}, struct {
@@ -1009,4 +1030,20 @@ test "usage ledger: a view for a LAN peer keeps only the rows it is shown, total
     try testing.expectEqual(@as(usize, 1), p.value.object.get("models").?.array.items.len);
     try testing.expect(rowOf(p.value, "private-model") == null);
     try testing.expectEqual(@as(i64, 1), p.value.object.get("totals").?.object.get("requests").?.integer);
+}
+
+test "usage ledger: a cost or count past any real tally is refused, and sums stay finite JSON" {
+    var book = try fixtureBook();
+    defer book.deinit();
+    const huge = "{\"version\":1,\"models\":[{\"model\":\"x\",\"requests\":1,\"cost\":1e308}]}";
+    try testing.expect(!validReport(testing.allocator, huge));
+    try testing.expect(!validReport(testing.allocator, "{\"version\":1,\"models\":[{\"model\":\"x\",\"requests\":1,\"promptTokens\":9000000000000000000}]}"));
+    const big = "{\"version\":1,\"models\":[{\"model\":\"x\",\"requests\":1,\"cost\":1e9}]}";
+    try testing.expect(validReport(testing.allocator, big));
+    const body = try combine(testing.allocator, &book.value, &.{ huge, huge, big, big }, 0);
+    defer testing.allocator.free(body);
+    const p = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    defer p.deinit();
+    const cost = p.value.object.get("totals").?.object.get("cost").?;
+    try testing.expectApproxEqAbs(@as(f64, 2e9), if (cost == .float) cost.float else @as(f64, @floatFromInt(cost.integer)), 1);
 }
