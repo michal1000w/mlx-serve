@@ -136,6 +136,99 @@ final class SavingsReportTests: XCTestCase {
                        NSString(string: "~/.mlx-serve/usage.json").expandingTildeInPath)
     }
 
+    // MARK: - Reset
+
+    func testOnlyATallyWithRowsCanBeReset() throws {
+        XCTAssertFalse(SavingsReport.Reading.missing.canReset)
+        XCTAssertFalse(SavingsReport.Reading.unreadable.canReset)
+        XCTAssertFalse(SavingsReport.Reading.report(SavingsReport()).canReset)
+        XCTAssertTrue(SavingsReport.Reading.report(try XCTUnwrap(decode(Self.fixture))).canReset)
+    }
+
+    private func tempDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("savings-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    func testResetMovesTheTallyAsideUnderItsResetName() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("usage.json")
+        try Data(Self.fixture.utf8).write(to: url)
+        try SavingsReport.resetFile(at: url, now: Date(timeIntervalSince1970: 1_800_000_000))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        let kept = dir.appendingPathComponent("usage.json.reset-1800000000")
+        XCTAssertEqual(try Data(contentsOf: kept), Data(Self.fixture.utf8))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent("usage.json.lock").path))
+    }
+
+    func testResettingWithNoTallyIsNotAnError() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        XCTAssertNoThrow(try SavingsReport.resetFile(at: dir.appendingPathComponent("usage.json"), now: Date()))
+        XCTAssertNoThrow(try SavingsReport.resetFile(at: dir.appendingPathComponent("absent/usage.json"), now: Date()))
+    }
+
+    /// The server writes under an exclusive flock on `usage.json.lock`; a reset must wait for it.
+    func testResetWaitsForTheServersLock() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("usage.json")
+        try Data(Self.fixture.utf8).write(to: url)
+        let fd = open(dir.appendingPathComponent("usage.json.lock").path, O_RDWR | O_CREAT, 0o644)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        XCTAssertEqual(flock(fd, LOCK_EX), 0)
+        let done = expectation(description: "reset")
+        DispatchQueue.global().async {
+            try? SavingsReport.resetFile(at: url, now: Date(timeIntervalSince1970: 1))
+            done.fulfill()
+        }
+        Thread.sleep(forTimeInterval: 0.3)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "reset ran while the lock was held")
+        flock(fd, LOCK_UN)
+        close(fd)
+        wait(for: [done], timeout: 5)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    // MARK: - Status line
+
+    func testWhereTheNumbersComeFrom() {
+        XCTAssertEqual(SavingsReport.Source(running: true, answered: true), .live)
+        XCTAssertEqual(SavingsReport.Source(running: false, answered: false), .serverStopped)
+        XCTAssertEqual(SavingsReport.Source(running: true, answered: false), .serverNotAnswering)
+    }
+
+    func testTheStatusLineNamesTheSource() {
+        let saved = Date(timeIntervalSince1970: 1_800_000_000)
+        let at = SavingsFormat.dateTime(saved)
+        XCTAssertEqual(SavingsReport.statusLine(.live, updated: saved), "Live from the running server")
+        XCTAssertEqual(SavingsReport.statusLine(.serverStopped, updated: saved), "Server stopped · last saved \(at)")
+        XCTAssertNil(SavingsReport.statusLine(.serverStopped, updated: nil))
+        XCTAssertEqual(SavingsReport.statusLine(.serverNotAnswering, updated: saved),
+                       "Saved tally; the server did not answer · last saved \(at)")
+        XCTAssertEqual(SavingsReport.statusLine(.serverNotAnswering, updated: nil),
+                       "Saved tally; the server did not answer")
+    }
+
+    // MARK: - Price source links
+
+    func testOnlyWebSourcesAreLinked() {
+        XCTAssertEqual(SavingsFormat.linkableSource("http://example.com/p"), URL(string: "http://example.com/p"))
+        XCTAssertEqual(SavingsFormat.linkableSource("https://example.com/p"), URL(string: "https://example.com/p"))
+        XCTAssertEqual(SavingsFormat.linkableSource("HTTPS://example.com/p"), URL(string: "HTTPS://example.com/p"))
+        for bad in ["javascript:alert(1)", "file:///etc/passwd", "ftp://example.com/x", "", "not a url", "//example.com"] {
+            XCTAssertNil(SavingsFormat.linkableSource(bad), bad)
+        }
+        XCTAssertNil(SavingsFormat.linkableSource(nil))
+    }
+
+    func testADecodedRowDropsANonWebSource() throws {
+        let json = #"{"version":1,"models":[{"model":"m","priced":true,"source":"javascript:alert(1)"}]}"#
+        XCTAssertNil(try XCTUnwrap(decode(json)?.models.first).source)
+    }
+
     // MARK: - Formatting
 
     func testDollarsPickTheirPrecisionBySize() {

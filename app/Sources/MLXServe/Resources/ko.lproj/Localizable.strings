@@ -2560,7 +2560,10 @@
 "Since %@" = "%@부터";
 "Live from the running server" = "실행 중인 서버의 실시간 데이터";
 "Server stopped · last saved %@" = "서버 중지됨 · 마지막 저장 %@";
-"No savings recorded yet. Each request the server finishes is priced at the official API rate for its model." = "아직 기록된 절약이 없습니다. 서버가 완료한 각 요청은 해당 모델의 공식 API 요금으로 계산됩니다.";
+"No savings recorded yet. Each request the server serves is priced at the official API rate for its model." = "아직 기록된 절약이 없습니다. 서버가 처리한 각 요청은 해당 모델의 공식 API 요금으로 계산됩니다.";
+"Saved tally; the server did not answer · last saved %@" = "저장된 집계, 서버가 응답하지 않음 · 마지막 저장 %@";
+"Saved tally; the server did not answer" = "저장된 집계, 서버가 응답하지 않음";
+"Includes requests cancelled or failed after their prompt was processed, and requests from LAN peers served by this Mac." = "프롬프트 처리 후 취소되거나 실패한 요청과 이 Mac이 처리한 LAN 피어의 요청도 포함됩니다.";
 "The saved tally could not be read; it may come from a newer version of mlx-serve." = "저장된 집계를 읽을 수 없습니다. 최신 버전의 mlx-serve에서 만든 것일 수 있습니다.";
 "Prices are per 1M tokens, from each provider's price list as checked on %@. Prompt counts uncached tokens; Generated includes reasoning." = "가격은 100만 토큰당 기준이며 %@에 확인한 각 제공업체의 가격표를 따릅니다. 프롬프트는 캐시되지 않은 토큰만 세며, 생성에는 추론이 포함됩니다.";
 "%lld requests went to models with no official price; they count as $0." = "요청 %lld개는 공식 가격이 없는 모델로 전송되어 $0으로 계산됩니다.";

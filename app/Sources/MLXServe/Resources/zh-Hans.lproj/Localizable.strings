@@ -3144,7 +3144,10 @@
 "Since %@" = "自 %@ 起";
 "Live from the running server" = "来自正在运行的服务器的实时数据";
 "Server stopped · last saved %@" = "服务器已停止 · 最后保存于 %@";
-"No savings recorded yet. Each request the server finishes is priced at the official API rate for its model." = "尚未记录任何节省。服务器完成的每个请求都会按其模型的官方 API 价格计费。";
+"No savings recorded yet. Each request the server serves is priced at the official API rate for its model." = "尚未记录任何节省。服务器处理的每个请求都会按其模型的官方 API 价格计费。";
+"Saved tally; the server did not answer · last saved %@" = "已保存的统计；服务器未响应 · 最后保存于 %@";
+"Saved tally; the server did not answer" = "已保存的统计；服务器未响应";
+"Includes requests cancelled or failed after their prompt was processed, and requests from LAN peers served by this Mac." = "包括提示词处理后被取消或失败的请求，以及本机为局域网对等设备处理的请求。";
 "The saved tally could not be read; it may come from a newer version of mlx-serve." = "无法读取已保存的统计；它可能来自更新版本的 mlx-serve。";
 "Prices are per 1M tokens, from each provider's price list as checked on %@. Prompt counts uncached tokens; Generated includes reasoning." = "价格按每 100 万 Token 计，取自各提供商于 %@ 核对的价目表。提示词只计未缓存的 Token；生成包含推理。";
 "%lld requests went to models with no official price; they count as $0." = "%lld 个请求发往没有官方价格的模型，按 $0 计。";

@@ -1,12 +1,12 @@
 import SwiftUI
 
 /// Settings ▸ Savings: the server's own tally of what its requests would have cost on the official APIs.
-/// Live from `/v1/usage` while the server runs, else the snapshot it left in `usage.json` (the same body),
+/// Live from `/v1/usage` while the server answers, else the snapshot it left in `usage.json` (the same body),
 /// so no price logic lives in the app.
 struct SavingsSectionContent: View {
     @EnvironmentObject var server: ServerManager
     @State private var reading: SavingsReport.Reading = .missing
-    @State private var live = false
+    @State private var source = SavingsReport.Source.serverStopped
     @State private var windowVisible = true
     @State private var confirmReset = false
     @State private var resetError: String?
@@ -41,7 +41,6 @@ struct SavingsSectionContent: View {
         .task(id: PollKey(running: running, visible: windowVisible)) { await poll() }
         .confirmationDialog("Reset savings?", isPresented: $confirmReset, titleVisibility: .visible) {
             Button(role: .destructive) { Task { await reset() } } label: { Text("Reset").font(.app(.body)) }
-                .keyboardShortcut(.defaultAction)
             Button(role: .cancel) { } label: { Text("Cancel").font(.app(.body)) }
         } message: {
             Text("This clears lifetime token and cost counters for all models. This cannot be undone.")
@@ -72,7 +71,7 @@ struct SavingsSectionContent: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(report == nil && reading != .unreadable)
+            .disabled(!reading.canReset)
         }
         .overlay(alignment: .bottomTrailing) {
             if let resetError {
@@ -86,19 +85,19 @@ struct SavingsSectionContent: View {
         guard let report else { return nil }
         var parts: [String] = []
         if let since = report.since { parts.append(L10n.format("Since %@", SavingsFormat.date(since))) }
-        if live {
-            parts.append(L10n.text("Live from the running server"))
-        } else if let updated = report.updated {
-            parts.append(L10n.format("Server stopped · last saved %@", SavingsFormat.dateTime(updated)))
-        }
+        if let line = SavingsReport.statusLine(source, updated: report.updated) { parts.append(line) }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private var empty: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("No savings recorded yet. Each request the server finishes is priced at the official API rate for its model.")
+            Text("No savings recorded yet. Each request the server serves is priced at the official API rate for its model.")
                 .font(.app(.explainer))
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(Self.counted)
+                .font(.app(.annotation))
+                .foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
             if reading == .unreadable {
                 Text("The saved tally could not be read; it may come from a newer version of mlx-serve.")
@@ -109,8 +108,12 @@ struct SavingsSectionContent: View {
         }
     }
 
+    private static let counted: LocalizedStringKey =
+        "Includes requests cancelled or failed after their prompt was processed, and requests from LAN peers served by this Mac."
+
     private func footnote(_ report: SavingsReport) -> some View {
         VStack(alignment: .leading, spacing: 2) {
+            Text(Self.counted)
             if let checked = report.checked {
                 Text(L10n.format("Prices are per 1M tokens, from each provider's price list as checked on %@. Prompt counts uncached tokens; Generated includes reasoning.",
                                  SavingsFormat.date(checked)))
@@ -138,16 +141,17 @@ struct SavingsSectionContent: View {
     }
 
     private func refresh() async {
-        var next = SavingsReport.Reading.missing, nextLive = false
+        var next = SavingsReport.Reading.missing, answered = false
         if running, let fetched = try? await server.api.fetchSavings(port: server.port) {
             next = .report(fetched)
-            nextLive = true
+            answered = true
         } else {
             next = SavingsReport.read()
         }
+        let nextSource = SavingsReport.Source(running: running, answered: answered)
         // Store only what moved: an equal assignment still redraws the form.
         if next != reading { reading = next }
-        if nextLive != live { live = nextLive }
+        if nextSource != source { source = nextSource }
     }
 
     private func reset() async {
@@ -156,9 +160,7 @@ struct SavingsSectionContent: View {
             do { _ = try await server.api.fetchSavings(port: server.port, reset: true) }
             catch { resetError = L10n.format("Could not reset savings: %@", error.localizedDescription) }
         } else {
-            // The server starts a fresh tally when it finds no file.
-            do { try FileManager.default.removeItem(at: SavingsReport.defaultFile) }
-            catch CocoaError.fileNoSuchFile {}
+            do { try SavingsReport.resetFile(at: SavingsReport.defaultFile, now: Date()) }
             catch { resetError = L10n.format("Could not reset savings: %@", error.localizedDescription) }
         }
         await refresh()

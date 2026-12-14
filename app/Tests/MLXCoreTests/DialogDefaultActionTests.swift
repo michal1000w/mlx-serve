@@ -29,6 +29,8 @@ final class DialogDefaultActionTests: XCTestCase {
     private let exempt: [String: String] = [
         "Model exceeds your Mac's RAM":
             "the affirmative overcommits RAM — Escape is the only key answer by design",
+        "Reset savings?":
+            "the only affirmative clears the tally, so Return must not trigger it",
     ]
 
     private var sourcesRoot: URL {

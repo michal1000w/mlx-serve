@@ -68,6 +68,55 @@ struct SavingsReport: Equatable {
         /// Corrupt, or written by a newer server.
         case unreadable
         case report(SavingsReport)
+
+        /// An unreadable file is left for the server to judge: a newer server's tally is not ours to clear.
+        var canReset: Bool {
+            if case .report(let r) = self { return !r.isEmpty }
+            return false
+        }
+    }
+
+    /// Where the shown numbers come from.
+    enum Source: Equatable {
+        case live
+        case serverStopped
+        /// The server runs but `/v1/usage` failed, so the numbers are its last saved file.
+        case serverNotAnswering
+
+        init(running: Bool, answered: Bool) {
+            self = answered ? .live : running ? .serverNotAnswering : .serverStopped
+        }
+    }
+
+    static func statusLine(_ source: Source, updated: Date?) -> String? {
+        switch source {
+        case .live:
+            return L10n.text("Live from the running server")
+        case .serverStopped:
+            return updated.map { L10n.format("Server stopped · last saved %@", SavingsFormat.dateTime($0)) }
+        case .serverNotAnswering:
+            return updated.map { L10n.format("Saved tally; the server did not answer · last saved %@", SavingsFormat.dateTime($0)) }
+                ?? L10n.text("Saved tally; the server did not answer")
+        }
+    }
+
+    /// Resets a stopped server's tally: under the server's own exclusive flock on `<file>.lock`, renames the file to
+    /// `<file>.reset-<unix seconds>` so it can be recovered. The server starts a fresh tally when it finds none.
+    static func resetFile(at url: URL, now: Date) throws {
+        let fd = open(url.path + ".lock", O_RDWR | O_CREAT | O_CLOEXEC, 0o644)
+        if fd < 0 {
+            if errno == ENOENT { return }  // no directory, so no tally
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer { close(fd) }
+        while flock(fd, LOCK_EX) != 0 {
+            guard errno == EINTR else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
+        defer { flock(fd, LOCK_UN) }
+        let kept = url.path + ".reset-\(Int64(now.timeIntervalSince1970))"
+        if rename(url.path, kept) != 0, errno != ENOENT {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
     static func read(contentsOf url: URL = defaultFile) -> Reading {
@@ -81,7 +130,7 @@ struct SavingsReport: Equatable {
         guard let model = j["model"] as? String, !model.isEmpty else { return nil }
         return Row(model: model, label: j["label"] as? String, priced: j["priced"] as? Bool ?? false,
                    basis: j["basis"] as? String, provider: j["provider"] as? String,
-                   apiModel: j["apiModel"] as? String, source: (j["source"] as? String).flatMap(URL.init(string:)),
+                   apiModel: j["apiModel"] as? String, source: SavingsFormat.linkableSource(j["source"] as? String),
                    note: j["note"] as? String, requests: count(j["requests"]), promptTokens: count(j["promptTokens"]),
                    cachedTokens: count(j["cachedTokens"]), completionTokens: count(j["completionTokens"]),
                    cost: amount(j["cost"]))
@@ -124,6 +173,13 @@ enum SavingsFormat {
         if x >= 0.01 { return x.formatted(style(2)) }
         if x < 0.0001 { return "<" + 0.0001.formatted(style(4)) }
         return x.formatted(style(4))
+    }
+
+    /// Only a web page is linked: a price book entry is data, and a `file:` or `javascript:` link is not one to open.
+    static func linkableSource(_ s: String?) -> URL? {
+        guard let s, let url = URL(string: s), let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https", url.host?.isEmpty == false else { return nil }
+        return url
     }
 
     static func date(_ d: Date) -> String { d.formatted(date: .abbreviated, time: .omitted) }
