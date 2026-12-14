@@ -306,6 +306,7 @@ const apiReference = [
     ),
   },
   { method: "GET", path: "/v1/usage", description: N("Lifetime tokens per model and what the official APIs would have charged for them") },
+  { method: "GET", path: "/v1/usage/lan", description: N("The same for every Mac sharing on the LAN, and their sum") },
   { method: "GET", path: "/v1/usage/prices", description: N("The price book those costs come from, per 1M tokens") },
   { method: "POST", path: "/v1/usage/reset", description: N("Zero the lifetime usage (from this machine only)") },
 ];

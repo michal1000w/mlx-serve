@@ -217,6 +217,19 @@ export async function fetchUsage(client: Client, signal?: AbortSignal) {
   return parseUsage(await client.json("/v1/usage", { signal, timeoutMs: 5000 }));
 }
 
+/** One Mac in `/v1/usage/lan`: what it saved, or why it is not in the sum. */
+export type LanMac = { name: string; cost: number | null; why: string; same: string };
+export type LanUsage = UsageReport & { macs: LanMac[] };
+
+/** `/v1/usage/lan`: the combined report, and a line per Mac (this one first). */
+export async function fetchLanUsage(client: Client, signal?: AbortSignal): Promise<LanUsage | null> {
+  const u = record(await client.json("/v1/usage/lan", { signal, timeoutMs: 8000 }));
+  const combined = parseUsage(u.combined);
+  if (!combined || !Array.isArray(u.servers)) return null;
+  const macs = u.servers.map(record).map((m) => ({ name: str(m.name), cost: parseUsage(m.report)?.total.cost ?? null, why: str(m.unavailable), same: str(m.sameTallyAs) }));
+  return { ...combined, macs };
+}
+
 /** Money at the precision a small saving needs: cents from one cent up, four places below, a floor under that. */
 export function usd(x: number, currency = "USD", lang = "en") {
   const code = /^[A-Z]{3}$/.test(currency) ? currency : "USD";

@@ -206,6 +206,43 @@ describe("lifetime savings in Monitoring", () => {
     expect(text(ui.q("#monitor-savings"))).toContain("3 requests ran on models with no official API price");
   });
 
+  it("All Macs shows the LAN's combined table and a line per Mac, naming one that did not answer or repeats another", async () => {
+    const api = mockApi();
+    const one = (cost: number, requests: number) => ({
+      ...usage([{ model: "org/acme-7b", label: "Acme 7B", priced: true, basis: "official", provider: "Acme", apiModel: "acme-api", source: "", note: "", requests, promptTokens: 1, cachedTokens: 0, completionTokens: 1, cost }]),
+      totals: { requests, promptTokens: 1, cachedTokens: 0, completionTokens: 1, cost, unpricedRequests: 0 },
+    });
+    api.state.usage = one(1, 1);
+    api.state.usageLan = {
+      servers: [
+        { name: "this-mac", address: null, self: true, report: one(1, 1), unavailable: null, sameTallyAs: null },
+        { name: "studio", address: "10.0.0.2:11234", self: false, report: one(2, 3), unavailable: null, sameTallyAs: null },
+        { name: "mini", address: "10.0.0.3:11234", self: false, report: null, unavailable: "timed out", sameTallyAs: null },
+        { name: "studio-2", address: "10.0.0.2:11400", self: false, report: one(2, 3), unavailable: null, sameTallyAs: "studio" },
+      ],
+      combined: one(3, 4),
+      unavailable: 1,
+    };
+    ui = await mountApp({ hash: "#monitoring", api });
+    await vi.waitFor(() => expect(text(ui!.q("#savings-total"))).toBe("$1.00"));
+    expect(api.requests.some((r) => r.path === "/v1/usage/lan")).toBe(false);
+    ui.q<HTMLButtonElement>("#savings-scope-lan")!.click();
+    flushSync();
+    await vi.waitFor(() => expect(text(ui!.q("#savings-total"))).toBe("$3.00"));
+    expect(text(ui.q("#monitor-savings-table tbody tr"))).toContain("Acme 7B");
+    const macs = ui.qa("#savings-macs li").map(text);
+    expect(macs).toHaveLength(4);
+    expect(macs[1]).toContain("studio");
+    expect(macs[1]).toContain("$2.00");
+    expect(macs[2]).toContain("mini");
+    expect(macs[2]).toContain("timed out");
+    expect(macs[3]).toContain("Same tally as studio");
+    ui.q<HTMLButtonElement>("#savings-scope-server")!.click();
+    flushSync();
+    await vi.waitFor(() => expect(text(ui!.q("#savings-total"))).toBe("$1.00"));
+    expect(ui.q("#savings-macs")).toBeNull();
+  });
+
   it("shows a count of 1e5 or more compactly, its title exact", async () => {
     const api = mockApi();
     api.state.usage = usage([{ model: "org/big", label: "Big", priced: false, requests: 1, promptTokens: 123456, cachedTokens: 0, completionTokens: 99999, cost: 0 }]);

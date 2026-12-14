@@ -2,7 +2,7 @@ import { record, StudioError } from "../core/client";
 import { pageServer } from "../core/console";
 import { MetricsPoller } from "../core/metrics";
 import { fetchMonitorFeed } from "../core/monitor-feed";
-import { fetchUsage, type UsageReport } from "../core/savings";
+import { fetchLanUsage, fetchUsage, type LanUsage, type UsageReport } from "../core/savings";
 import {
   emptyDoc,
   HistoryStorage,
@@ -42,7 +42,9 @@ export class MonitorWorkspace {
   liveChart = $state.raw<LiveChartPoint[]>([]);
   models = $state.raw<Record<string, unknown>[] | null>(null);
   /** Lifetime usage and savings: undefined until the server first answers, null when it has none to give. */
-  usage = $state.raw<UsageReport | null | undefined>(undefined);
+  usage = $state.raw<UsageReport | LanUsage | null | undefined>(undefined);
+  /** This server's tally, or every Mac's on the LAN (`/v1/usage/lan`). */
+  usageScope = $state<"server" | "lan">("server");
   /** English keys: the pane translates them as it draws. */
   status = $state<string>(N("Connecting to metrics…"));
   where = $state<string>(N("Checking storage…"));
@@ -110,7 +112,7 @@ export class MonitorWorkspace {
       15000,
     );
     this.#usagePoller = new MetricsPoller(
-      (signal) => fetchUsage(client, signal),
+      (signal) => (this.usageScope === "lan" ? fetchLanUsage(client, signal) : fetchUsage(client, signal)),
       (usage) => (this.usage = usage),
       () => (this.usage = null),
       10000,
@@ -118,6 +120,14 @@ export class MonitorWorkspace {
     this.#poller.setVisible(true);
     this.#modelPoller.setVisible(true);
     this.#usagePoller.setVisible(this.#usageShown);
+  }
+
+  setUsageScope(scope: "server" | "lan") {
+    if (scope === this.usageScope) return;
+    this.usageScope = scope;
+    this.usage = undefined;
+    this.#usagePoller?.setVisible(false);
+    this.#usagePoller?.setVisible(this.#usageShown);
   }
 
   /** Lifetime usage is read only while the Monitoring pane shows it. */

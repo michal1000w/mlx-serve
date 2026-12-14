@@ -3440,6 +3440,17 @@ body[data-workspace="chat"] .session-entry .nav-row.active {
   font-variant-numeric: tabular-nums;
   margin-right: 0.25rem;
 }
+.savings-macs {
+  margin: 0 0 0.75rem;
+  padding: 0;
+  list-style: none;
+  font-size: var(--annotation);
+}
+.savings-macs span {
+  float: right;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
 .savings-title {
   font-size: var(--section-title);
   margin: 1.25rem 0 0.5rem;

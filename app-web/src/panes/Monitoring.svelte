@@ -197,6 +197,10 @@
   </details>
   <section class="monitor-section" id="monitor-savings">
     <h2>{t("Savings")} <small>{t("Versus official API prices")}</small></h2>
+    <div class="segmented" role="group" aria-label={t("Savings scope")}>
+      <button id="savings-scope-server" aria-pressed={ws.usageScope === "server"} onclick={() => ws.setUsageScope("server")}>{t("This server")}</button>
+      <button id="savings-scope-lan" aria-pressed={ws.usageScope === "lan"} onclick={() => ws.setUsageScope("lan")}>{t("All Macs")}</button>
+    </div>
     {#if usage === undefined}
       <!-- Not answered yet: nothing to say. -->
     {:else if !usage}
@@ -205,6 +209,13 @@
       <p class="section-description">{t("Nothing counted yet. Every chat, agent and API request this machine serves adds to it.")}</p>
     {:else}
       <p class="savings-headline"><strong id="savings-total">{usd(usage.total.cost, usage.currency, language.current)}</strong> {t("saved since %@", [day(usage.since)])}</p>
+      {#if "macs" in usage}
+        <ul id="savings-macs" class="savings-macs">
+          {#each usage.macs as m, i (i)}
+            <li>{m.name} <span>{m.same ? t("Same tally as %@", [m.same]) : m.cost === null ? t("Unavailable: %@", [m.why]) : usd(m.cost, usage.currency, language.current)}</span></li>
+          {/each}
+        </ul>
+      {/if}
       <SavingsTable id="monitor-savings-table" label={t("Savings by model")} rows={usage.rows} total={usage.total} currency={usage.currency} />
       <p class="section-description">
         {t("Prices per 1M tokens, checked %@. Prompt counts uncached tokens; Generated includes reasoning.", [usage.checked])}

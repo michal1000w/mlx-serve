@@ -99,7 +99,7 @@ Stateful chains via `previous_response_id`, full streaming SSE with per-event `s
 - `POST /v1/models/rescan` — pick up models downloaded while the server runs (the app calls it after every download)
 - `POST /tokenize`, `POST /detokenize`, `GET /props` — tokenizer round-trip and llama.cpp-style server props
 - `GET /metrics`, `GET /metrics.json` — Prometheus + JSON (needs `--metrics`)
-- `GET /v1/usage` — lifetime usage per model and what the official paid API would have charged for it ([below](#usage-and-savings)); `GET /v1/usage/prices` — the price book; `POST /v1/usage/reset` — zero it (this machine only)
+- `GET /v1/usage` — lifetime usage per model and what the official paid API would have charged for it ([below](#usage-and-savings)); `GET /v1/usage/lan` — the same for every Mac sharing on the LAN; `GET /v1/usage/prices` — the price book; `POST /v1/usage/reset` — zero it (this machine only)
 - `GET /v1/responses/{id}`, `DELETE /v1/responses/{id}` — fetch / delete stored responses
 - `POST /v1/cache/export`, `POST /v1/cache/import`, `GET /v1/cache/rdma/info`, `POST /v1/cache/rdma/{offer,accept,pull,quiesce}`, `DELETE /v1/cache/rdma/offer/{id}` — opt-in peer KV-cache transfer ([below](#kv-cache-transfer))
 
@@ -119,7 +119,17 @@ Every request this server runs through a decode slot is counted once, per model 
  "totals": {"requests": 12, "promptTokens": 1000, "cachedTokens": 500, "completionTokens": 300, "cost": 0.0123, "unpricedRequests": 0}}
 ```
 
-`promptTokens` are the prompt tokens the model computed, `cachedTokens` the ones restored from the prefix cache, `completionTokens` include reasoning. Each request is priced when it runs, at the tier its own prompt falls in: `(promptTokens × input + cachedTokens × cachedInput + completionTokens × output) / 1e6`, where a `cachedInput` of `null` means the API gives no cache discount (cached tokens cost `input`). `basis` is `official` (the model's own API) or `nearest` (a comparable model's price, explained in `note`). A model with no entry in the book is still listed, unpriced (`priced: false`), and costs nothing; it is never guessed. The price book (`GET /v1/usage/prices`) matches an entry when one of its `match` strings occurs in the model id's last path segment, lowercased with `_` read as `-`; the longest match wins. LAN peers without the API key reach none of these. Only a client on this machine may reset, addressing the server as `localhost`, `127.0.0.1` or `[::1]` (its `Host`), and a browser page only when the server itself served it (its `Origin` matches that `Host`); anything else gets 403. A file written by a newer mlx-serve is left untouched: this server keeps its counts in memory until restarted on a version that reads it.
+`promptTokens` are the prompt tokens the model computed, `cachedTokens` the ones restored from the prefix cache, `completionTokens` include reasoning. Each request is priced when it runs, at the tier its own prompt falls in: `(promptTokens × input + cachedTokens × cachedInput + completionTokens × output) / 1e6`, where a `cachedInput` of `null` means the API gives no cache discount (cached tokens cost `input`). `basis` is `official` (the model's own API) or `nearest` (a comparable model's price, explained in `note`). A model with no entry in the book is still listed, unpriced (`priced: false`), and costs nothing; it is never guessed. The price book (`GET /v1/usage/prices`) matches an entry when one of its `match` strings occurs in the model id's last path segment, lowercased with `_` read as `-`; the longest match wins. A LAN peer without the API key reads `GET /v1/usage` only while this server shares models (`--lan-share`), and sees only the shared models' rows and totals; it reaches none of the other usage routes. Only a client on this machine may reset, addressing the server as `localhost`, `127.0.0.1` or `[::1]` (its `Host`), and a browser page only when the server itself served it (its `Origin` matches that `Host`); anything else gets 403. A file written by a newer mlx-serve is left untouched: this server keeps its counts in memory until restarted on a version that reads it.
+
+`GET /v1/usage/lan` adds up every Mac this server discovers (`--lan-discover`): it asks each peer for its own `GET /v1/usage` (never its `/v1/usage/lan`), all at once, 2.5 s each, with the key from `lan-keys.json` when the peer needs one.
+
+```json
+{"servers": [{"name": "studio", "address": null, "self": true, "report": {…}, "unavailable": null, "sameTallyAs": null},
+             {"name": "mini", "address": "192.168.1.7:11234", "self": false, "report": null, "unavailable": "timed out", "sameTallyAs": null}],
+ "combined": {…same shape as /v1/usage, one row per price-book entry…}, "unavailable": 1}
+```
+
+A request is counted only on the Mac that ran it, so the reports add up without overlap. Each report names its `tally` (this machine and its usage file): servers sharing one file are listed with `sameTallyAs` and summed once. `combined` sums only the servers that answered; `unavailable` counts the rest. It is host-local like a reset, and reset never reaches a peer.
 
 ### Qwen3-TTS voice cloning limits
 
