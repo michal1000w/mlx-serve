@@ -64,6 +64,13 @@ each record (ids held, landing rates, whether it is writing or read-only);
 serves loopback requests only, unless the operator passed `--recall-shared`.
 It is OFF unless the operator started the server with the flag.
 
+If the user asks what running locally has saved: `GET /v1/usage` lists each
+model's lifetime requests, `promptTokens` (uncached), `cachedTokens`,
+`completionTokens` and `cost` in USD at the official API's price (`priced:
+false` = no official price, counted at $0); `GET /v1/usage/prices` is the
+price book. `POST /v1/usage/reset` zeroes it, from the server's own machine
+only: never call it unless the user asks.
+
 ## Loading and memory
 
 - Any request names its model with `"model": "<id>"`. An unloaded model loads on
