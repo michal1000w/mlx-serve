@@ -68,7 +68,7 @@
     monitor.showUsage(true);
     return () => monitor.showUsage(false);
   });
-  const day = (iso: string | null) => (iso && !Number.isNaN(Date.parse(iso)) ? new Date(iso).toLocaleDateString() : "—");
+  const day = (iso: string | null) => (iso && !Number.isNaN(Date.parse(iso)) ? new Date(iso).toLocaleDateString(language.current) : "—");
   const phase = (name: string) => ({ prefill: t("Prefilling"), decode: t("Decoding"), cached: t("In cache") })[name] ?? name;
 
   const now = $derived(Math.floor(ws.now / 1000) * 1000);
@@ -197,7 +197,9 @@
   </details>
   <section class="monitor-section" id="monitor-savings">
     <h2>{t("Savings")} <small>{t("Versus official API prices")}</small></h2>
-    {#if !usage}
+    {#if usage === undefined}
+      <!-- Not answered yet: nothing to say. -->
+    {:else if !usage}
       <p class="section-description">{t("Savings are unavailable from this server.")}</p>
     {:else if !usage.rows.length}
       <p class="section-description">{t("Nothing counted yet. Every chat, agent and API request this machine serves adds to it.")}</p>

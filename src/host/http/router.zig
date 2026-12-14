@@ -215,8 +215,8 @@ pub fn payloadTooLargeMessage(buf: []u8, got: usize, cap: usize) []const u8 {
 pub const UsageVerdict = enum { other, prices, read, reset, wrong_method, remote_reset, foreign_origin };
 
 /// The usage routes' answer before the ledger is asked. A preflight is left to the OPTIONS handler. A reset must come
-/// from this machine and, from a browser, from a page this server served under a loopback name: an empty POST is a
-/// CORS simple request any site could send, and a rebound name would match its own Host.
+/// from this machine, addressed by a loopback name (a rebound name could match its own Host), and from a browser only
+/// from a page this server served: an empty POST is a CORS simple request any site could send.
 pub fn usageRouteVerdict(method: []const u8, path: []const u8, loopback: bool, origin: ?[]const u8, host: []const u8) UsageVerdict {
     const reset = isRoute(path, "/v1/usage/reset");
     const prices = isRoute(path, "/v1/usage/prices");
@@ -226,13 +226,16 @@ pub fn usageRouteVerdict(method: []const u8, path: []const u8, loopback: bool, o
     if (prices) return .prices;
     if (!reset) return .read;
     if (!loopback) return .remote_reset;
-    if (origin) |o| if (!ownLoopbackOrigin(o, host)) return .foreign_origin;
+    if (!loopbackHost(host)) return .foreign_origin;
+    if (origin) |o| {
+        const rest = if (std.ascii.startsWithIgnoreCase(o, "http://")) o[7..] else if (std.ascii.startsWithIgnoreCase(o, "https://")) o[8..] else return .foreign_origin;
+        if (!std.ascii.eqlIgnoreCase(rest, host)) return .foreign_origin;
+    }
     return .reset;
 }
 
-fn ownLoopbackOrigin(origin: []const u8, host: []const u8) bool {
-    const rest = if (std.ascii.startsWithIgnoreCase(origin, "http://")) origin[7..] else if (std.ascii.startsWithIgnoreCase(origin, "https://")) origin[8..] else return false;
-    if (host.len == 0 or !std.ascii.eqlIgnoreCase(rest, host)) return false;
+/// `localhost`, `127.0.0.1` or `[::1]`, with an optional numeric port.
+fn loopbackHost(host: []const u8) bool {
     const name = if (std.mem.startsWith(u8, host, "[")) host[0 .. (std.mem.indexOfScalar(u8, host, ']') orelse return false) + 1] else host[0 .. std.mem.indexOfScalar(u8, host, ':') orelse host.len];
     const port = host[name.len..];
     if (port.len > 0 and (port[0] != ':' or port.len == 1)) return false;
@@ -453,7 +456,7 @@ pub fn handleConnection(
         .prices => return sendResponseQuiet(stream, "200 OK", "application/json", usage_prices.embedded),
         .wrong_method => return sendErrorResponse(allocator, stream, "405 Method Not Allowed", "invalid_request_error", if (isRoute(path, "/v1/usage/reset")) "use POST" else "use GET", 405),
         .remote_reset => return sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", "usage can only be reset from this machine", 403),
-        .foreign_origin => return sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", "usage can only be reset from this server's own pages", 403),
+        .foreign_origin => return sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", "usage can only be reset at localhost, and from a browser only on this server's own pages", 403),
         .read, .reset => {
             const ledger = usage_global.ledger orelse return sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", "usage is not ready", 503);
             if (usage_verdict == .reset) {
@@ -1021,6 +1024,9 @@ test "usage routes: reads for anyone the gates let in, a reset only from this ma
         .{ "http://evil.test:11234", "evil.test:11234" },
         .{ "http://127.0.0.1:11234.evil.test", "127.0.0.1:11234.evil.test" },
     }) |c| try testing.expectEqual(V.foreign_origin, usageRouteVerdict("POST", "/v1/usage/reset", true, c[0], c[1]));
+    // Not a browser page, yet not addressed to this machine by a loopback name either.
+    for ([_][]const u8{ "evil.test:11234", "", "127.0.0.1:x", "10.0.0.5:11234" }) |h|
+        try testing.expectEqual(V.foreign_origin, usageRouteVerdict("POST", "/v1/usage/reset", true, null, h));
 }
 
 test "routeExists answers endpoint existence without consulting the model" {

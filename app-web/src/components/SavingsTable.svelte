@@ -24,12 +24,14 @@
       </tr>
     </thead>
     <tbody>
-      {#each rows as r (r.model)}
+      {#each rows as r (r.key)}
         <tr>
           <th scope="row">
             <span class="savings-model" title={r.model}>{name(r)}</span>
             {#if r.paid}
               <span class="savings-basis"><span class="savings-badge unpriced">{t("Paid provider, not a saving")}</span> {r.paid}</span>
+            {:else if r.unverified}
+              <span class="savings-basis"><span class="savings-badge unpriced">{t("Model list not loaded, not counted")}</span></span>
             {:else if r.entry}
               <span class="savings-basis">
                 <span class="savings-badge" class:nearest={r.entry.basis === "nearest"}>{r.entry.basis === "official" ? t("Official price") : t("Nearest comparable")}</span>

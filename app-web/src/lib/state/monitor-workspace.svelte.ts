@@ -41,8 +41,8 @@ export class MonitorWorkspace {
   rates = $state.raw<Rates | null>(null);
   liveChart = $state.raw<LiveChartPoint[]>([]);
   models = $state.raw<Record<string, unknown>[] | null>(null);
-  /** Lifetime usage and savings; null while unknown or when the server has none to give. */
-  usage = $state.raw<UsageReport | null>(null);
+  /** Lifetime usage and savings: undefined until the server first answers, null when it has none to give. */
+  usage = $state.raw<UsageReport | null | undefined>(undefined);
   /** English keys: the pane translates them as it draws. */
   status = $state<string>(N("Connecting to metrics…"));
   where = $state<string>(N("Checking storage…"));
@@ -85,7 +85,7 @@ export class MonitorWorkspace {
     this.#live = [];
     this.liveChart = [];
     this.models = null;
-    this.usage = null;
+    this.usage = undefined;
     this.#lastSave = 0;
     this.#saving = false;
     this.where = N("Checking storage…");

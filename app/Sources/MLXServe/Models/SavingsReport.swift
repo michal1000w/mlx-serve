@@ -11,6 +11,8 @@ struct SavingsReport: Equatable {
     var updated: Date?
     /// The price book's date.
     var checked: Date?
+    /// ISO 4217 code every `cost` is in.
+    var currency = "USD"
     var models: [Row] = []
     var totals = Totals()
 
@@ -32,6 +34,7 @@ struct SavingsReport: Equatable {
         var cost: Double = 0
 
         var id: String { model }
+        var displayName: String { label ?? ModelDisplayName.pretty(model) }
         var isNearest: Bool { basis == "nearest" }
     }
 
@@ -54,6 +57,10 @@ struct SavingsReport: Equatable {
         report.since = (json["since"] as? String).flatMap(instant)
         report.updated = (json["updated"] as? String).flatMap(instant)
         report.checked = (json["checked"] as? String).flatMap(day)
+        if let code = json["currency"] as? String, code.count == 3,
+           code.unicodeScalars.allSatisfy({ ("A"..."Z").contains($0) }) {
+            report.currency = code
+        }
         report.models = (json["models"] as? [[String: Any]] ?? []).compactMap(row)
         if let t = json["totals"] as? [String: Any] {
             report.totals = Totals(requests: count(t["requests"]), promptTokens: count(t["promptTokens"]),
@@ -61,6 +68,14 @@ struct SavingsReport: Equatable {
                                    cost: amount(t["cost"]), unpricedRequests: count(t["unpricedRequests"]))
         }
         return report
+    }
+
+    /// One row read as a sentence, with exact counts where the cells abbreviate.
+    static func accessibilityLabel(_ row: Row, currency: String, locale: Locale = .current) -> String {
+        func n(_ v: Int64) -> String { v.formatted(.number.locale(locale)) }
+        return L10n.format("%1$@, %2$@ requests, %3$@ prompt tokens, %4$@ cached tokens, %5$@ generated tokens, %6$@",
+                           row.displayName, n(row.requests), n(row.promptTokens), n(row.cachedTokens),
+                           n(row.completionTokens), SavingsFormat.money(row.cost, currency: currency, locale: locale))
     }
 
     enum Reading: Equatable {
@@ -146,12 +161,12 @@ struct SavingsReport: Equatable {
     // `as? NSNumber` rather than `as? Int64`: JSONSerialization hands back NSNumber, and a Bool is one too.
     private static func count(_ v: Any?) -> Int64 {
         guard let n = v as? NSNumber, !(v is Bool) else { return 0 }
-        return n.int64Value
+        return max(0, n.int64Value)
     }
 
     private static func amount(_ v: Any?) -> Double {
         guard let n = v as? NSNumber, !(v is Bool), n.doubleValue.isFinite else { return 0 }
-        return n.doubleValue
+        return max(0, n.doubleValue)
     }
 
     private static func instant(_ s: String) -> Date? {
@@ -172,9 +187,9 @@ struct SavingsReport: Equatable {
 
 enum SavingsFormat {
     /// Cents once there are any; four decimals below a cent, so a few cheap requests are not shown as nothing.
-    static func usd(_ x: Double, locale: Locale = .current) -> String {
+    static func money(_ x: Double, currency: String, locale: Locale = .current) -> String {
         func style(_ digits: Int) -> FloatingPointFormatStyle<Double>.Currency {
-            .currency(code: "USD").precision(.fractionLength(digits)).locale(locale)
+            .currency(code: currency).precision(.fractionLength(digits)).locale(locale)
         }
         guard x > 0, x.isFinite else { return 0.0.formatted(style(2)) }
         if x >= 0.01 { return x.formatted(style(2)) }

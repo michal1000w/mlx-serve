@@ -2569,6 +2569,7 @@
 "Prices are per 1M tokens, from each provider's price list as checked on %@. Prompt counts uncached tokens; Generated includes reasoning." = "가격은 100만 토큰당 기준이며 %@에 확인한 각 제공업체의 가격표를 따릅니다. 프롬프트는 캐시되지 않은 토큰만 세며, 생성에는 추론이 포함됩니다.";
 "%lld requests went to models with no official price; they count as $0." = "요청 %lld개는 공식 가격이 없는 모델로 전송되어 $0으로 계산됩니다.";
 "Could not reset savings: %@" = "절약 기록을 재설정할 수 없음: %@";
+"%1$@, %2$@ requests, %3$@ prompt tokens, %4$@ cached tokens, %5$@ generated tokens, %6$@" = "%1$@, 요청 %2$@개, 프롬프트 토큰 %3$@개, 캐시된 토큰 %4$@개, 생성 토큰 %5$@개, %6$@";
 "Requests" = "요청";
 "Generated" = "생성";
 "Cost" = "비용";

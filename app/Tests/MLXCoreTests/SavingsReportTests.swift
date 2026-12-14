@@ -85,6 +85,20 @@ final class SavingsReportTests: XCTestCase {
         XCTAssertEqual(row.cost, 0)
     }
 
+    func testNegativeNumbersReadAsZero() throws {
+        let json = """
+        {"version": 1, "models": [{"model": "m", "requests": -3, "promptTokens": -1, "cachedTokens": -2,
+                                   "completionTokens": -4, "cost": -0.5}],
+         "totals": {"requests": -1, "promptTokens": -1, "cachedTokens": -1, "completionTokens": -1, "cost": -2,
+                    "unpricedRequests": -7}}
+        """
+        let report = try XCTUnwrap(decode(json))
+        let row = try XCTUnwrap(report.models.first)
+        XCTAssertEqual([row.requests, row.promptTokens, row.cachedTokens, row.completionTokens], [0, 0, 0, 0])
+        XCTAssertEqual(row.cost, 0)
+        XCTAssertEqual(report.totals, SavingsReport.Totals())
+    }
+
     func testARowWithoutAModelIdIsDropped() throws {
         let report = try XCTUnwrap(decode(#"{"version":1,"models":[{"requests":3},{"model":"m"}]}"#))
         XCTAssertEqual(report.models.map(\.model), ["m"])
@@ -241,14 +255,47 @@ final class SavingsReportTests: XCTestCase {
 
     func testDollarsPickTheirPrecisionBySize() {
         let us = Locale(identifier: "en_US")
-        XCTAssertEqual(SavingsFormat.usd(0, locale: us), "$0.00")
-        XCTAssertEqual(SavingsFormat.usd(-1, locale: us), "$0.00")
-        XCTAssertEqual(SavingsFormat.usd(1234.56, locale: us), "$1,234.56")
-        XCTAssertEqual(SavingsFormat.usd(0.01, locale: us), "$0.01")
-        XCTAssertEqual(SavingsFormat.usd(12.345678, locale: us), "$12.35")
-        XCTAssertEqual(SavingsFormat.usd(0.0042, locale: us), "$0.0042")
-        XCTAssertEqual(SavingsFormat.usd(0.0001, locale: us), "$0.0001")
-        XCTAssertEqual(SavingsFormat.usd(0.00004, locale: us), "<$0.0001")
+        func usd(_ x: Double) -> String { SavingsFormat.money(x, currency: "USD", locale: us) }
+        XCTAssertEqual(usd(0), "$0.00")
+        XCTAssertEqual(usd(-1), "$0.00")
+        XCTAssertEqual(usd(1234.56), "$1,234.56")
+        XCTAssertEqual(usd(0.01), "$0.01")
+        XCTAssertEqual(usd(12.345678), "$12.35")
+        XCTAssertEqual(usd(0.0042), "$0.0042")
+        XCTAssertEqual(usd(0.0001), "$0.0001")
+        XCTAssertEqual(usd(0.00004), "<$0.0001")
+    }
+
+    func testMoneyIsPrintedInTheBodysCurrency() {
+        let us = Locale(identifier: "en_US")
+        XCTAssertEqual(SavingsFormat.money(1234.56, currency: "EUR", locale: us), "€1,234.56")
+        XCTAssertEqual(SavingsFormat.money(0.0042, currency: "EUR", locale: us), "€0.0042")
+    }
+
+    func testTheCurrencyIsReadFromTheBody() throws {
+        XCTAssertEqual(try XCTUnwrap(decode(Self.fixture)).currency, "USD")
+        let eur = Self.fixture.replacingOccurrences(of: "\"currency\": \"USD\"", with: "\"currency\": \"EUR\"")
+        XCTAssertEqual(try XCTUnwrap(decode(eur)).currency, "EUR")
+        XCTAssertEqual(try XCTUnwrap(decode(#"{"version":1}"#)).currency, "USD")
+        for bad in [#""eur""#, #""EURO""#, #""E1R""#, #""""#, "1", "null", #""US$""#, #""ÉUR""#] {
+            XCTAssertEqual(try XCTUnwrap(decode(#"{"version":1,"currency":\#(bad)}"#)).currency, "USD", bad)
+        }
+    }
+
+    // MARK: - Accessibility
+
+    func testARowReadsAsOneSentenceWithExactCounts() throws {
+        let us = Locale(identifier: "en_US")
+        var row = try XCTUnwrap(decode(Self.fixture)?.models[0])
+        row.requests = 12_345
+        row.cost = 0.0042
+        XCTAssertEqual(SavingsReport.accessibilityLabel(row, currency: "USD", locale: us),
+                       "Qwen4-35B-A3B, 12,345 requests, 1,000 prompt tokens, 500 cached tokens, 300 generated tokens, $0.0042")
+        XCTAssertEqual(SavingsReport.accessibilityLabel(row, currency: "EUR", locale: us),
+                       "Qwen4-35B-A3B, 12,345 requests, 1,000 prompt tokens, 500 cached tokens, 300 generated tokens, €0.0042")
+        row.label = nil
+        XCTAssertTrue(SavingsReport.accessibilityLabel(row, currency: "USD", locale: us)
+            .hasPrefix(ModelDisplayName.pretty(row.model) + ", "))
     }
 
     /// The table reuses the usage dashboard's compaction; this pins the sizes a savings row shows.

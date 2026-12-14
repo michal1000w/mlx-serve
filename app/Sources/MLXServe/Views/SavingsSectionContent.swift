@@ -27,6 +27,12 @@ struct SavingsSectionContent: View {
         SearchableRow(searchText: ["Savings", "Saved versus the official API prices", "Reset Savings…"]) {
             VStack(alignment: .leading, spacing: 14) {
                 header
+                if let resetError {
+                    Text(verbatim: resetError)
+                        .font(.app(.annotation))
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if let report {
                     SavingsModelTable(report: report)
                     footnote(report)
@@ -54,7 +60,7 @@ struct SavingsSectionContent: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Saved versus the official API prices")
                     .font(.app(.rowTitle))
-                Text(verbatim: SavingsFormat.usd(report?.totals.cost ?? 0))
+                Text(verbatim: SavingsFormat.money(report?.totals.cost ?? 0, currency: report?.currency ?? "USD"))
                     .font(.app(.title2, weight: .semibold))
                     .monospacedDigit()
                 if let line = provenance {
@@ -72,11 +78,6 @@ struct SavingsSectionContent: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
             .disabled(!reading.canReset)
-        }
-        .overlay(alignment: .bottomTrailing) {
-            if let resetError {
-                Text(verbatim: resetError).font(.app(.annotation)).foregroundStyle(.red)
-            }
         }
     }
 
@@ -149,22 +150,25 @@ struct SavingsSectionContent: View {
             next = SavingsReport.read()
         }
         let nextSource = SavingsReport.Source(running: running, answered: answered)
+        if case .report = next, resetError != nil { resetError = nil }
         // Store only what moved: an equal assignment still redraws the form.
         if next != reading { reading = next }
         if nextSource != source { source = nextSource }
     }
 
     private func reset() async {
-        resetError = nil
+        var failure: String?
         if running {
             do { _ = try await server.api.fetchSavings(port: server.port, reset: true) }
-            catch { resetError = L10n.format("Could not reset savings: %@", error.localizedDescription) }
+            catch { failure = L10n.format("Could not reset savings: %@", error.localizedDescription) }
         } else {
             // flock waits for a server mid-write: off the main actor.
             do { try await Task.detached { try SavingsReport.resetFile(at: SavingsReport.defaultFile, now: Date()) }.value }
-            catch { resetError = L10n.format("Could not reset savings: %@", error.localizedDescription) }
+            catch { failure = L10n.format("Could not reset savings: %@", error.localizedDescription) }
         }
         await refresh()
+        // Set after this refresh, which would clear it: the next one that finds a tally does.
+        resetError = failure
     }
 }
 
@@ -193,7 +197,7 @@ private struct SavingsModelTable: View {
                 count(report.totals.promptTokens)
                 count(report.totals.cachedTokens)
                 count(report.totals.completionTokens)
-                Text(verbatim: SavingsFormat.usd(report.totals.cost)).fontWeight(.semibold)
+                Text(verbatim: SavingsFormat.money(report.totals.cost, currency: report.currency)).fontWeight(.semibold)
             }
             .font(.app(.value))
             .monospacedDigit()
@@ -203,19 +207,25 @@ private struct SavingsModelTable: View {
     private func row(_ r: SavingsReport.Row) -> some View {
         GridRow(alignment: .firstTextBaseline) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: r.label ?? ModelDisplayName.pretty(r.model))
+                Text(verbatim: r.displayName)
                     .font(.app(.rowTitle))
                     .lineLimit(1)
                     .help(r.model)
                 priceLine(r)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            count(r.requests)
-            count(r.promptTokens)
-            count(r.cachedTokens)
-            count(r.completionTokens)
-            Text(verbatim: SavingsFormat.usd(r.cost))
-                .foregroundStyle(r.priced ? .primary : .tertiary)
+            // A GridRow hands its modifiers to each cell, so the first cell speaks for the row and the rest are hidden.
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(Text(verbatim: SavingsReport.accessibilityLabel(r, currency: report.currency)))
+            Group {
+                count(r.requests)
+                count(r.promptTokens)
+                count(r.cachedTokens)
+                count(r.completionTokens)
+                Text(verbatim: SavingsFormat.money(r.cost, currency: report.currency))
+                    .foregroundStyle(r.priced ? .primary : .tertiary)
+            }
+            .accessibilityHidden(true)
         }
         .font(.app(.value))
         .monospacedDigit()

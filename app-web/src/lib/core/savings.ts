@@ -18,8 +18,11 @@ export type PriceBook = { checked: string; currency: string; unit: string; model
 /** One request's tokens: `prompt` excludes the cached ones, `completion` includes reasoning. */
 export type TokenSplit = { prompt: number; cached: number; completion: number };
 export type Totals = TokenSplit & { requests: number; cost: number };
-/** `paid` names the cloud provider a request was sent to: money spent, never a saving. */
-export type SavingsRow = Totals & { model: string; entry: PriceEntry | null; paid?: string };
+/**
+ * `key` is unique per row. `paid` names the cloud provider a request was sent to: money spent, never a saving;
+ * `unverified` marks an old reply whose `@` model could be a provider's or a LAN peer's, so it is not counted either.
+ */
+export type SavingsRow = Totals & { key: string; model: string; entry: PriceEntry | null; paid?: string; unverified?: boolean };
 
 const count = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0);
 const price = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
@@ -119,15 +122,17 @@ function add(t: Totals, s: TokenSplit, cost: number) {
 }
 
 /**
- * The provider a reply saved without a model was sent to, from its chat's model id: the model list's word for it, else
- * an `@` suffix no listed LAN peer answers to.
+ * Where a reply saved without a model ran, from its chat's model id: the model list's word for it, else an `@` suffix
+ * no listed LAN peer answers to is a provider; with no list such a suffix is unknown.
  */
-function paidFallback(id: string, models: Model[] | null) {
+function fallbackOf(id: string, models: Model[] | null): { paid?: string; unverified?: boolean } {
   const listed = models?.find((m) => m.id === id);
-  if (listed) return listed.provider;
+  if (listed) return listed.provider ? { paid: listed.provider } : {};
   const at = id.lastIndexOf("@");
   const suffix = at < 0 ? "" : id.slice(at + 1);
-  return suffix && !models?.some((m) => m.lanPeer === suffix) ? suffix : undefined;
+  if (!suffix) return {};
+  if (!models) return { unverified: true };
+  return models.some((m) => m.lanPeer === suffix) ? {} : { paid: suffix };
 }
 
 /**
@@ -138,17 +143,21 @@ function paidFallback(id: string, models: Model[] | null) {
 export function chatSavings(messages: Billed[], chatModel: string, book: PriceBook | null, models: Model[] | null = null) {
   const rows = new Map<string, SavingsRow>();
   const total = zero();
-  const chatPaid = paidFallback(chatModel, models);
+  const fallback = fallbackOf(chatModel, models);
   for (const m of messages) {
     const model = m.model || chatModel,
-      paid = m.model ? m.paid : chatPaid,
-      key = (paid ? "paid:" : "") + model;
+      { paid, unverified } = m.model ? { paid: m.paid, unverified: false } : fallback,
+      key = (paid ? "paid:" : unverified ? "unverified:" : "") + model;
     for (const s of messageRequests(m)) {
       let row = rows.get(key);
-      if (!row) rows.set(key, (row = paid ? { model, entry: null, paid, ...zero() } : { model, entry: book ? lookup(book, model) : null, ...zero() }));
+      if (!row)
+        rows.set(
+          key,
+          (row = paid ? { key, model, entry: null, paid, ...zero() } : unverified ? { key, model, entry: null, unverified, ...zero() } : { key, model, entry: book ? lookup(book, model) : null, ...zero() }),
+        );
       const cost = row.entry ? requestCost(row.entry, s) : 0;
       add(row, s, cost);
-      if (!paid) add(total, s, cost);
+      if (!paid && !unverified) add(total, s, cost);
     }
   }
   return { rows: [...rows.values()].sort((a, b) => b.cost - a.cost || b.requests - a.requests || a.model.localeCompare(b.model)), total };
@@ -165,6 +174,7 @@ export function parseUsage(value: unknown): UsageReport | null {
     const r = record(raw);
     if (typeof r.model !== "string" || !r.model) continue;
     rows.push({
+      key: r.model,
       model: r.model,
       entry:
         r.priced === true

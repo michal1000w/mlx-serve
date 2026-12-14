@@ -11,12 +11,15 @@ const std = @import("std");
 const prices = @import("prices.zig");
 const log = @import("../../sdk/util/log.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
+const crt = @import("../../sdk/util/crt.zig");
 const formatIso8601 = io_util.formatIso8601;
 const testing = std.testing;
 
 pub const FILE_NAME = "usage.json";
 const FILE_LIMIT: usize = 16 << 20;
 const MODEL_ID_MAX: usize = 512;
+const LOCK_TRIES = 20;
+const LOCK_RETRY_MS: u32 = 50;
 
 pub const Counts = struct {
     requests: u64 = 0,
@@ -95,7 +98,10 @@ pub const Ledger = struct {
         var self: Ledger = .{ .gpa = gpa, .io = io, .book = book, .path = path };
         if (path.len > 0) {
             self.seen = sigOf(io, path);
-            self.base_since = self.readFile(&self.base);
+            self.base_since = self.readFile(&self.base) catch |err| blk: {
+                log.warn("[usage] {s} cannot be read for now ({s}); it is left in place\n", .{ path, @errorName(err) });
+                break :blk .{};
+            };
         }
         return self;
     }
@@ -153,9 +159,10 @@ pub const Ledger = struct {
         self.write_mutex.lockUncancelable(self.io);
         defer self.write_mutex.unlock(self.io);
         if (self.path.len > 0 and !self.newer) {
-            try self.persist(true);
-            // A newer server's file found during the write leaves the counts to clear in memory.
-            if (!self.newer) return;
+            if (self.persist(true)) |_| {
+                // A newer server's file found during the write leaves the counts to clear in memory.
+                if (!self.newer) return;
+            } else |err| log.warn("[usage] reset could not write {s} ({s}); cleared in memory only\n", .{ self.path, @errorName(err) });
         }
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -165,12 +172,16 @@ pub const Ledger = struct {
         self.pending_since = .{};
     }
 
-    /// Fills `out` from the file and returns its `since`; a newer server's file reads as empty and stops writes.
-    fn readFile(self: *Ledger, out: *Table) Stamp {
-        return readOrMoveAside(self.gpa, self.io, self.path, out) catch {
-            if (!self.newer) log.warn("[usage] {s} was written by a newer mlx-serve; it is left as is and counts stay in memory\n", .{self.path});
-            self.newer = true;
-            return .{};
+    /// Fills `out` from the file and returns its `since`; a newer server's file reads as empty and stops writes. A read
+    /// that failed for a reason other than the content (I/O, memory) is an error, so the caller keeps its counts.
+    fn readFile(self: *Ledger, out: *Table) error{Unreadable}!Stamp {
+        return readOrMoveAside(self.gpa, self.io, self.path, out) catch |err| switch (err) {
+            error.Unreadable => return error.Unreadable,
+            error.NewerVersion => {
+                if (!self.newer) log.warn("[usage] {s} was written by a newer mlx-serve; it is left as is and counts stay in memory\n", .{self.path});
+                self.newer = true;
+                return .{};
+            },
         };
     }
 
@@ -195,7 +206,7 @@ pub const Ledger = struct {
             const lock = try self.lockFile();
             defer lock.close(self.io);
 
-            since = self.readFile(&disk);
+            since = try self.readFile(&disk);
             if (self.newer) {
                 self.giveBack(&taken, taken_since);
                 return;
@@ -205,7 +216,12 @@ pub const Ledger = struct {
                 since = .{};
             } else {
                 for (taken.keys(), taken.values()) |k, v| try addTo(self.gpa, &disk, k, v);
+                // Another server's reset can leave the file with no since while these counts carry none either.
                 if (since.len == 0) since = taken_since;
+                if (since.len == 0) {
+                    var now: [32]u8 = undefined;
+                    since = Stamp.of(formatIso8601(&now, io_util.nowMs(self.io)));
+                }
             }
             const body = try renderTable(self.gpa, self.book, &disk, since.get(), io_util.nowMs(self.io));
             defer self.gpa.free(body);
@@ -240,7 +256,7 @@ pub const Ledger = struct {
             const lock = try self.lockFile();
             defer lock.close(self.io);
             self.seen = sigOf(self.io, self.path);
-            since = self.readFile(&disk);
+            since = try self.readFile(&disk);
         }
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -254,7 +270,17 @@ pub const Ledger = struct {
         try std.Io.Dir.cwd().createDirPath(self.io, dir);
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const lock_path = try std.fmt.bufPrint(&buf, "{s}.lock", .{self.path});
-        return std.Io.Dir.cwd().createFile(self.io, lock_path, .{ .lock = .exclusive, .truncate = false });
+        // Bounded, so a stuck holder fails the flush (its counts kept) instead of the flusher.
+        for (0..LOCK_TRIES) |_| {
+            return std.Io.Dir.cwd().createFile(self.io, lock_path, .{ .lock = .exclusive, .lock_nonblocking = true, .truncate = false }) catch |err| switch (err) {
+                error.WouldBlock => {
+                    crt.sleepMs(LOCK_RETRY_MS);
+                    continue;
+                },
+                else => err,
+            };
+        }
+        return error.LockTimeout;
     }
 
     /// Puts counts a failed write took back into `pending`.
@@ -293,12 +319,13 @@ fn sigOf(io: std.Io, path: []const u8) ?Sig {
 }
 
 /// Fills `out` from the file at `path` and returns its `since`. A missing file is empty; one from a newer server is
-/// refused untouched; any other failure to read it renames it `<path>.bad-<unix seconds>` so the counts it held stay
-/// on disk for a person to look at.
-fn readOrMoveAside(gpa: std.mem.Allocator, io: std.Io, path: []const u8, out: *Table) error{NewerVersion}!Stamp {
+/// refused untouched; content that is not a tally renames it `<path>.bad-<unix seconds>` so the counts it held stay on
+/// disk for a person to look at. A read that failed for any other reason leaves the file alone.
+fn readOrMoveAside(gpa: std.mem.Allocator, io: std.Io, path: []const u8, out: *Table) error{ NewerVersion, Unreadable }!Stamp {
     const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(FILE_LIMIT)) catch |err| switch (err) {
         error.FileNotFound => return .{},
-        else => return moveAside(gpa, io, path, out, @errorName(err)),
+        error.StreamTooLong => return moveAside(gpa, io, path, out, @errorName(err)),
+        else => return error.Unreadable,
     };
     defer gpa.free(bytes);
     return parseInto(gpa, bytes, out) catch |err| switch (err) {
@@ -306,7 +333,11 @@ fn readOrMoveAside(gpa: std.mem.Allocator, io: std.Io, path: []const u8, out: *T
             freeTable(gpa, out);
             return error.NewerVersion;
         },
-        else => moveAside(gpa, io, path, out, @errorName(err)),
+        error.OutOfMemory => {
+            freeTable(gpa, out);
+            return error.Unreadable;
+        },
+        error.NotJson, error.NotAnObject, error.NoVersion, error.BadSince, error.BadModels, error.BadRow => moveAside(gpa, io, path, out, @errorName(err)),
     };
 }
 
@@ -325,7 +356,7 @@ fn moveAside(gpa: std.mem.Allocator, io: std.Io, path: []const u8, out: *Table, 
 
 /// The file's counts; anything that is not a version-1 body is refused whole.
 fn parseInto(gpa: std.mem.Allocator, bytes: []const u8, out: *Table) !Stamp {
-    const parsed = std.json.parseFromSlice(std.json.Value, gpa, bytes, .{}) catch return error.NotJson;
+    const parsed = std.json.parseFromSlice(std.json.Value, gpa, bytes, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.NotJson;
     defer parsed.deinit();
     const root = switch (parsed.value) {
         .object => |o| o,
@@ -685,9 +716,24 @@ test "usage ledger: an idle ledger takes in another server's flush and its reset
     }
     try a.reset();
     b.flush();
-    const p = try renderParsed(&b);
+    {
+        const p = try renderParsed(&b);
+        defer p.deinit();
+        try testing.expectEqual(@as(usize, 0), p.value.object.get("models").?.array.items.len);
+    }
+    // Counted before another server's reset, written after it: the file still says since when.
+    a.record("acme-7b", 10, 0, 0);
+    a.flush();
+    b.flush();
+    b.record("acme-7b", 10, 0, 0);
+    try a.reset();
+    b.flush();
+    var c = Ledger.init(testing.allocator, testing.io, &book.value, path);
+    defer c.deinit();
+    const p = try renderParsed(&c);
     defer p.deinit();
-    try testing.expectEqual(@as(usize, 0), p.value.object.get("models").?.array.items.len);
+    try testing.expectEqual(@as(i64, 1), rowOf(p.value, "acme-7b").?.get("requests").?.integer);
+    try testing.expect(p.value.object.get("since").? == .string);
 }
 
 test "usage ledger: a home it cannot write keeps the counts for later" {
@@ -706,7 +752,65 @@ test "usage ledger: a home it cannot write keeps the counts for later" {
     l.flush();
     l.flush();
     try testing.expect(l.failing);
+    {
+        const p = try renderParsed(&l);
+        defer p.deinit();
+        try testing.expectEqual(@as(i64, 1), rowOf(p.value, "acme-7b").?.get("requests").?.integer);
+    }
+    // A reset still clears what this server shows.
+    try l.reset();
     const p = try renderParsed(&l);
+    defer p.deinit();
+    try testing.expectEqual(@as(usize, 0), p.value.object.get("models").?.array.items.len);
+}
+
+test "usage ledger: a file it cannot read for now stays where it is, and the counts wait" {
+    const book = try fixtureBook();
+    defer book.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmpPath(&tmp, &pbuf);
+    // A read error that says nothing about the content (here: the name is a directory).
+    try tmp.dir.createDirPath(testing.io, FILE_NAME);
+    var l = Ledger.init(testing.allocator, testing.io, &book.value, path);
+    defer l.deinit();
+    l.record("acme-7b", 10, 0, 0);
+    l.flush();
+    try testing.expect(l.failing);
+    var d = try tmp.dir.openDir(testing.io, FILE_NAME, .{});
+    d.close(testing.io);
+    var it = try tmp.dir.openDir(testing.io, ".", .{ .iterate = true });
+    defer it.close(testing.io);
+    var walker = it.iterate();
+    while (try walker.next(testing.io)) |e| try testing.expect(!std.mem.startsWith(u8, e.name, FILE_NAME ++ ".bad-"));
+    const p = try renderParsed(&l);
+    defer p.deinit();
+    try testing.expectEqual(@as(i64, 1), rowOf(p.value, "acme-7b").?.get("requests").?.integer);
+}
+
+test "usage ledger: a lock held elsewhere fails the flush after a bounded wait and keeps the counts" {
+    const book = try fixtureBook();
+    defer book.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmpPath(&tmp, &pbuf);
+    var l = Ledger.init(testing.allocator, testing.io, &book.value, path);
+    defer l.deinit();
+    l.record("acme-7b", 10, 0, 0);
+    {
+        const held = try tmp.dir.createFile(testing.io, FILE_NAME ++ ".lock", .{ .lock = .exclusive, .truncate = false });
+        defer held.close(testing.io);
+        l.flush();
+        try testing.expect(l.failing);
+        try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, FILE_NAME, .{}));
+    }
+    l.flush();
+    try testing.expect(!l.failing);
+    var again = Ledger.init(testing.allocator, testing.io, &book.value, path);
+    defer again.deinit();
+    const p = try renderParsed(&again);
     defer p.deinit();
     try testing.expectEqual(@as(i64, 1), rowOf(p.value, "acme-7b").?.get("requests").?.integer);
 }

@@ -3153,6 +3153,7 @@
 "Prices are per 1M tokens, from each provider's price list as checked on %@. Prompt counts uncached tokens; Generated includes reasoning." = "价格按每 100 万 Token 计，取自各提供商于 %@ 核对的价目表。提示词只计未缓存的 Token；生成包含推理。";
 "%lld requests went to models with no official price; they count as $0." = "%lld 个请求发往没有官方价格的模型，按 $0 计。";
 "Could not reset savings: %@" = "无法重置节省统计：%@";
+"%1$@, %2$@ requests, %3$@ prompt tokens, %4$@ cached tokens, %5$@ generated tokens, %6$@" = "%1$@，%2$@ 个请求，%3$@ 个提示 token，%4$@ 个缓存 token，%5$@ 个生成 token，%6$@";
 "Generated" = "生成";
 "Cost" = "费用";
 "Official price" = "官方价格";

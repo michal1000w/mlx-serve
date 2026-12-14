@@ -1,8 +1,9 @@
 import { flushSync } from "svelte";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { assertInert, HOSTILE, HOSTILE_LINE } from "./support/inert";
 import { chatModel, mockApi } from "./support/mock-api";
 import { mountApp } from "./support/mount";
+import { setLanguage } from "../src/lib/i18n/i18n";
 
 let ui: Awaited<ReturnType<typeof mountApp>> | undefined;
 beforeEach(() => localStorage.clear());
@@ -98,6 +99,25 @@ describe("a chat's API cost", () => {
     expect(text(ui.q("#chat-savings tbody tr"))).toContain("Paid provider, not a saving");
   });
 
+  it("opens with distinct rows when a LAN chat's old and new replies split into a paid guess and a priced row", async () => {
+    const api = mockApi([{ ...chatModel, id: "m/chat@studio", lan_peer: "studio" }, { ...chatModel, id: "m/other" }]);
+    api.state.prices = book();
+    ui = await mountApp({ api });
+    await ask("one");
+    await ask("two");
+    const first = ui.app.chat.c.active.messages.find((m) => m.role === "assistant")!;
+    delete first.model;
+    delete first.billing;
+    ui.app.connection.models = ui.app.connection.models.filter((m) => !m.lanPeer);
+    flushSync();
+    await ui.click("#chat-context");
+    flushSync();
+    const rows = ui.qa("#chat-savings tbody tr").map(text);
+    expect(rows).toHaveLength(2);
+    expect(rows.some((r) => r.includes("Official price"))).toBe(true);
+    expect(rows.some((r) => r.includes("Paid provider, not a saving"))).toBe(true);
+  });
+
   it("prices a model a LAN peer runs like one this server runs", async () => {
     const api = mockApi([{ ...chatModel, id: "m/chat@studio", lan_peer: "studio" }]);
     api.state.prices = book();
@@ -165,6 +185,26 @@ describe("lifetime savings in Monitoring", () => {
     const seen = api.requests.filter((r) => r.path === "/v1/usage").length;
     await new Promise((r) => setTimeout(r, 50));
     expect(api.requests.filter((r) => r.path === "/v1/usage").length).toBe(seen);
+  });
+
+  it("says nothing before the first answer, then dates the tally in the console's language", async () => {
+    setLanguage("zh-Hans");
+    onTestFinished(() => setLanguage("en"));
+    const api = mockApi();
+    api.state.usage = { ...usage([{ model: "local", priced: false, requests: 2, promptTokens: 1, cachedTokens: 0, completionTokens: 1, cost: 0 }]), since: "2000-06-15T12:00:00.000Z" };
+    let answer = () => {};
+    const asked = new Promise<void>((resolve) => (answer = resolve));
+    const fetch = api.fetch;
+    api.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (new URL(String(input), "http://x").pathname === "/v1/usage") await asked;
+      return fetch(input, init);
+    }) as typeof fetch;
+    ui = await mountApp({ hash: "#monitoring", api });
+    flushSync();
+    expect(text(ui.q("#monitor-savings"))).not.toMatch(/unavailable|无法提供/);
+    answer();
+    await vi.waitFor(() => expect(ui!.qa("#monitor-savings-table tbody tr").length).toBe(1));
+    expect(text(ui.q(".savings-headline"))).toContain("2000/6/15");
   });
 
   it("says when the server has no usage to give", async () => {

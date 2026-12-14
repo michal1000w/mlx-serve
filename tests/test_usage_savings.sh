@@ -75,6 +75,7 @@ ASIDE=$(ls "$SCRATCH/.mlx-serve" | grep -c '^usage.json.bad-')
 check "and is moved aside, not deleted" "$ASIDE" "1"
 
 check "another site's page cannot reset" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Origin: https://example.com' "$BASE/v1/usage/reset" -d '')" "403"
+check "a reset addressed by another name is refused" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Host: evil.test:$PORT" "$BASE/v1/usage/reset" -d '')" "403"
 check "this server's own page can" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Origin: $BASE" "$BASE/v1/usage/reset" -d '')" "200"
 R=$(curl -s -X POST "$BASE/v1/usage/reset" -d '')
 check "reset answers the empty body" "$(jq -r '.since, (.models | length)' <<<"$R" | tr '\n' ' ')" "null 0 "

@@ -97,11 +97,17 @@ describe("a chat's savings", () => {
       { id: "org/acme-7b@studio", capabilities: ["chat"], meta: {}, lanPeer: "studio" },
       { id: "org/acme-7b", capabilities: ["chat"], meta: {} },
     ];
-    for (const list of [models, null]) {
-      const s = chatSavings(old, "org/acme-7b@cloud", book, list);
-      expect(s.rows[0]).toMatchObject({ paid: "cloud", entry: null, cost: 0 });
-      expect(s.total).toMatchObject({ requests: 0, prompt: 0, completion: 0, cost: 0 });
-    }
+    const listed = chatSavings(old, "org/acme-7b@cloud", book, models);
+    expect(listed.rows[0]).toMatchObject({ paid: "cloud", entry: null, cost: 0 });
+    expect(listed.total).toMatchObject({ requests: 0, prompt: 0, completion: 0, cost: 0 });
+    // Without the list an @ suffix may be a provider or a LAN peer: unpriced, unnamed, never a saving.
+    const unknown = chatSavings(old, "org/acme-7b@cloud", book, null);
+    expect(unknown.rows[0]).toMatchObject({ unverified: true, entry: null, cost: 0 });
+    expect(unknown.rows[0]!.paid).toBeUndefined();
+    expect(unknown.total.requests).toBe(0);
+    // Rows carry their own key: the same model can be both a guess and a recorded reply.
+    const both = chatSavings([...old, { model: "org/acme-7b@cloud", billing: [{ prompt: 1, cached: 0, completion: 0 }] }], "org/acme-7b@cloud", book, null);
+    expect(new Set(both.rows.map((r) => r.key)).size).toBe(2);
     expect(chatSavings(old, "org/acme-7b@studio", book, models).rows[0]!.entry?.key).toBe("acme-7b");
     expect(chatSavings(old, "org/acme-7b", book, null).rows[0]!.entry?.key).toBe("acme-7b");
   });
