@@ -43,7 +43,7 @@ struct SavingsSectionContent: View {
             Button(role: .destructive) { Task { await reset() } } label: { Text("Reset").font(.app(.body)) }
             Button(role: .cancel) { } label: { Text("Cancel").font(.app(.body)) }
         } message: {
-            Text("This clears lifetime token and cost counters for all models. This cannot be undone.")
+            Text(verbatim: SavingsReport.resetWarning(serverRunning: running))
         }
     }
 
@@ -160,7 +160,8 @@ struct SavingsSectionContent: View {
             do { _ = try await server.api.fetchSavings(port: server.port, reset: true) }
             catch { resetError = L10n.format("Could not reset savings: %@", error.localizedDescription) }
         } else {
-            do { try SavingsReport.resetFile(at: SavingsReport.defaultFile, now: Date()) }
+            // flock waits for a server mid-write: off the main actor.
+            do { try await Task.detached { try SavingsReport.resetFile(at: SavingsReport.defaultFile, now: Date()) }.value }
             catch { resetError = L10n.format("Could not reset savings: %@", error.localizedDescription) }
         }
         await refresh()

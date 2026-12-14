@@ -212,6 +212,14 @@ final class SavingsReportTests: XCTestCase {
                        "Saved tally; the server did not answer")
     }
 
+    func testTheResetWarningMatchesWhatTheResetDoes() {
+        // A running server overwrites its tally; a stopped one's file is renamed aside, so it can be recovered.
+        XCTAssertTrue(SavingsReport.resetWarning(serverRunning: true).contains("cannot be undone"))
+        let stopped = SavingsReport.resetWarning(serverRunning: false)
+        XCTAssertFalse(stopped.contains("cannot be undone"))
+        XCTAssertTrue(stopped.contains("usage.json.reset-"))
+    }
+
     // MARK: - Price source links
 
     func testOnlyWebSourcesAreLinked() {

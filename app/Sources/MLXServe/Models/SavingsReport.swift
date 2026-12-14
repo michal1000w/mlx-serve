@@ -100,6 +100,13 @@ struct SavingsReport: Equatable {
         }
     }
 
+    /// What Reset does: a running server overwrites its tally, a stopped one's file is renamed aside by `resetFile`.
+    static func resetWarning(serverRunning: Bool) -> String {
+        serverRunning
+            ? L10n.text("This clears lifetime token and cost counters for all models. This cannot be undone.")
+            : L10n.text("This clears lifetime token and cost counters for all models. The old tally is kept in ~/.mlx-serve as usage.json.reset-<time>.")
+    }
+
     /// Resets a stopped server's tally: under the server's own exclusive flock on `<file>.lock`, renames the file to
     /// `<file>.reset-<unix seconds>` so it can be recovered. The server starts a fresh tally when it finds none.
     static func resetFile(at url: URL, now: Date) throws {

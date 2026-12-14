@@ -3141,6 +3141,7 @@
 "Reset Savings…" = "重置节省统计…";
 "Reset savings?" = "重置节省统计？";
 "This clears lifetime token and cost counters for all models. This cannot be undone." = "这会清除所有模型的累计 Token 和费用计数。此操作无法撤销。";
+"This clears lifetime token and cost counters for all models. The old tally is kept in ~/.mlx-serve as usage.json.reset-<time>." = "这会清除所有模型的累计 Token 和费用计数。旧的统计会以 usage.json.reset-<时间> 保留在 ~/.mlx-serve 中。";
 "Since %@" = "自 %@ 起";
 "Live from the running server" = "来自正在运行的服务器的实时数据";
 "Server stopped · last saved %@" = "服务器已停止 · 最后保存于 %@";

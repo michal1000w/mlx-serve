@@ -152,8 +152,11 @@ pub const Ledger = struct {
     pub fn reset(self: *Ledger) !void {
         self.write_mutex.lockUncancelable(self.io);
         defer self.write_mutex.unlock(self.io);
-        if (self.path.len > 0 and !self.newer) try self.persist(true);
-        if (self.path.len > 0 and !self.newer) return;
+        if (self.path.len > 0 and !self.newer) {
+            try self.persist(true);
+            // A newer server's file found during the write leaves the counts to clear in memory.
+            if (!self.newer) return;
+        }
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         freeTable(self.gpa, &self.base);

@@ -110,7 +110,7 @@ export class ChatWorkspace {
 
   /** What the active chat would have cost on the official APIs, by model. */
   get savings() {
-    return chatSavings(this.c.active.messages, this.c.active.model, this.prices);
+    return chatSavings(this.c.active.messages, this.c.active.model, this.prices, this.onServer() && this.connection.models.length ? this.connection.models : null);
   }
 
   /** Fetches the selected server's price book once per server. */

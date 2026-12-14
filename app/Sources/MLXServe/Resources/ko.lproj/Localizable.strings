@@ -2557,6 +2557,7 @@
 "Reset Savings…" = "절약 기록 재설정…";
 "Reset savings?" = "절약 기록을 재설정할까요?";
 "This clears lifetime token and cost counters for all models. This cannot be undone." = "모든 모델의 누적 토큰 및 비용 카운터가 지워집니다. 이 작업은 되돌릴 수 없습니다.";
+"This clears lifetime token and cost counters for all models. The old tally is kept in ~/.mlx-serve as usage.json.reset-<time>." = "모든 모델의 누적 토큰 및 비용 카운터가 지워집니다. 이전 집계는 ~/.mlx-serve에 usage.json.reset-<시간>으로 보관됩니다.";
 "Since %@" = "%@부터";
 "Live from the running server" = "실행 중인 서버의 실시간 데이터";
 "Server stopped · last saved %@" = "서버 중지됨 · 마지막 저장 %@";

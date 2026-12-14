@@ -90,6 +90,21 @@ describe("a chat's savings", () => {
     expect(s.total.cost).toBeCloseTo(s.rows[0]!.cost, 12);
     expect(chatSavings([{ billing: [{ prompt: 1, cached: 0, completion: 0 }] }], "acme-7b", null).rows[0]!.entry).toBeNull();
   });
+  it("never prices an old reply with no model in a provider chat, from the model list or, without one, its @ suffix", () => {
+    const old = [{ usage: { prompt_tokens: 100, completion_tokens: 10 } }];
+    const models = [
+      { id: "org/acme-7b@cloud", capabilities: ["chat"], meta: {}, provider: "cloud" },
+      { id: "org/acme-7b@studio", capabilities: ["chat"], meta: {}, lanPeer: "studio" },
+      { id: "org/acme-7b", capabilities: ["chat"], meta: {} },
+    ];
+    for (const list of [models, null]) {
+      const s = chatSavings(old, "org/acme-7b@cloud", book, list);
+      expect(s.rows[0]).toMatchObject({ paid: "cloud", entry: null, cost: 0 });
+      expect(s.total).toMatchObject({ requests: 0, prompt: 0, completion: 0, cost: 0 });
+    }
+    expect(chatSavings(old, "org/acme-7b@studio", book, models).rows[0]!.entry?.key).toBe("acme-7b");
+    expect(chatSavings(old, "org/acme-7b", book, null).rows[0]!.entry?.key).toBe("acme-7b");
+  });
   it("prices a LAN peer's model as a saving and never a paid provider's", () => {
     const s = chatSavings(
       [
@@ -105,6 +120,7 @@ describe("a chat's savings", () => {
     expect(peer.cost).toBeCloseTo(100 / 1e6, 12);
     expect(paid).toMatchObject({ model: "acme-7b@acme-cloud", paid: "acme-cloud", entry: null, cost: 0, requests: 1 });
     expect(s.total.cost).toBeCloseTo(peer.cost, 12);
+    expect([s.total.requests, s.total.prompt]).toEqual([1, 100]);
   });
 });
 

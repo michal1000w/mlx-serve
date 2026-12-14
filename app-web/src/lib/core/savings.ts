@@ -1,4 +1,5 @@
 import { record, type Client } from "./client";
+import type { Model } from "./models";
 
 /** One price tier, per 1M tokens. A null `cachedInput` bills cached tokens at `input`. */
 export type Tier = { promptTokensUpTo: number | null; input: number; cachedInput: number | null; output: number };
@@ -118,21 +119,36 @@ function add(t: Totals, s: TokenSplit, cost: number) {
 }
 
 /**
- * A chat's requests per model (a message without a model ran on the chat's), priced by `book` when there is one. A LAN
- * peer runs on the user's own hardware and is priced like this server; a paid provider's requests are never a saving.
+ * The provider a reply saved without a model was sent to, from its chat's model id: the model list's word for it, else
+ * an `@` suffix no listed LAN peer answers to.
  */
-export function chatSavings(messages: Billed[], chatModel: string, book: PriceBook | null) {
+function paidFallback(id: string, models: Model[] | null) {
+  const listed = models?.find((m) => m.id === id);
+  if (listed) return listed.provider;
+  const at = id.lastIndexOf("@");
+  const suffix = at < 0 ? "" : id.slice(at + 1);
+  return suffix && !models?.some((m) => m.lanPeer === suffix) ? suffix : undefined;
+}
+
+/**
+ * A chat's requests per model (a message without a model ran on the chat's), priced by `book` when there is one. A LAN
+ * peer runs on the user's own hardware and is priced like this server; a paid provider's requests are never a saving
+ * and stay out of the total. `models` is the chat's server's model list, null while unknown.
+ */
+export function chatSavings(messages: Billed[], chatModel: string, book: PriceBook | null, models: Model[] | null = null) {
   const rows = new Map<string, SavingsRow>();
   const total = zero();
+  const chatPaid = paidFallback(chatModel, models);
   for (const m of messages) {
     const model = m.model || chatModel,
-      key = (m.paid ? "paid:" : "") + model;
+      paid = m.model ? m.paid : chatPaid,
+      key = (paid ? "paid:" : "") + model;
     for (const s of messageRequests(m)) {
       let row = rows.get(key);
-      if (!row) rows.set(key, (row = m.paid ? { model, entry: null, paid: m.paid, ...zero() } : { model, entry: book ? lookup(book, model) : null, ...zero() }));
+      if (!row) rows.set(key, (row = paid ? { model, entry: null, paid, ...zero() } : { model, entry: book ? lookup(book, model) : null, ...zero() }));
       const cost = row.entry ? requestCost(row.entry, s) : 0;
       add(row, s, cost);
-      add(total, s, cost);
+      if (!paid) add(total, s, cost);
     }
   }
   return { rows: [...rows.values()].sort((a, b) => b.cost - a.cost || b.requests - a.requests || a.model.localeCompare(b.model)), total };

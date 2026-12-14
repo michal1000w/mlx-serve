@@ -82,6 +82,22 @@ describe("a chat's API cost", () => {
     expect(row).toMatch(/—$/);
   });
 
+  it("never prices a reply saved before costs were tracked in a paid provider's chat", async () => {
+    const api = mockApi([{ ...chatModel, id: "chat-pro@cloud", provider: "cloud", state: "remote" }]);
+    api.state.prices = book();
+    ui = await mountApp({ api });
+    await ask("one");
+    const reply = ui.app.chat.c.active.messages.at(-1)!;
+    delete reply.billing;
+    delete reply.model;
+    delete reply.paid;
+    flushSync();
+    expect(ui.q("#chat-savings-chip")!.hidden).toBe(true);
+    await ui.click("#chat-context");
+    flushSync();
+    expect(text(ui.q("#chat-savings tbody tr"))).toContain("Paid provider, not a saving");
+  });
+
   it("prices a model a LAN peer runs like one this server runs", async () => {
     const api = mockApi([{ ...chatModel, id: "m/chat@studio", lan_peer: "studio" }]);
     api.state.prices = book();

@@ -9,7 +9,7 @@ export type Capability = "chat" |
   "embeddings" |
   (string & {});
 
-export type Model = { id: string; capabilities: Capability[]; contextLength?: number; engine?: string; architecture?: string; loaded?: boolean; state?: string; bytesOnDisk?: number; meta: Record<string, unknown>; /** The paid cloud provider a `<model>@<provider>` row forwards to. */ provider?: string; };
+export type Model = { id: string; capabilities: Capability[]; contextLength?: number; engine?: string; architecture?: string; loaded?: boolean; state?: string; bytesOnDisk?: number; meta: Record<string, unknown>; /** The paid cloud provider a `<model>@<provider>` row forwards to. */ provider?: string; /** The LAN peer a `<model>@<peer>` row runs on. */ lanPeer?: string; };
 
 function parseModels(value: unknown): Model[] {
   const data = record(value).data;
@@ -41,6 +41,7 @@ function parseModels(value: unknown): Model[] {
           typeof r.bytes_on_disk === "number" ? r.bytes_on_disk : undefined,
         state: typeof r.state === "string" ? r.state : undefined,
         provider: typeof r.provider === "string" && r.provider ? r.provider : undefined,
+        lanPeer: typeof r.lan_peer === "string" && r.lan_peer ? r.lan_peer : undefined,
         loaded:
           typeof r.loaded === "boolean"
             ? r.loaded
