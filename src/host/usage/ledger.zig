@@ -133,6 +133,15 @@ pub const Ledger = struct {
 
     /// The `/v1/usage` body: the file's counts plus those not yet written.
     pub fn render(self: *Ledger, gpa: std.mem.Allocator) ![]u8 {
+        return self.renderKept(gpa, struct {
+            pub fn allows(_: @This(), _: []const u8) bool {
+                return true;
+            }
+        }{});
+    }
+
+    /// `render` with only the models `keep.allows(id)`: what a LAN peer is shown of a server sharing some models.
+    pub fn renderKept(self: *Ledger, gpa: std.mem.Allocator, keep: anytype) ![]u8 {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         const a = arena.allocator();
@@ -142,6 +151,11 @@ pub const Ledger = struct {
         const copied = copyInto(a, &merged, &self.base) and copyInto(a, &merged, &self.pending);
         self.mutex.unlock(self.io);
         if (!copied) return error.OutOfMemory;
+        var i: usize = merged.count();
+        while (i > 0) {
+            i -= 1;
+            if (!keep.allows(merged.keys()[i])) merged.swapRemoveAt(i);
+        }
         return renderTable(gpa, self.book, &merged, since.get(), io_util.nowMs(self.io), &self.tally);
     }
 
@@ -974,4 +988,25 @@ test "usage ledger: servers sharing one file name the same tally; another file, 
     try testing.expectEqualStrings(names[0], names[1]);
     try testing.expect(!std.mem.eql(u8, names[0], names[2]));
     try testing.expect(!std.mem.eql(u8, names[2], names[3]));
+}
+
+test "usage ledger: a view for a LAN peer keeps only the rows it is shown, totals included" {
+    var book = try fixtureBook();
+    defer book.deinit();
+    var l = Ledger.init(testing.allocator, testing.io, &book.value, "");
+    defer l.deinit();
+    l.record("acme-7b", 10, 0, 1);
+    l.record("private-model", 20, 0, 2);
+    const OnlyAcme = struct {
+        pub fn allows(_: @This(), id: []const u8) bool {
+            return std.mem.eql(u8, id, "acme-7b");
+        }
+    };
+    const body = try l.renderKept(testing.allocator, OnlyAcme{});
+    defer testing.allocator.free(body);
+    const p = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    defer p.deinit();
+    try testing.expectEqual(@as(usize, 1), p.value.object.get("models").?.array.items.len);
+    try testing.expect(rowOf(p.value, "private-model") == null);
+    try testing.expectEqual(@as(i64, 1), p.value.object.get("totals").?.object.get("requests").?.integer);
 }

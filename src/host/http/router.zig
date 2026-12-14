@@ -214,6 +214,13 @@ pub fn payloadTooLargeMessage(buf: []u8, got: usize, cap: usize) []const u8 {
     }) catch "Request body too large";
 }
 
+const SharedView = struct {
+    lan: *lan_mod.Lan,
+    pub fn allows(v: SharedView, id: []const u8) bool {
+        return v.lan.sharedAllows(id);
+    }
+};
+
 pub const UsageVerdict = enum { other, prices, read, lan, reset, wrong_method, remote_reset, foreign_origin };
 
 /// The usage routes' answer before the ledger is asked. A preflight is left to the OPTIONS handler. A reset must come
@@ -452,8 +459,8 @@ pub fn handleConnection(
         }
         return;
     }
-    // A keyless LAN peer may read this server's own tally (to add up every Mac's), never the LAN sum or a reset; only
-    // this machine may zero it, key or not.
+    // A keyless LAN peer may read this server's own tally of its shared models (to add up every Mac's), never the LAN
+    // sum or a reset; only this machine may zero it, key or not.
     const usage_verdict = usageRouteVerdict(method, path, http_server.peerIsLoopback(stream), findHeaderValue(request[0..header_end_pos], "origin"), findHeaderValue(request[0..header_end_pos], "host") orelse "");
     switch (usage_verdict) {
         .other => {},
@@ -480,7 +487,8 @@ pub fn handleConnection(
                 };
                 log.info("[usage] counters reset\n", .{});
             }
-            const body = try ledger.render(allocator);
+            // A keyless LAN peer sees only the models this server shares, as in its `/v1/models`.
+            const body = if (lanGateApplies(stream)) try ledger.renderKept(allocator, SharedView{ .lan = http_server.g_lan.? }) else try ledger.render(allocator);
             defer allocator.free(body);
             return sendResponseQuiet(stream, "200 OK", "application/json", body);
         },

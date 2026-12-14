@@ -74,11 +74,29 @@ pub const Server = struct {
 /// `{"servers":[…],"combined":<report>,"unavailable":N}`: each server's report as it sent it, and the sum of those
 /// that answered.
 pub fn render(gpa: std.mem.Allocator, book: *const prices.Book, servers: []const Server, now_ms: i64) ![]u8 {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
     var reports: std.ArrayList([]const u8) = .empty;
-    defer reports.deinit(gpa);
     var missing: u32 = 0;
-    for (servers) |s| {
-        if (s.report) |r| try reports.append(gpa, r) else missing += 1;
+    // Servers that share one usage file report the same tally: the first one counts it.
+    const same = try a.alloc(?[]const u8, servers.len);
+    var tallies: std.StringHashMapUnmanaged([]const u8) = .empty;
+    for (servers, same) |s, *dup| {
+        dup.* = null;
+        const r = s.report orelse {
+            missing += 1;
+            continue;
+        };
+        if (try tallyOf(a, r)) |t| {
+            const seen = try tallies.getOrPut(a, t);
+            if (seen.found_existing) {
+                dup.* = seen.value_ptr.*;
+                continue;
+            }
+            seen.value_ptr.* = s.name;
+        }
+        try reports.append(a, r);
     }
     const combined = try ledger.combine(gpa, book, reports.items, now_ms);
     defer gpa.free(combined);
@@ -87,14 +105,23 @@ pub fn render(gpa: std.mem.Allocator, book: *const prices.Book, servers: []const
     defer out.deinit();
     const w = &out.writer;
     try w.writeAll("{\"servers\":[");
-    for (servers, 0..) |s, i| {
+    for (servers, same, 0..) |s, dup, i| {
         if (i > 0) try w.writeByte(',');
-        try w.print("{{\"name\":{f},\"address\":{f},\"self\":{s},\"report\":{s},\"unavailable\":{f}}}", .{
-            std.json.fmt(s.name, .{}), std.json.fmt(s.address, .{}), if (s.self) "true" else "false", s.report orelse "null", std.json.fmt(s.unavailable, .{}),
+        try w.print("{{\"name\":{f},\"address\":{f},\"self\":{s},\"report\":{s},\"unavailable\":{f},\"sameTallyAs\":{f}}}", .{
+            std.json.fmt(s.name, .{}),        std.json.fmt(s.address, .{}), if (s.self) "true" else "false", s.report orelse "null",
+            std.json.fmt(s.unavailable, .{}), std.json.fmt(dup, .{}),
         });
     }
     try w.print("],\"combined\":{s},\"unavailable\":{d}}}", .{ combined, missing });
     return out.toOwnedSlice();
+}
+
+/// A report's `tally`: the usage file it was counted into.
+fn tallyOf(a: std.mem.Allocator, report: []const u8) !?[]const u8 {
+    const v = std.json.parseFromSliceLeaky(std.json.Value, a, report, .{}) catch |err| return if (err == error.OutOfMemory) err else null;
+    if (v != .object) return null;
+    const t = v.object.get("tally") orelse return null;
+    return if (t == .string and t.string.len > 0) t.string else null;
 }
 
 /// The whole answer: `own` (this server's report) first, then every peer discovery knows.
