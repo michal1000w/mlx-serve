@@ -1,0 +1,132 @@
+import { flushSync } from "svelte";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { assertInert, HOSTILE, HOSTILE_LINE } from "./support/inert";
+import { mockApi } from "./support/mock-api";
+import { mountApp } from "./support/mount";
+
+let ui: Awaited<ReturnType<typeof mountApp>> | undefined;
+beforeEach(() => localStorage.clear());
+afterEach(() => {
+  ui?.unmount();
+  ui = undefined;
+});
+const text = (el: Element | null | undefined) => el?.textContent?.replace(/\s+/g, " ").trim() ?? "";
+const done = () => vi.waitFor(() => expect(ui!.app.chat.c.run).toBeUndefined());
+
+// The mock replies report 5 prompt and 10 completion tokens: (5*2000 + 10*1000)/1e6 = $0.02 a request.
+const book = (entry: object = {}) => ({
+  version: 1,
+  checked: "2000-01-02",
+  currency: "USD",
+  unit: "per 1M tokens",
+  models: [{ key: "chat", label: "Chat API", match: ["chat"], provider: "Acme", apiModel: "chat-api", source: "https://acme.test/prices", basis: "official", note: "Cached tokens count as $0.", tiers: [{ promptTokensUpTo: null, input: 2000, cachedInput: 0, output: 1000 }], ...entry }],
+});
+
+async function ask(question: string) {
+  await ui!.type("#chat-input", question);
+  await ui!.click("#chat-send");
+  await done();
+}
+
+describe("a chat's API cost", () => {
+  it("records each request with its model and shows the chat's cost by model, with the price's basis and note", async () => {
+    const api = mockApi();
+    api.state.prices = book();
+    ui = await mountApp({ api });
+    await ask("one");
+    await ask("two");
+    const replies = ui.app.chat.c.active.messages.filter((m) => m.role === "assistant");
+    expect(replies.map((m) => [m.model, m.billing])).toEqual([
+      ["m/chat", [{ prompt: 5, cached: 0, completion: 10 }]],
+      ["m/chat", [{ prompt: 5, cached: 0, completion: 10 }]],
+    ]);
+    await vi.waitFor(() => expect(text(ui!.q("#chat-savings-chip"))).toBe("$0.04"));
+    await ui.click("#chat-savings-chip");
+    flushSync();
+    expect(text(ui.q("#chat-savings-total"))).toContain("$0.04");
+    const row = text(ui.q("#chat-savings tbody tr"));
+    expect(row).toContain("Chat API");
+    expect(row).toContain("Official price");
+    expect(row).toContain("Cached tokens count as $0.");
+    expect(ui.q<HTMLAnchorElement>("#chat-savings a")!.rel).toBe("noopener noreferrer");
+    expect(text(ui.q(".chat-dialog"))).toContain("checked 2000-01-02");
+  });
+
+  it("prices a chat saved before costs were tracked from each reply's usage, on the chat's model", async () => {
+    const api = mockApi();
+    api.state.prices = book({ basis: "nearest" });
+    ui = await mountApp({ api });
+    await ask("one");
+    const reply = ui.app.chat.c.active.messages.at(-1)!;
+    delete reply.billing;
+    delete reply.model;
+    flushSync();
+    await ui.click("#chat-context");
+    flushSync();
+    await vi.waitFor(() => expect(text(ui!.q("#chat-savings tbody tr"))).toContain("$0.02"));
+    expect(text(ui.q("#chat-savings tbody tr"))).toContain("Nearest comparable");
+  });
+
+  it("shows only tokens when the server publishes no price book", async () => {
+    ui = await mountApp({ api: mockApi() });
+    await ask("one");
+    expect(ui.q("#chat-savings-chip")!.hidden).toBe(true);
+    await ui.click("#chat-context");
+    flushSync();
+    expect(text(ui.q("#chat-savings tbody tr"))).toContain("—");
+    expect(text(ui.q(".chat-dialog"))).toContain("publishes no price book");
+  });
+});
+
+describe("lifetime savings in Monitoring", () => {
+  const usage = (rows: object[]) => ({
+    version: 1,
+    since: "2000-01-01T00:00:00.000Z",
+    updated: "2000-01-02T00:00:00.000Z",
+    checked: "2000-01-02",
+    currency: "USD",
+    unit: "per 1M tokens",
+    models: rows,
+    totals: { requests: 5, promptTokens: 30, cachedTokens: 20, completionTokens: 9, cost: 1.5, unpricedRequests: 3 },
+  });
+
+  it("lists each model's tokens and cost, marking a model with no official price", async () => {
+    const api = mockApi();
+    api.state.usage = usage([
+      { model: "org/acme-7b", label: "Acme 7B", priced: true, basis: "nearest", provider: "Acme", apiModel: "acme-api", source: "javascript:alert(1)", note: "Priced at the closest model.", requests: 2, promptTokens: 20, cachedTokens: 20, completionTokens: 4, cost: 1.5 },
+      { model: "org/local-only", label: null, priced: false, requests: 3, promptTokens: 10, cachedTokens: 0, completionTokens: 5, cost: 0 },
+    ]);
+    ui = await mountApp({ hash: "#monitoring", api });
+    await vi.waitFor(() => expect(ui!.qa("#monitor-savings-table tbody tr").length).toBe(2));
+    expect(text(ui.q("#savings-total"))).toBe("$1.50");
+    const [priced, unpriced] = ui.qa("#monitor-savings-table tbody tr").map(text);
+    expect(priced).toContain("Nearest comparable");
+    expect(priced).toContain("Priced at the closest model.");
+    expect(unpriced).toContain("No official API price");
+    expect(unpriced).toMatch(/—$/);
+    // A source that is not http(s) is shown as text, never linked.
+    expect(ui.q("#monitor-savings-table a")).toBeNull();
+    expect(text(ui.q("#monitor-savings"))).toContain("3 requests ran on models with no official API price");
+  });
+
+  it("says when the server has no usage to give", async () => {
+    ui = await mountApp({ hash: "#monitoring", api: mockApi() });
+    await vi.waitFor(() => expect(text(ui!.q("#monitor-savings"))).toContain("unavailable"));
+  });
+
+  it("shows hostile names, notes and sources as text", async () => {
+    const api = mockApi();
+    api.state.usage = usage(HOSTILE.map((h, i) => ({ model: h, label: HOSTILE_LINE, priced: i % 2 === 0, basis: h, provider: h, apiModel: h, source: "https://x.test/" + h, note: h, requests: 1, promptTokens: 1, cachedTokens: 0, completionTokens: 1, cost: 0.1 })));
+    api.state.prices = book({ label: HOSTILE_LINE, provider: HOSTILE[1], apiModel: HOSTILE[2], note: HOSTILE[0], source: HOSTILE[3] });
+    ui = await mountApp({ hash: "#monitoring", api });
+    await vi.waitFor(() => expect(ui!.qa("#monitor-savings-table tbody tr").length).toBe(HOSTILE.length));
+    assertInert(ui.root, "monitoring savings");
+    ui.app.go("chat");
+    flushSync();
+    await ask("one");
+    await ui.click("#chat-context");
+    flushSync();
+    await vi.waitFor(() => expect(text(ui!.q("#chat-savings tbody tr"))).toContain(HOSTILE[0]));
+    assertInert(document.body, "chat savings");
+  });
+});

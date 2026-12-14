@@ -305,6 +305,9 @@ const apiReference = [
       "Metrics as JSON \u2014 drives the Monitor panel (enable with --metrics)",
     ),
   },
+  { method: "GET", path: "/v1/usage", description: N("Lifetime tokens per model and what the official APIs would have charged for them") },
+  { method: "GET", path: "/v1/usage/prices", description: N("The price book those costs come from, per 1M tokens") },
+  { method: "POST", path: "/v1/usage/reset", description: N("Zero the lifetime usage (from this machine only)") },
 ];
 
 export { apiPrefix, pageServer, curlExample, launchAgents, launchCommand, apiReference };

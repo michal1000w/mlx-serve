@@ -8,6 +8,7 @@ import { browserTools } from "./chat-tools";
 import { playSpeech, unlockSpeechAudio, VoiceLoop, voiceAvailable, type Recognition } from "./chat-voice.svelte";
 import { defaultModel, loadNotice, type Connection } from "./connection.svelte";
 import { imageProfile } from "./image-state.svelte";
+import { chatSavings, fetchPrices, type PriceBook } from "../core/savings";
 
 type RecognitionConstructor = new () => Recognition;
 export type ChatDeps = {
@@ -53,6 +54,9 @@ export class ChatWorkspace {
   voice = $state.raw<VoiceLoop | null>(null);
   voiceModel = $state("");
   voiceName = $state("af_heart");
+  /** The selected server's price book; null until it answers (an older server never does). */
+  prices = $state.raw<PriceBook | null>(null);
+  #pricesFor = "";
   #draftTimer: ReturnType<typeof setTimeout> | undefined;
   #lastServer = "";
 
@@ -102,6 +106,25 @@ export class ChatWorkspace {
 
   client() {
     return this.connection.client();
+  }
+
+  /** What the active chat would have cost on the official APIs, by model. */
+  get savings() {
+    return chatSavings(this.c.active.messages, this.c.active.model, this.prices);
+  }
+
+  /** Fetches the selected server's price book once per server. */
+  async loadPrices() {
+    const url = this.connection.active.url;
+    if (this.#pricesFor === url) return;
+    this.#pricesFor = url;
+    this.prices = null;
+    try {
+      const book = await fetchPrices(this.client());
+      if (this.connection.active.url === url) this.prices = book;
+    } catch {
+      if (this.#pricesFor === url) this.#pricesFor = "";
+    }
   }
 
   /** Voice needs a secure context and the browser's own recognizer. */

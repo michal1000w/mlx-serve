@@ -9,8 +9,9 @@ import type { LoopOptions } from "../core/tool-loop";
 import type { Client } from "../core/client";
 import type { ChatMessage } from "../core/chat";
 import type { Model } from "../core/models";
+import { splitOf, type TokenSplit } from "../core/savings";
 export type ChatSettings = { system: string; temperature: number | null; maxTokens: number | null; thinking: boolean; mtp: boolean | null; toolsEnabled?: boolean; };
-export type Message = { id: string; role: 'user' | 'assistant'; text: string; images?: string[]; imagePurpose?: 'edit'; thinking?: string; thinkingSeconds?: number; createdAt: number; status?: string; tokensPerSecond?: number | null; usage?: Record<string, unknown>; error?: string; toolRounds?: ToolRound[]; };
+export type Message = { id: string; role: 'user' | 'assistant'; text: string; images?: string[]; imagePurpose?: 'edit'; thinking?: string; thinkingSeconds?: number; createdAt: number; status?: string; tokensPerSecond?: number | null; usage?: Record<string, unknown>; error?: string; toolRounds?: ToolRound[]; model?: string; billing?: TokenSplit[]; };
 export type Session = { version: 1; id: string; title: string; server: string; model: string; createdAt: number; updatedAt: number; settings: ChatSettings; messages: Message[]; draft: string; };
 function newSession(server: string, model: string = ""): Session {
   return {
@@ -336,7 +337,7 @@ class ChatController {
   async generate(s: Session, model: Model, client: Client) {
     if (client.baseUrl !== s.server) throw new Error(t("Select this chat’s server before sending."));
     const request = requestFor(s, model);
-    s.messages.push({ id: newId(), role: "assistant", text: "", thinking: "", createdAt: Date.now(), status: "streaming" } as Message);
+    s.messages.push({ id: newId(), role: "assistant", text: "", thinking: "", createdAt: Date.now(), status: "streaming", model: model.id } as Message);
     const message = s.messages[s.messages.length - 1]!;
     const run: Run = { session: s, message, abort: new AbortController() };
     this.run = run;
@@ -373,6 +374,9 @@ class ChatController {
         } else if (event.type === "done") {
           message.tokensPerSecond = event.metrics.tokensPerSecond;
           message.usage = event.usage;
+          // Every request of the turn, tool rounds included: `usage` keeps only the last one's.
+          const split = splitOf(event.usage);
+          if (split) message.billing = [...(message.billing ?? []), split];
         }
         if (performance.now() - lastSaved > 1000) {
           lastSaved = performance.now();

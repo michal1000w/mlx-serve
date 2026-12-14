@@ -109,6 +109,16 @@ function cleanSession(value: unknown, id: string, mediaIds?: Map<string, string>
           ? { tokensPerSecond: number(m.tokensPerSecond) }
           : {}),
         ...(m.error !== undefined ? { error: text(m.error) } : {}),
+        ...(typeof m.model === "string" && m.model ? { model: text(m.model, 512) } : {}),
+        ...(Array.isArray(m.billing)
+          ? {
+              billing: m.billing.slice(0, 256).map((b: unknown) => ({
+                prompt: number(object(b).prompt),
+                cached: number(object(b).cached),
+                completion: number(object(b).completion),
+              })),
+            }
+          : {}),
         ...(m.usage
           ? {
               usage: Object.fromEntries(

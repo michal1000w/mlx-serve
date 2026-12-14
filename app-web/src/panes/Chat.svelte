@@ -6,6 +6,7 @@
   import { displayName, t } from "../lib/i18n/i18n";
   import { canThink } from "../lib/state/chat-state.svelte";
   import { launchAgents } from "../lib/core/console";
+  import { usd } from "../lib/core/savings";
   import ContextDialog from "./chat/ContextDialog.svelte";
   import LaunchDialog from "./chat/LaunchDialog.svelte";
   import ModelPalette from "./chat/ModelPalette.svelte";
@@ -21,6 +22,11 @@
   const model = $derived(chat.model);
   const toolsOn = $derived(!!session.settings.toolsEnabled);
   const used = $derived([...session.messages].reverse().find((m) => m.usage)?.usage?.total_tokens);
+  const saved = $derived(chat.prices && session.server === connection.active.url ? chat.savings.total : null);
+  $effect(() => {
+    connection.active.url;
+    void chat.loadPrices();
+  });
   const loaded = $derived(model?.loaded === true && connection.status === "online");
   const wrongServer = $derived(connection.active.url !== session.server);
   const enabled = $derived(busy || chat.voicing || !(chat.attaching || !model || wrongServer || (!session.draft.trim() && !chat.images.length)));
@@ -237,6 +243,9 @@
         </details>
         <button class="context-button" id="chat-context" aria-label={t("Context window")} title={t("Context window")} hidden={!model?.contextLength} onclick={() => (dialog = "context")}
           >{typeof used === "number" && model?.contextLength ? ((used / model.contextLength) * 100).toFixed(1) + "%" : ""}</button
+        >
+        <button class="savings-chip" id="chat-savings-chip" hidden={!saved?.cost} title={t("Estimated API cost of this chat")} aria-label={t("Estimated API cost of this chat: %@", [usd(saved?.cost ?? 0)])} onclick={() => (dialog = "context")}
+          >{saved?.cost ? usd(saved.cost) : ""}</button
         >
         <span class="composer-spacer"></span>
         <button

@@ -2,6 +2,7 @@ import { record, StudioError } from "../core/client";
 import { pageServer } from "../core/console";
 import { MetricsPoller } from "../core/metrics";
 import { fetchMonitorFeed } from "../core/monitor-feed";
+import { fetchUsage, type UsageReport } from "../core/savings";
 import {
   emptyDoc,
   HistoryStorage,
@@ -40,6 +41,8 @@ export class MonitorWorkspace {
   rates = $state.raw<Rates | null>(null);
   liveChart = $state.raw<LiveChartPoint[]>([]);
   models = $state.raw<Record<string, unknown>[] | null>(null);
+  /** Lifetime usage and savings; null while unknown or when the server has none to give. */
+  usage = $state.raw<UsageReport | null>(null);
   /** English keys: the pane translates them as it draws. */
   status = $state<string>(N("Connecting to metrics…"));
   where = $state<string>(N("Checking storage…"));
@@ -51,6 +54,7 @@ export class MonitorWorkspace {
   #live: LiveSample[] = [];
   #poller: MetricsPoller<Feed> | undefined;
   #modelPoller: MetricsPoller<Record<string, unknown>[]> | undefined;
+  #usagePoller: MetricsPoller<UsageReport | null> | undefined;
   #storage: HistoryStorage | undefined;
   #generation = 0;
   #lastSave = 0;
@@ -71,6 +75,7 @@ export class MonitorWorkspace {
     void this.save();
     this.#poller?.stop();
     this.#modelPoller?.stop();
+    this.#usagePoller?.stop();
     const generation = ++this.#generation;
     this.server = { ...next };
     this.doc = emptyDoc();
@@ -79,6 +84,7 @@ export class MonitorWorkspace {
     this.#live = [];
     this.liveChart = [];
     this.models = null;
+    this.usage = null;
     this.#lastSave = 0;
     this.#saving = false;
     this.where = N("Checking storage…");
@@ -102,8 +108,15 @@ export class MonitorWorkspace {
       () => (this.models = null),
       15000,
     );
+    this.#usagePoller = new MetricsPoller(
+      (signal) => fetchUsage(client, signal),
+      (usage) => (this.usage = usage),
+      () => (this.usage = null),
+      10000,
+    );
     this.#poller.setVisible(true);
     this.#modelPoller.setVisible(true);
+    this.#usagePoller.setVisible(true);
   }
 
   async save() {
