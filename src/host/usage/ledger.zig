@@ -225,7 +225,7 @@ pub const Ledger = struct {
                 for (taken.keys(), taken.values()) |k, v| try addTo(self.gpa, &disk, k, v);
                 // Another server's reset can leave the file with no since while these counts carry none either.
                 if (since.len == 0) since = taken_since;
-                if (since.len == 0) {
+                if (since.len == 0 and disk.count() > 0) {
                     var now: [32]u8 = undefined;
                     since = Stamp.of(formatIso8601(&now, io_util.nowMs(self.io)));
                 }
@@ -846,6 +846,14 @@ test "usage ledger: a reset it could not write is still owed: the old tally neve
         try testing.expectEqual(@as(usize, 0), p.value.object.get("models").?.array.items.len);
     }
     l.flush(); // idle: must not read the old tally back in
+    {
+        var zeroed = Ledger.init(testing.allocator, testing.io, &book.value, path);
+        defer zeroed.deinit();
+        const p = try renderParsed(&zeroed);
+        defer p.deinit();
+        try testing.expectEqual(@as(usize, 0), p.value.object.get("models").?.array.items.len);
+        try testing.expect(p.value.object.get("since").? == .null);
+    }
     l.record("acme-7b", 10, 0, 0);
     l.flush();
     var fresh = Ledger.init(testing.allocator, testing.io, &book.value, path);

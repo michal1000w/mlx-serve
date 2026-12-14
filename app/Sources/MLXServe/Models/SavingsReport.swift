@@ -50,6 +50,14 @@ struct SavingsReport: Equatable {
     var isEmpty: Bool { models.isEmpty }
 
     /// nil for anything but a version-1 object; past that, a field that is missing or mistyped reads as nil or 0.
+    /// A live answer without its answer time: the server stamps `updated` on every answer, so it would redraw the form
+    /// on every poll. Only a saved file's `updated` means something ("last saved").
+    static func live(_ report: SavingsReport) -> SavingsReport {
+        var r = report
+        r.updated = nil
+        return r
+    }
+
     static func decode(_ data: Data) -> SavingsReport? {
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               (json["version"] as? NSNumber)?.intValue == supportedVersion else { return nil }

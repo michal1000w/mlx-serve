@@ -214,6 +214,15 @@ final class SavingsReportTests: XCTestCase {
         XCTAssertEqual(SavingsReport.Source(running: true, answered: false), .serverNotAnswering)
     }
 
+    func testALiveAnswerComparesWithoutItsAnswerTime() throws {
+        // The server stamps `updated` on every answer; only the counts may redraw the form.
+        let first = try XCTUnwrap(decode(Self.fixture))
+        let later = try XCTUnwrap(decode(Self.fixture.replacingOccurrences(of: "2026-12-14T10:00:00Z", with: "2026-12-14T10:00:05Z")))
+        XCTAssertNotEqual(first, later)
+        XCTAssertEqual(SavingsReport.live(first), SavingsReport.live(later))
+        XCTAssertNil(SavingsReport.live(first).updated)
+    }
+
     func testTheStatusLineNamesTheSource() {
         let saved = Date(timeIntervalSince1970: 1_800_000_000)
         let at = SavingsFormat.dateTime(saved)

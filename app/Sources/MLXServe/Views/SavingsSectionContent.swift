@@ -144,7 +144,7 @@ struct SavingsSectionContent: View {
     private func refresh() async {
         var next = SavingsReport.Reading.missing, answered = false
         if running, let fetched = try? await server.api.fetchSavings(port: server.port) {
-            next = .report(fetched)
+            next = .report(SavingsReport.live(fetched))
             answered = true
         } else {
             next = SavingsReport.read()
