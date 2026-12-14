@@ -5,13 +5,19 @@
   import { language } from "../lib/i18n/language.svelte";
 
   // Each model's tokens and what its official API would have charged. The row keeps to the name and the price's basis
-  // so the price column fits a dialog; the source and note of each price used are listed under the table.
+  // so the price column fits a dialog.
   let { id, label, rows, total, priced = true, currency = "USD" }: { id: string; label: string; rows: SavingsRow[]; total: Totals; priced?: boolean; currency?: string } = $props();
   const money = (x: number) => usd(x, currency, language.current);
   const name = (r: SavingsRow) => r.entry?.label || (r.model.split("/").at(-1) ?? r.model);
   // Short forms past five digits; the exact count is the cell's title.
   const count = (n: number) => (n < 1e5 ? fmt(n) : new Intl.NumberFormat(language.current, { notation: "compact", maximumFractionDigits: 1 }).format(n));
-  const used = $derived([...new Map(rows.flatMap((r) => (r.entry && !r.paid ? [[`${r.entry.label}|${r.entry.provider}|${r.entry.apiModel}`, r.entry] as const] : []))).values()]);
+  // The price's API, rates, note and source, one hover away so the row stays short.
+  const detail = (r: SavingsRow) => {
+    const e = r.entry;
+    if (!e || r.paid) return r.model;
+    const rates = e.tiers.map((x) => [x.input, x.cachedInput ?? x.input, x.output].map(money).join(" / ")).join("; ");
+    return [r.model, [e.provider, e.apiModel].filter(Boolean).join(" · "), `${rates} ${t("per 1M tokens (input / cached / output)")}`, e.note, safeSource(e.source)].filter(Boolean).join("\n");
+  };
 </script>
 
 {#snippet basis(e: PriceEntry)}
@@ -38,7 +44,7 @@
       {#each rows as r (r.key)}
         <tr>
           <th scope="row">
-            <span class="savings-model" title={r.model}>{name(r)}</span>
+            <span class="savings-model" title={detail(r)}>{name(r)}</span>
             {#if r.paid}
               <span class="savings-badge unpriced" title={r.paid}>{t("Paid provider, not a saving")}</span>
             {:else if r.unverified}
@@ -71,19 +77,3 @@
     {/if}
   </table>
 </div>
-{#if used.length}
-  <ul id="{id}-prices" class="savings-prices" aria-label={t("Prices used")}>
-    {#each used as e (`${e.label}|${e.provider}|${e.apiModel}`)}
-      <li>
-        <strong>{e.label}</strong>
-        {@render basis(e)}
-        {#if safeSource(e.source)}
-          <a href={safeSource(e.source)} target="_blank" rel="noopener noreferrer">{[e.provider, e.apiModel].filter(Boolean).join(" · ")}</a>
-        {:else}
-          {[e.provider, e.apiModel].filter(Boolean).join(" · ")}
-        {/if}
-        {#if e.note}<span class="savings-note">{e.note}</span>{/if}
-      </li>
-    {/each}
-  </ul>
-{/if}

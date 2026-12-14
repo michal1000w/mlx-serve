@@ -26,6 +26,13 @@ struct SavingsReport: Equatable {
         var apiModel: String?
         var source: URL?
         var note: String?
+
+        /// The model id, then the price's API, note and source: the row name's tooltip.
+        var priceDetail: String {
+            guard priced else { return model }
+            let api = [provider, apiModel].compactMap { $0 }.joined(separator: " · ")
+            return [model, api, note ?? "", source?.absoluteString ?? ""].filter { !$0.isEmpty }.joined(separator: "\n")
+        }
         /// `promptTokens` excludes `cachedTokens`; `completionTokens` includes reasoning.
         var requests: Int64 = 0
         var promptTokens: Int64 = 0

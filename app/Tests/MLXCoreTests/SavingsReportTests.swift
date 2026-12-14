@@ -214,6 +214,14 @@ final class SavingsReportTests: XCTestCase {
         XCTAssertEqual(SavingsReport.Source(running: true, answered: false), .serverNotAnswering)
     }
 
+    func testTheRowTooltipCarriesThePricesAPINoteAndSource() throws {
+        let r = try XCTUnwrap(decode(Self.fixture)).models[0]
+        XCTAssertTrue(r.priced)
+        for part in [r.model, r.apiModel, r.note, r.source?.absoluteString].compactMap({ $0 }) {
+            XCTAssertTrue(r.priceDetail.contains(part), part)
+        }
+    }
+
     func testACountOfOneIsOneNotABoolean() throws {
         // JSONSerialization hands 1 and 0 back as NSNumbers that also cast to Bool; only true/false are refused.
         let one = try XCTUnwrap(decode(Self.fixture.replacingOccurrences(of: "\"requests\": 12", with: "\"requests\": 1")))

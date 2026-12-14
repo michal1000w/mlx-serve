@@ -1384,7 +1384,7 @@ const ZH: Record<string, string> = {
   "Estimated API cost of this chat as it stands": "此对话目前的预估 API 费用",
   "1 request ran on a model with no official API price and counts as $0.": "1 个请求运行在无官方 API 价格的模型上，按 $0 计。",
   "Paid provider, not a saving": "付费服务商，不计为节省",
-  "Prices used": "所用价格",
+  "per 1M tokens (input / cached / output)": "每 1M tokens（输入 / 缓存 / 输出）",
   "Model source unknown, not counted": "模型来源未知，不计入",
   "This server publishes no price book, so only tokens are shown.": "此服务器未提供价目表，因此只显示令牌数。",
   "No completed requests in this chat yet.": "此对话尚无已完成的请求。",

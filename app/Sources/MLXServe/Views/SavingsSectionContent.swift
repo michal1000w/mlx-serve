@@ -40,7 +40,6 @@ struct SavingsSectionContent: View {
                 }
                 if let report {
                     SavingsModelTable(report: report)
-                    SavingsPricesUsed(report: report)
                     footnote(report)
                 } else {
                     empty
@@ -182,7 +181,7 @@ struct SavingsSectionContent: View {
 }
 
 /// One row per model plus a total. A row keeps to the name and its price's basis so the cost column keeps its place;
-/// each price's source and note are listed under the table (`SavingsPricesUsed`).
+/// its price's API, note and source are the name's tooltip.
 struct SavingsModelTable: View {
     let report: SavingsReport
 
@@ -228,7 +227,7 @@ struct SavingsModelTable: View {
                 Text(verbatim: r.displayName)
                     .font(.app(.rowTitle))
                     .lineLimit(1)
-                    .help(r.model)
+                    .help(r.priceDetail)
                 priceLine(r)
             }
             .frame(minWidth: 150, maxWidth: .infinity, alignment: .leading)
@@ -261,43 +260,5 @@ struct SavingsModelTable: View {
     /// Compact in the cell, exact on hover.
     private func count(_ n: Int64) -> some View {
         Text(verbatim: UsageFormat.compact(n)).fixedSize().help(ThroughputSnapshot.formatTokens(n))
-    }
-}
-
-/// The prices the table used: each entry's provider and model (linked to its source) and the price book's note.
-struct SavingsPricesUsed: View {
-    let report: SavingsReport
-
-    private var entries: [SavingsReport.Row] {
-        var seen = Set<String>()
-        return report.models.filter { $0.priced && seen.insert([$0.displayName, $0.provider ?? "", $0.apiModel ?? ""].joined(separator: "|")).inserted }
-    }
-
-    var body: some View {
-        if !entries.isEmpty {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Prices used").font(.app(.annotation, weight: .semibold)).foregroundStyle(.secondary)
-                ForEach(entries) { r in
-                    VStack(alignment: .leading, spacing: 1) {
-                        HStack(spacing: 4) {
-                            Text(verbatim: r.displayName).foregroundStyle(.primary)
-                            Text(r.isNearest ? "Nearest comparable" : "Official price")
-                                .foregroundStyle(r.isNearest ? Color.orange : Color.secondary)
-                            let name = [r.provider, r.apiModel].compactMap { $0 }.joined(separator: " · ")
-                            if let source = r.source {
-                                Link(destination: source) { Text(verbatim: name) }.help(source.absoluteString)
-                            } else {
-                                Text(verbatim: name).foregroundStyle(.tertiary)
-                            }
-                        }
-                        .lineLimit(1)
-                        if let note = r.note, !note.isEmpty {
-                            Text(verbatim: note).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                }
-            }
-            .font(.app(.annotation))
-        }
     }
 }

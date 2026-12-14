@@ -53,10 +53,12 @@ describe("a chat's API cost", () => {
     expect(ui.q("#chat-savings tbody tr a")).toBeNull();
     expect(ui.qa("#chat-savings tbody tr td.savings-cost").map(text)).toEqual(["$0.04"]);
     expect(ui.q("#chat-savings table")!.className).toContain("savings-grid");
-    const used = text(ui.q("#chat-savings-prices"));
-    expect(used).toContain("Chat API");
-    expect(used).toContain("Cached tokens count as $0.");
-    expect(ui.q<HTMLAnchorElement>("#chat-savings-prices a")!.rel).toBe("noopener noreferrer");
+    // No list under the table: the API, rates, note and source are the model cell's tooltip.
+    expect(ui.q("#chat-savings-prices, .savings-prices")).toBeNull();
+    const tip = ui.q("#chat-savings tbody tr .savings-model")!.getAttribute("title")!;
+    expect(tip).toContain("Acme · chat-api");
+    expect(tip).toContain("Cached tokens count as $0.");
+    expect(tip).toContain("per 1M tokens");
     expect(text(ui.q(".chat-dialog"))).toContain("checked 2000-01-02");
   });
 
@@ -171,14 +173,15 @@ describe("lifetime savings in Monitoring", () => {
     const [priced, unpriced] = ui.qa("#monitor-savings-table tbody tr").map(text);
     expect(priced).toContain("Nearest comparable");
     expect(priced).not.toContain("Priced at the closest model.");
-    expect(text(ui.q("#monitor-savings-table-prices"))).toContain("Priced at the closest model.");
+    expect(ui.q("#monitor-savings-table-prices")).toBeNull();
+    expect(ui.qa("#monitor-savings-table tbody .savings-model").map((e) => e.getAttribute("title")).join("\n")).toContain("Priced at the closest model.");
     // Exact counts stay one hover away when a column shows them compactly.
     expect(ui.qa("#monitor-savings-table tbody tr td.num")[1]!.getAttribute("title")).toBe("20");
     expect(unpriced).toContain("No official API price");
     expect(unpriced).toMatch(/—$/);
     // A source that is not http(s) is shown as text, never linked.
     expect(ui.q("#monitor-savings-table a")).toBeNull();
-    expect(ui.q("#monitor-savings-table-prices a")).toBeNull();
+    expect(ui.qa("#monitor-savings-table .savings-model").some((e) => e.getAttribute("title")!.includes("javascript:"))).toBe(false);
     expect(text(ui.q("#monitor-savings"))).toContain("3 requests ran on models with no official API price");
   });
 
