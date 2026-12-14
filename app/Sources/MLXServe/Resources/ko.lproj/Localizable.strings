@@ -2576,3 +2576,6 @@
 "Official price" = "공식 가격";
 "Nearest comparable" = "가장 가까운 비교 모델";
 "No official API price" = "공식 API 가격 없음";
+"All Macs on this network" = "이 네트워크의 모든 Mac";
+"Same tally as %@" = "%@과(와) 같은 집계";
+"Unavailable: %@" = "사용할 수 없음: %@";

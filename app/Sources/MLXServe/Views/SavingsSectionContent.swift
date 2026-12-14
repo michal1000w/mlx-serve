@@ -10,6 +10,7 @@ struct SavingsSectionContent: View {
     @State private var windowVisible = true
     @State private var confirmReset = false
     @State private var resetError: String?
+    @State private var lan: LanSavings?
 
     private struct PollKey: Equatable {
         let running: Bool
@@ -35,6 +36,7 @@ struct SavingsSectionContent: View {
                 }
                 if let report {
                     SavingsModelTable(report: report)
+                    if let lan, lan.hasPeers { allMacs(lan) }
                     footnote(report)
                 } else {
                     empty
@@ -88,6 +90,28 @@ struct SavingsSectionContent: View {
         if let since = report.since { parts.append(L10n.format("Since %@", SavingsFormat.date(since))) }
         if let line = SavingsReport.statusLine(source, updated: report.updated) { parts.append(line) }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    /// Every Mac sharing on this network: their sum, then what each saved or why it is not in the sum.
+    private func allMacs(_ lan: LanSavings) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("All Macs on this network").font(.app(.rowTitle))
+                Spacer()
+                Text(verbatim: SavingsFormat.money(lan.combined.totals.cost, currency: lan.combined.currency))
+                    .font(.app(.value, weight: .semibold)).monospacedDigit()
+            }
+            ForEach(lan.macs) { mac in
+                HStack {
+                    Text(verbatim: mac.name).lineLimit(1).truncationMode(.middle)
+                    if mac.isSelf { Text("This Mac").foregroundStyle(.secondary) }
+                    Spacer()
+                    Text(verbatim: mac.status(currency: lan.combined.currency))
+                        .foregroundStyle(mac.cost == nil ? .secondary : .primary).monospacedDigit().lineLimit(1)
+                }
+                .font(.app(.annotation))
+            }
+        }
     }
 
     private var empty: some View {
@@ -149,6 +173,9 @@ struct SavingsSectionContent: View {
         } else {
             next = SavingsReport.read()
         }
+        // Only while the section shows (this poll runs only then); the server asks every peer, so it is its own call.
+        let nextLan = running && answered ? try? await server.api.fetchLanSavings(port: server.port) : nil
+        if nextLan != lan { lan = nextLan }
         let nextSource = SavingsReport.Source(running: running, answered: answered)
         // Store only what moved: an equal assignment still redraws the form. A changed tally retires a reset error.
         if next != reading {

@@ -233,3 +233,45 @@ enum SavingsFormat {
     static func date(_ d: Date) -> String { d.formatted(date: .abbreviated, time: .omitted) }
     static func dateTime(_ d: Date) -> String { d.formatted(date: .abbreviated, time: .shortened) }
 }
+
+/// The server's `GET /v1/usage/lan`: every Mac's savings on this network, summed, and a line per Mac.
+struct LanSavings: Equatable {
+    var combined: SavingsReport
+    var macs: [Mac] = []
+
+    struct Mac: Equatable, Identifiable {
+        var name: String
+        var isSelf = false
+        /// What it saved; nil when it did not answer or repeats another's tally.
+        var cost: Double?
+        var unavailable: String?
+        var sameTallyAs: String?
+
+        var id: String { name }
+
+        func status(currency: String, locale: Locale = .current) -> String {
+            if let same = sameTallyAs { return L10n.format("Same tally as %@", same) }
+            if let cost { return SavingsFormat.money(cost, currency: currency, locale: locale) }
+            return L10n.format("Unavailable: %@", unavailable ?? "")
+        }
+    }
+
+    /// True when another Mac answered or was found: alone, the section says nothing the table does not.
+    var hasPeers: Bool { macs.contains { !$0.isSelf } }
+
+    static func decode(_ data: Data) -> LanSavings? {
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let servers = json["servers"] as? [[String: Any]],
+              let combinedJSON = json["combined"], JSONSerialization.isValidJSONObject(combinedJSON),
+              let combinedData = try? JSONSerialization.data(withJSONObject: combinedJSON),
+              let combined = SavingsReport.decode(combinedData) else { return nil }
+        let macs = servers.map { s -> Mac in
+            let report = (s["report"]).flatMap { r in
+                JSONSerialization.isValidJSONObject(r) ? (try? JSONSerialization.data(withJSONObject: r)).flatMap(SavingsReport.decode) : nil
+            }
+            return Mac(name: s["name"] as? String ?? "", isSelf: s["self"] as? Bool ?? false, cost: report?.totals.cost,
+                       unavailable: s["unavailable"] as? String, sameTallyAs: s["sameTallyAs"] as? String)
+        }
+        return LanSavings(combined: combined, macs: macs)
+    }
+}

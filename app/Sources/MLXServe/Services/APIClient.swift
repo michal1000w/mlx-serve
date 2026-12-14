@@ -532,6 +532,15 @@ class APIClient {
         return SavingsReport.decode(data)
     }
 
+    /// Every Mac's savings on this network (`GET /v1/usage/lan`); the server asks its peers, so this can take seconds.
+    func fetchLanSavings(port: UInt16) async throws -> LanSavings? {
+        let (data, response) = try await pollSession.data(for: APIClient.request(serverURL(port: port, path: "/v1/usage/lan")))
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            throw APIError.badStatus(code: (response as? HTTPURLResponse)?.statusCode ?? 0, detail: APIError.errorDetail(fromBody: data))
+        }
+        return LanSavings.decode(data)
+    }
+
     // MARK: - Benchmarking
 
     /// The server's own measurement of one completion.
