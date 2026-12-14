@@ -94,10 +94,13 @@ pub const Ledger = struct {
     failing: bool = false,
     /// A reset this server answered but could not write: the next write starts from an empty file.
     reset_owed: bool = false,
+    /// Names the file on this machine, so a LAN sum counts two servers sharing it once.
+    tally: [16]u8 = undefined,
 
     /// Reads the file; an unreadable one is moved aside and counting starts fresh.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, book: *const prices.Book, path: []const u8) Ledger {
         var self: Ledger = .{ .gpa = gpa, .io = io, .book = book, .path = path };
+        _ = std.fmt.bufPrint(&self.tally, "{x:0>16}", .{tallyId(io, path)}) catch unreachable;
         if (path.len > 0) {
             // Seen only once read, so a read that failed is tried again.
             const sig = sigOf(io, path);
@@ -139,7 +142,7 @@ pub const Ledger = struct {
         const copied = copyInto(a, &merged, &self.base) and copyInto(a, &merged, &self.pending);
         self.mutex.unlock(self.io);
         if (!copied) return error.OutOfMemory;
-        return renderTable(gpa, self.book, &merged, since.get(), io_util.nowMs(self.io));
+        return renderTable(gpa, self.book, &merged, since.get(), io_util.nowMs(self.io), &self.tally);
     }
 
     /// Writes what was counted since the last write, or with nothing to write re-reads a file another server
@@ -230,7 +233,7 @@ pub const Ledger = struct {
                     since = Stamp.of(formatIso8601(&now, io_util.nowMs(self.io)));
                 }
             }
-            const body = try renderTable(self.gpa, self.book, &disk, since.get(), io_util.nowMs(self.io));
+            const body = try renderTable(self.gpa, self.book, &disk, since.get(), io_util.nowMs(self.io), null);
             defer self.gpa.free(body);
             try writeAtomic(self.io, self.gpa, self.path, body);
             self.seen = sigOf(self.io, self.path);
@@ -446,8 +449,60 @@ const Totals = struct {
     unpricedRequests: u64 = 0,
 };
 
+extern "c" fn gethostuuid(id: *[16]u8, wait: *const std.c.timespec) c_int;
+
+/// This machine and `path`; a ledger with no file is its own.
+fn tallyId(io: std.Io, path: []const u8) u64 {
+    var h = std.hash.Wyhash.init(0);
+    if (path.len == 0) {
+        var r: [8]u8 = undefined;
+        io.random(&r);
+        h.update(&r);
+    }
+    var host: [16]u8 = @splat(0);
+    if (comptime @import("builtin").os.tag == .macos) {
+        _ = gethostuuid(&host, &.{ .sec = 1, .nsec = 0 });
+    } else if (comptime @import("builtin").os.tag != .windows) {
+        var buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
+        h.update(std.posix.gethostname(&buf) catch "");
+    }
+    h.update(&host);
+    h.update(path);
+    return h.final();
+}
+
+/// True when `bytes` is a usage report this server can read (a `/v1/usage` body or the file).
+pub fn validReport(gpa: std.mem.Allocator, bytes: []const u8) bool {
+    var t: Table = .empty;
+    defer freeTable(gpa, &t);
+    _ = parseInto(gpa, bytes, &t) catch return false;
+    return true;
+}
+
+/// One report summing `reports`, a row per price-book entry (a model with none keeps its own id), costs as each
+/// server counted them. A report that does not read is left out; callers check `validReport` first.
+pub fn combine(gpa: std.mem.Allocator, book: *const prices.Book, reports: []const []const u8, now_ms: i64) ![]u8 {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var sum: Table = .empty;
+    // The first model id seen for each price key names its row.
+    var names: std.StringHashMapUnmanaged([]const u8) = .empty;
+    for (reports) |bytes| {
+        var t: Table = .empty;
+        _ = parseInto(a, bytes, &t) catch continue;
+        for (t.keys(), t.values()) |model, c| {
+            const key = if (book.lookup(model)) |e| e.key else model;
+            const name = try names.getOrPut(a, key);
+            if (!name.found_existing) name.value_ptr.* = model;
+            try addTo(a, &sum, name.value_ptr.*, c);
+        }
+    }
+    return renderTable(gpa, book, &sum, null, now_ms, null);
+}
+
 /// Rows by cost, then requests, then id. Labels come from the book as it is now; costs from when each request ran.
-fn renderTable(gpa: std.mem.Allocator, book: *const prices.Book, t: *const Table, since: ?[]const u8, now_ms: i64) ![]u8 {
+fn renderTable(gpa: std.mem.Allocator, book: *const prices.Book, t: *const Table, since: ?[]const u8, now_ms: i64, tally: ?[]const u8) ![]u8 {
     const rows = try gpa.alloc(Row, t.count());
     defer gpa.free(rows);
     var totals: Totals = .{};
@@ -485,6 +540,7 @@ fn renderTable(gpa: std.mem.Allocator, book: *const prices.Book, t: *const Table
     var updated: [32]u8 = undefined;
     return std.json.Stringify.valueAlloc(gpa, .{
         .version = @as(u32, 1),
+        .tally = tally,
         .since = since,
         .updated = formatIso8601(&updated, now_ms),
         .currency = book.currency,
@@ -861,4 +917,61 @@ test "usage ledger: a reset it could not write is still owed: the old tally neve
     const p = try renderParsed(&fresh);
     defer p.deinit();
     try testing.expectEqual(@as(i64, 1), rowOf(p.value, "acme-7b").?.get("requests").?.integer);
+}
+
+test "usage ledger: reports from several servers sum per price, a model with no price by its own id" {
+    var book = try fixtureBook();
+    defer book.deinit();
+    const a =
+        \\{"version":1,"since":null,"models":[{"model":"org/acme-7b-4bit","requests":2,"promptTokens":10,"cachedTokens":5,"completionTokens":3,"cost":0.5},
+        \\ {"model":"local-only","requests":1,"promptTokens":1,"cachedTokens":0,"completionTokens":1,"cost":0}]}
+    ;
+    const b =
+        \\{"version":1,"since":"2026-01-01T00:00:00Z","updated":"x","models":[{"model":"acme-7b","label":"old label","requests":3,"promptTokens":1,"cachedTokens":0,"completionTokens":7,"cost":0.25},
+        \\ {"model":"Local-Only","requests":4,"promptTokens":0,"cachedTokens":0,"completionTokens":0,"cost":0}]}
+    ;
+    try testing.expect(validReport(testing.allocator, a));
+    try testing.expect(!validReport(testing.allocator, "{\"version\":1,\"models\":[{\"model\":\"x\",\"requests\":-1}]}"));
+    try testing.expect(!validReport(testing.allocator, "<html>"));
+    const body = try combine(testing.allocator, &book.value, &.{ a, b }, 0);
+    defer testing.allocator.free(body);
+    const p = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    defer p.deinit();
+    const rows = p.value.object.get("models").?.array.items;
+    try testing.expectEqual(@as(usize, 3), rows.len);
+    const acme = rows[0].object;
+    try testing.expectEqualStrings("Acme 7B", acme.get("label").?.string);
+    try testing.expectEqual(@as(i64, 5), acme.get("requests").?.integer);
+    try testing.expectEqual(@as(i64, 10), acme.get("completionTokens").?.integer);
+    try testing.expectApproxEqAbs(@as(f64, 0.75), acme.get("cost").?.float, 1e-12);
+    const totals = p.value.object.get("totals").?.object;
+    try testing.expectEqual(@as(i64, 10), totals.get("requests").?.integer);
+    try testing.expectEqual(@as(i64, 5), totals.get("unpricedRequests").?.integer);
+}
+
+test "usage ledger: servers sharing one file name the same tally; another file, or none, names its own" {
+    var book = try fixtureBook();
+    defer book.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmpPath(&tmp, &pbuf);
+    var a = Ledger.init(testing.allocator, testing.io, &book.value, path);
+    defer a.deinit();
+    var b = Ledger.init(testing.allocator, testing.io, &book.value, path);
+    defer b.deinit();
+    var m1 = Ledger.init(testing.allocator, testing.io, &book.value, "");
+    defer m1.deinit();
+    var m2 = Ledger.init(testing.allocator, testing.io, &book.value, "");
+    defer m2.deinit();
+    var names: [4][]const u8 = undefined;
+    var parsed: [4]std.json.Parsed(std.json.Value) = undefined;
+    for ([_]*Ledger{ &a, &b, &m1, &m2 }, 0..) |l, i| {
+        parsed[i] = try renderParsed(l);
+        names[i] = parsed[i].value.object.get("tally").?.string;
+    }
+    defer for (parsed) |p| p.deinit();
+    try testing.expectEqualStrings(names[0], names[1]);
+    try testing.expect(!std.mem.eql(u8, names[0], names[2]));
+    try testing.expect(!std.mem.eql(u8, names[2], names[3]));
 }

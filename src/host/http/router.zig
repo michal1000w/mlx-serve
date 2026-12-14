@@ -9,6 +9,7 @@ const media_mod = @import("../media_jobs/gen.zig");
 const instr = @import("../metrics/metrics.zig");
 const usage_prices = @import("../usage/prices.zig");
 const usage_global = @import("../usage/global.zig");
+const usage_lan = @import("../usage/lan.zig");
 const lan_mod = @import("../lan/lan.zig");
 const multipart = @import("multipart.zig");
 const ws_mod = @import("ws.zig");
@@ -149,6 +150,7 @@ const ROUTE_PATHS = [_][]const u8{
     "/v1/responses/compact",
     "/v1/unload-model",
     "/v1/usage",
+    "/v1/usage/lan",
     "/v1/usage/prices",
     "/v1/usage/reset",
     "/v1/video/generations",
@@ -212,7 +214,7 @@ pub fn payloadTooLargeMessage(buf: []u8, got: usize, cap: usize) []const u8 {
     }) catch "Request body too large";
 }
 
-pub const UsageVerdict = enum { other, prices, read, reset, wrong_method, remote_reset, foreign_origin };
+pub const UsageVerdict = enum { other, prices, read, lan, reset, wrong_method, remote_reset, foreign_origin };
 
 /// The usage routes' answer before the ledger is asked. A preflight is left to the OPTIONS handler. A reset must come
 /// from this machine, addressed by a loopback name (a rebound name could match its own Host), and from a browser only
@@ -220,10 +222,12 @@ pub const UsageVerdict = enum { other, prices, read, reset, wrong_method, remote
 pub fn usageRouteVerdict(method: []const u8, path: []const u8, loopback: bool, origin: ?[]const u8, host: []const u8) UsageVerdict {
     const reset = isRoute(path, "/v1/usage/reset");
     const prices = isRoute(path, "/v1/usage/prices");
-    if (!reset and !prices and !isRoute(path, "/v1/usage")) return .other;
+    const lan = isRoute(path, "/v1/usage/lan");
+    if (!reset and !prices and !lan and !isRoute(path, "/v1/usage")) return .other;
     if (std.mem.eql(u8, method, "OPTIONS")) return .other;
     if (!std.mem.eql(u8, method, if (reset) "POST" else "GET")) return .wrong_method;
     if (prices) return .prices;
+    if (lan) return .lan;
     if (!reset) return .read;
     if (!loopback) return .remote_reset;
     if (!loopbackHost(host)) return .foreign_origin;
@@ -448,8 +452,8 @@ pub fn handleConnection(
         }
         return;
     }
-    // Lifetime usage is the host's own business: a keyless LAN peer never reaches it (`lan.routeClass` denies it) and
-    // only this machine may zero it, key or not.
+    // A keyless LAN peer may read this server's own tally (to add up every Mac's), never the LAN sum or a reset; only
+    // this machine may zero it, key or not.
     const usage_verdict = usageRouteVerdict(method, path, http_server.peerIsLoopback(stream), findHeaderValue(request[0..header_end_pos], "origin"), findHeaderValue(request[0..header_end_pos], "host") orelse "");
     switch (usage_verdict) {
         .other => {},
@@ -457,6 +461,16 @@ pub fn handleConnection(
         .wrong_method => return sendErrorResponse(allocator, stream, "405 Method Not Allowed", "invalid_request_error", if (isRoute(path, "/v1/usage/reset")) "use POST" else "use GET", 405),
         .remote_reset => return sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", "usage can only be reset from this machine", 403),
         .foreign_origin => return sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", "usage can only be reset at localhost, and from a browser only on this server's own pages", 403),
+        .lan => {
+            const ledger = usage_global.ledger orelse return sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", "usage is not ready", 503);
+            const own = try ledger.render(allocator);
+            defer allocator.free(own);
+            var host_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
+            const name = if (http_server.g_lan) |l| l.name else std.posix.gethostname(&host_buf) catch "this Mac";
+            const body = try usage_lan.gather(allocator, ledger.book, own, name, http_server.g_lan, @import("../../sdk/util/io_util.zig").nowMs(stream.io));
+            defer allocator.free(body);
+            return sendResponseQuiet(stream, "200 OK", "application/json", body);
+        },
         .read, .reset => {
             const ledger = usage_global.ledger orelse return sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", "usage is not ready", 503);
             if (usage_verdict == .reset) {
@@ -1003,6 +1017,8 @@ test "usage routes: reads for anyone the gates let in, a reset only from this ma
     const host = "127.0.0.1:11234";
     try testing.expectEqual(V.read, usageRouteVerdict("GET", "/v1/usage", false, null, host));
     try testing.expectEqual(V.prices, usageRouteVerdict("GET", "/v1/usage/prices", false, "https://evil.test", host));
+    try testing.expectEqual(V.lan, usageRouteVerdict("GET", "/v1/usage/lan", true, null, host));
+    try testing.expectEqual(V.wrong_method, usageRouteVerdict("POST", "/v1/usage/lan", true, null, host));
     try testing.expectEqual(V.wrong_method, usageRouteVerdict("POST", "/v1/usage", true, null, host));
     try testing.expectEqual(V.wrong_method, usageRouteVerdict("GET", "/v1/usage/reset", true, null, host));
     try testing.expectEqual(V.wrong_method, usageRouteVerdict("DELETE", "/v1/usage/prices", true, null, host));

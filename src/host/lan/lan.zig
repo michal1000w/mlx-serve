@@ -54,7 +54,8 @@ pub fn routeClass(method: []const u8, path: []const u8) RouteClass {
     const eql = std.mem.eql;
     if (eql(u8, method, "OPTIONS")) return .open; // CORS preflight
     if (eql(u8, method, "GET")) {
-        for ([_][]const u8{ "/health", "/v1/models", "/api/version", "/launch" }) |p|
+        // `/v1/usage` is this server's own tally, read by a peer adding up every Mac's savings; a reset stays local.
+        for ([_][]const u8{ "/health", "/v1/models", "/api/version", "/launch", "/v1/usage" }) |p|
             if (eql(u8, path, p)) return .open;
         if (eql(u8, path, "/props")) return .public_status;
         return .denied;
@@ -293,6 +294,13 @@ extern "c" fn DNSServiceRefDeallocate(ref: DNSServiceRef) void;
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub const Remote = struct { ip4: [4]u8, port: u16 };
+
+pub const PeerAddr = struct { name: []u8, remote: Remote };
+
+pub fn freePeerAddrs(alloc: std.mem.Allocator, addrs: []PeerAddr) void {
+    for (addrs) |p| alloc.free(p.name);
+    alloc.free(addrs);
+}
 
 /// What a peer says about itself in its `/v1/models` "machine" (behind its API key): its OS,
 /// device model id and, when it leads a Thunderbolt pair, that pair's model. Bounded copies.
@@ -558,6 +566,18 @@ pub const Lan = struct {
             if (buf.items.len > 0) try buf.append(alloc, ',');
             try buf.print(alloc, "\"{s}\"", .{p.display});
         };
+    }
+
+    /// A copy of each peer's name and address; free with `freePeerAddrs`.
+    pub fn peerAddrs(l: *Lan, alloc: std.mem.Allocator) ![]PeerAddr {
+        l.mu.lock();
+        defer l.mu.unlock();
+        const out = try alloc.alloc(PeerAddr, l.peers.count());
+        var n: usize = 0;
+        errdefer freePeerAddrs(alloc, out[0..n]);
+        var it = l.peers.valueIterator();
+        while (it.next()) |p| : (n += 1) out[n] = .{ .name = try alloc.dupe(u8, p.display), .remote = .{ .ip4 = p.ip4, .port = p.port } };
+        return out;
     }
 
     /// Every reachable peer as `{"name":…,"url":"http://a.b.c.d:port"}`, comma-separated.
@@ -1203,6 +1223,45 @@ fn fetchPeerModels(alloc: std.mem.Allocator, ip4: [4]u8, port: u16, peer_display
     }
     if (machine) |m| m.* = PeerMachine.parse(alloc, raw[header_end + 4 ..]);
     return parsePeerModels(alloc, raw[header_end + 4 ..], peer_display);
+}
+
+pub const Reply = struct {
+    raw: []u8,
+    status: u16,
+    body: []const u8,
+
+    pub fn deinit(r: Reply, alloc: std.mem.Allocator) void {
+        alloc.free(r.raw);
+    }
+};
+
+/// GET `path` from a peer, connect to last byte within `budget_ms`; the reply must end with the connection.
+pub fn get(alloc: std.mem.Allocator, remote: Remote, path: []const u8, key: ?[]const u8, budget_ms: i64) error{ PeerUnreachable, Timeout, BadReply, OutOfMemory }!Reply {
+    const deadline = monoMs() + budget_ms;
+    const fd = connectTimeout(remote.ip4, remote.port, @intCast(@max(1, budget_ms))) catch return error.PeerUnreachable;
+    defer _ = std.c.close(fd);
+    const req = try std.fmt.allocPrint(alloc, "GET {s} HTTP/1.1\r\nHost: mlx-serve\r\nConnection: close\r\nX-MLX-LAN: 1\r\n{f}\r\n", .{ path, AuthLine{ .key = key } });
+    defer alloc.free(req);
+    writeAllFd(fd, req) catch return error.PeerUnreachable;
+    var resp: std.ArrayList(u8) = .empty;
+    errdefer resp.deinit(alloc);
+    var chunk: [16 * 1024]u8 = undefined;
+    while (true) {
+        const remain = deadline - monoMs();
+        if (remain <= 0) return error.Timeout;
+        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        if ((std.posix.poll(&fds, @intCast(remain)) catch return error.PeerUnreachable) == 0) return error.Timeout;
+        const n = readFd(fd, &chunk) catch return error.PeerUnreachable;
+        if (n == 0) break;
+        if (resp.items.len + n > 8 * 1024 * 1024) return error.BadReply;
+        try resp.appendSlice(alloc, chunk[0..n]);
+    }
+    const raw = try resp.toOwnedSlice(alloc);
+    errdefer alloc.free(raw);
+    const head_end = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.BadReply;
+    if (!std.mem.startsWith(u8, raw, "HTTP/1.") or raw.len < 12) return error.BadReply;
+    const status = std.fmt.parseInt(u16, raw[9..12], 10) catch return error.BadReply;
+    return .{ .raw = raw, .status = status, .body = raw[head_end + 4 ..] };
 }
 
 /// Proxy one request to `remote` and pump the response back byte-for-byte.

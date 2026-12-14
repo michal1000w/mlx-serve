@@ -310,6 +310,7 @@ test {
     _ = @import("host/metrics/metrics.zig");
     _ = @import("host/usage/prices.zig");
     _ = @import("host/usage/ledger.zig");
+    _ = @import("host/usage/lan.zig");
     _ = @import("sdk/util/system.zig");
     _ = @import("engines/mlx/runtime/sleep_inhibit.zig");
     _ = @import("engines/mlx/cache/ssd/disk_tier.zig");
