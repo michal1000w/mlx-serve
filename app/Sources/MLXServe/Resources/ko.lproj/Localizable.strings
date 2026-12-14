@@ -2575,4 +2575,5 @@
 "Cost" = "비용";
 "Official price" = "공식 가격";
 "Nearest comparable" = "가장 가까운 비교 모델";
-"No official API price · counts as $0" = "공식 API 가격 없음 · $0으로 계산";
+"No official API price" = "공식 API 가격 없음";
+"Prices used" = "사용된 가격";

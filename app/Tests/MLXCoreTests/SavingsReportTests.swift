@@ -214,6 +214,14 @@ final class SavingsReportTests: XCTestCase {
         XCTAssertEqual(SavingsReport.Source(running: true, answered: false), .serverNotAnswering)
     }
 
+    func testACountOfOneIsOneNotABoolean() throws {
+        // JSONSerialization hands 1 and 0 back as NSNumbers that also cast to Bool; only true/false are refused.
+        let one = try XCTUnwrap(decode(Self.fixture.replacingOccurrences(of: "\"requests\": 12", with: "\"requests\": 1")))
+        XCTAssertEqual(one.models[0].requests, 1)
+        let flag = try XCTUnwrap(decode(Self.fixture.replacingOccurrences(of: "\"requests\": 12", with: "\"requests\": true")))
+        XCTAssertEqual(flag.models[0].requests, 0)
+    }
+
     func testALiveAnswerComparesWithoutItsAnswerTime() throws {
         // The server stamps `updated` on every answer; only the counts may redraw the form.
         let first = try XCTUnwrap(decode(Self.fixture))

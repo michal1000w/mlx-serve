@@ -167,13 +167,19 @@ struct SavingsReport: Equatable {
     }
 
     // `as? NSNumber` rather than `as? Int64`: JSONSerialization hands back NSNumber, and a Bool is one too.
+    /// A JSON number; `v is Bool` would also refuse 0 and 1, which JSONSerialization bridges to Bool.
+    private static func number(_ v: Any?) -> NSNumber? {
+        guard let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+        return n
+    }
+
     private static func count(_ v: Any?) -> Int64 {
-        guard let n = v as? NSNumber, !(v is Bool) else { return 0 }
+        guard let n = number(v) else { return 0 }
         return max(0, n.int64Value)
     }
 
     private static func amount(_ v: Any?) -> Double {
-        guard let n = v as? NSNumber, !(v is Bool), n.doubleValue.isFinite else { return 0 }
+        guard let n = number(v), n.doubleValue.isFinite else { return 0 }
         return max(0, n.doubleValue)
     }
 

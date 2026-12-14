@@ -48,8 +48,15 @@ describe("a chat's API cost", () => {
     const row = text(ui.q("#chat-savings tbody tr"));
     expect(row).toContain("Chat API");
     expect(row).toContain("Official price");
-    expect(row).toContain("Cached tokens count as $0.");
-    expect(ui.q<HTMLAnchorElement>("#chat-savings a")!.rel).toBe("noopener noreferrer");
+    // The row stays short so the price column fits the dialog: the note and source sit in the list under the table.
+    expect(row).not.toContain("Cached tokens count as $0.");
+    expect(ui.q("#chat-savings tbody tr a")).toBeNull();
+    expect(ui.qa("#chat-savings tbody tr td.savings-cost").map(text)).toEqual(["$0.04"]);
+    expect(ui.q("#chat-savings table")!.className).toContain("savings-grid");
+    const used = text(ui.q("#chat-savings-prices"));
+    expect(used).toContain("Chat API");
+    expect(used).toContain("Cached tokens count as $0.");
+    expect(ui.q<HTMLAnchorElement>("#chat-savings-prices a")!.rel).toBe("noopener noreferrer");
     expect(text(ui.q(".chat-dialog"))).toContain("checked 2000-01-02");
   });
 
@@ -163,11 +170,15 @@ describe("lifetime savings in Monitoring", () => {
     expect(text(ui.q("#savings-total"))).toBe("$1.50");
     const [priced, unpriced] = ui.qa("#monitor-savings-table tbody tr").map(text);
     expect(priced).toContain("Nearest comparable");
-    expect(priced).toContain("Priced at the closest model.");
+    expect(priced).not.toContain("Priced at the closest model.");
+    expect(text(ui.q("#monitor-savings-table-prices"))).toContain("Priced at the closest model.");
+    // Exact counts stay one hover away when a column shows them compactly.
+    expect(ui.qa("#monitor-savings-table tbody tr td.num")[1]!.getAttribute("title")).toBe("20");
     expect(unpriced).toContain("No official API price");
     expect(unpriced).toMatch(/—$/);
     // A source that is not http(s) is shown as text, never linked.
     expect(ui.q("#monitor-savings-table a")).toBeNull();
+    expect(ui.q("#monitor-savings-table-prices a")).toBeNull();
     expect(text(ui.q("#monitor-savings"))).toContain("3 requests ran on models with no official API price");
   });
 

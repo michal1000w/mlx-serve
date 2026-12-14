@@ -3444,14 +3444,38 @@ body[data-workspace="chat"] .session-entry .nav-row.active {
   font-size: var(--section-title);
   margin: 1.25rem 0 0.5rem;
 }
+/* Fixed columns: the model cell takes what the numbers leave and ellipsizes, so the price never scrolls away. */
+.savings-table {
+  container-type: inline-size;
+  overflow-x: hidden;
+}
+.savings-table .savings-grid {
+  table-layout: fixed;
+}
+.savings-grid thead th {
+  width: 4rem;
+}
+.savings-grid thead th:first-child {
+  width: auto;
+}
+.savings-grid thead th:last-child {
+  width: 5.75rem;
+}
+.savings-grid .num {
+  padding-left: 0;
+}
 .savings-table th[scope="row"] {
   font-weight: 400;
-  white-space: normal;
-  min-width: 12rem;
-  max-width: 24rem;
+  overflow: hidden;
 }
 .savings-table .num {
   text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+@container (max-width: 26rem) {
+  .savings-grid .savings-opt {
+    display: none;
+  }
 }
 .savings-table tfoot th,
 .savings-table tfoot td {
@@ -3461,19 +3485,39 @@ body[data-workspace="chat"] .session-entry .nav-row.active {
 }
 .savings-model {
   display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--text-primary);
   font-weight: 500;
 }
-.savings-basis,
-.savings-note {
-  display: block;
-  margin-top: 0.125rem;
+.savings-table .savings-badge {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: top;
+  font-size: var(--annotation);
+}
+.savings-prices {
+  margin: 0.5rem 0 0;
+  padding: 0;
+  list-style: none;
   color: var(--text-secondary);
   font-size: var(--annotation);
   line-height: 1.4;
 }
-.savings-basis a {
+.savings-prices li {
+  margin-top: 0.375rem;
+}
+.savings-prices strong {
+  color: var(--text-primary);
+  margin-right: 0.375rem;
+}
+.savings-prices a {
   color: var(--accent);
+}
+.savings-note {
+  display: block;
+  margin-top: 0.125rem;
 }
 .savings-badge {
   display: inline-block;
@@ -3508,7 +3552,7 @@ body[data-workspace="chat"] .session-entry .nav-row.active {
 }
 .chat-dialog .savings-table {
   max-height: 40vh;
-  overflow: auto;
+  overflow-y: auto;
 }
 .monitor-totals {
   margin: 24px 0 0;

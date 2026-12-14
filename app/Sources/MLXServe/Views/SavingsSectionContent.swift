@@ -11,6 +11,11 @@ struct SavingsSectionContent: View {
     @State private var confirmReset = false
     @State private var resetError: String?
 
+    /// `reading` seeds the first draw (a snapshot render); the poll replaces it.
+    init(reading: SavingsReport.Reading = .missing) {
+        _reading = State(initialValue: reading)
+    }
+
     private struct PollKey: Equatable {
         let running: Bool
         let visible: Bool
@@ -35,6 +40,7 @@ struct SavingsSectionContent: View {
                 }
                 if let report {
                     SavingsModelTable(report: report)
+                    SavingsPricesUsed(report: report)
                     footnote(report)
                 } else {
                     empty
@@ -175,39 +181,48 @@ struct SavingsSectionContent: View {
     }
 }
 
-/// One row per model plus a total, in the usage dashboard's table style.
-private struct SavingsModelTable: View {
+/// One row per model plus a total. A row keeps to the name and its price's basis so the cost column keeps its place;
+/// each price's source and note are listed under the table (`SavingsPricesUsed`).
+struct SavingsModelTable: View {
     let report: SavingsReport
 
+    /// A narrow window drops Requests and Cached before it squeezes the names or wraps a price.
     var body: some View {
+        ViewThatFits(in: .horizontal) {
+            grid(full: true)
+            grid(full: false)
+        }
+    }
+
+    private func grid(full: Bool) -> some View {
         Grid(alignment: .trailing, horizontalSpacing: 14, verticalSpacing: 10) {
             GridRow {
                 Text("Model").gridColumnAlignment(.leading)
-                Text("Requests")
+                if full { Text("Requests") }
                 Text("Prompt")
-                Text("Cached")
+                if full { Text("Cached") }
                 Text("Generated")
                 Text("Cost")
             }
             .font(.app(.annotation))
             .foregroundStyle(.secondary)
             Divider().gridCellUnsizedAxes(.horizontal)
-            ForEach(report.models) { row($0) }
+            ForEach(report.models) { row($0, full: full) }
             Divider().gridCellUnsizedAxes(.horizontal)
             GridRow {
                 Text("Total").font(.app(.rowTitle, weight: .semibold)).gridColumnAlignment(.leading)
-                count(report.totals.requests)
+                if full { count(report.totals.requests) }
                 count(report.totals.promptTokens)
-                count(report.totals.cachedTokens)
+                if full { count(report.totals.cachedTokens) }
                 count(report.totals.completionTokens)
-                Text(verbatim: SavingsFormat.money(report.totals.cost, currency: report.currency)).fontWeight(.semibold)
+                Text(verbatim: SavingsFormat.money(report.totals.cost, currency: report.currency)).fontWeight(.semibold).fixedSize()
             }
             .font(.app(.value))
             .monospacedDigit()
         }
     }
 
-    private func row(_ r: SavingsReport.Row) -> some View {
+    private func row(_ r: SavingsReport.Row, full: Bool) -> some View {
         GridRow(alignment: .firstTextBaseline) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(verbatim: r.displayName)
@@ -216,17 +231,18 @@ private struct SavingsModelTable: View {
                     .help(r.model)
                 priceLine(r)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(minWidth: 150, maxWidth: .infinity, alignment: .leading)
             // A GridRow hands its modifiers to each cell, so the first cell speaks for the row and the rest are hidden.
             .accessibilityElement(children: .combine)
             .accessibilityLabel(Text(verbatim: SavingsReport.accessibilityLabel(r, currency: report.currency)))
             Group {
-                count(r.requests)
+                if full { count(r.requests) }
                 count(r.promptTokens)
-                count(r.cachedTokens)
+                if full { count(r.cachedTokens) }
                 count(r.completionTokens)
                 Text(verbatim: SavingsFormat.money(r.cost, currency: report.currency))
                     .foregroundStyle(r.priced ? .primary : .tertiary)
+                    .fixedSize()
             }
             .accessibilityHidden(true)
         }
@@ -234,39 +250,54 @@ private struct SavingsModelTable: View {
         .monospacedDigit()
     }
 
-    /// Whose price this row was costed at (linked to its source), on what basis, and the price book's note:
-    /// a "nearest" price is an estimate, so its basis is shown, not hidden in a tooltip.
-    @ViewBuilder
+    /// On what basis this row was costed: a "nearest" price is an estimate, so it is shown, not hidden in a tooltip.
     private func priceLine(_ r: SavingsReport.Row) -> some View {
-        if r.priced {
-            let name = [r.provider, r.apiModel].compactMap { $0 }.joined(separator: " · ")
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
-                    Text(r.isNearest ? "Nearest comparable" : "Official price")
-                        .foregroundStyle(r.isNearest ? .orange : .secondary)
-                    if let source = r.source {
-                        Link(destination: source) { Text(verbatim: name) }.help(source.absoluteString)
-                    } else {
-                        Text(verbatim: name).foregroundStyle(.tertiary)
-                    }
-                }
-                .lineLimit(1)
-                if let note = r.note, !note.isEmpty {
-                    Text(verbatim: note)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
+        Text(!r.priced ? "No official API price" : r.isNearest ? "Nearest comparable" : "Official price")
             .font(.app(.annotation))
-        } else {
-            Text("No official API price · counts as $0")
-                .font(.app(.annotation))
-                .foregroundStyle(.orange)
-        }
+            .foregroundStyle(r.priced && !r.isNearest ? Color.secondary : Color.orange)
+            .lineLimit(1)
     }
 
     /// Compact in the cell, exact on hover.
     private func count(_ n: Int64) -> some View {
-        Text(verbatim: UsageFormat.compact(n)).help(ThroughputSnapshot.formatTokens(n))
+        Text(verbatim: UsageFormat.compact(n)).fixedSize().help(ThroughputSnapshot.formatTokens(n))
+    }
+}
+
+/// The prices the table used: each entry's provider and model (linked to its source) and the price book's note.
+struct SavingsPricesUsed: View {
+    let report: SavingsReport
+
+    private var entries: [SavingsReport.Row] {
+        var seen = Set<String>()
+        return report.models.filter { $0.priced && seen.insert([$0.displayName, $0.provider ?? "", $0.apiModel ?? ""].joined(separator: "|")).inserted }
+    }
+
+    var body: some View {
+        if !entries.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Prices used").font(.app(.annotation, weight: .semibold)).foregroundStyle(.secondary)
+                ForEach(entries) { r in
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 4) {
+                            Text(verbatim: r.displayName).foregroundStyle(.primary)
+                            Text(r.isNearest ? "Nearest comparable" : "Official price")
+                                .foregroundStyle(r.isNearest ? Color.orange : Color.secondary)
+                            let name = [r.provider, r.apiModel].compactMap { $0 }.joined(separator: " · ")
+                            if let source = r.source {
+                                Link(destination: source) { Text(verbatim: name) }.help(source.absoluteString)
+                            } else {
+                                Text(verbatim: name).foregroundStyle(.tertiary)
+                            }
+                        }
+                        .lineLimit(1)
+                        if let note = r.note, !note.isEmpty {
+                            Text(verbatim: note).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            }
+            .font(.app(.annotation))
+        }
     }
 }
