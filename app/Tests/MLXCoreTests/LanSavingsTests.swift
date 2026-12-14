@@ -28,4 +28,22 @@ final class LanSavingsTests: XCTestCase {
         XCTAssertNil(LanSavings.decode(Data("{\"servers\":[]}".utf8)))
         XCTAssertNil(LanSavings.decode(Data("<html>".utf8)))
     }
+
+    func testAFailedLookKeepsTheLastAnswerAndAStoppedServerClearsIt() throws {
+        let last = try XCTUnwrap(LanSavings.decode(Data("{\"servers\":[],\"combined\":\(report(1))}".utf8)))
+        struct Boom: Error {}
+        XCTAssertEqual(LanSavings.after(last, answered: true, fetched: .failure(Boom())), last)
+        XCTAssertNil(LanSavings.after(last, answered: false, fetched: .failure(Boom())))
+        XCTAssertNil(LanSavings.after(last, answered: true, fetched: .success(nil)))
+    }
+
+    func testPeersShowEvenWhenNoMacHasCountedAnything() throws {
+        let json = """
+        {"servers":[{"name":"this","self":true,"report":{"version":1,"models":[]}},{"name":"mini","report":null,"unavailable":"timed out"}],
+         "combined":{"version":1,"models":[]}}
+        """
+        let lan = try XCTUnwrap(LanSavings.decode(Data(json.utf8)))
+        XCTAssertTrue(lan.combined.isEmpty)
+        XCTAssertTrue(lan.hasPeers)
+    }
 }

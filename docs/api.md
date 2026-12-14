@@ -129,7 +129,7 @@ Every request this server runs through a decode slot is counted once, per model 
  "combined": {…same shape as /v1/usage, one row per price-book entry…}, "unavailable": 1}
 ```
 
-A request is counted only on the Mac that ran it, so the reports add up without overlap. Each report names its `tally` (this machine and its usage file): servers on one machine sharing one file are listed with `sameTallyAs` and summed once; the same tally from another machine is counted. Each peer's report is re-read and rendered by this server (its totals recomputed from its rows; a count or cost no real tally reaches is refused as unreadable). `combined` sums only the servers that answered; `unavailable` counts the rest. Like a reset, it answers only a client on this machine addressing it as `localhost`, `127.0.0.1` or `[::1]`, and reset never reaches a peer.
+A request is counted only on the Mac that ran it, so the reports add up without overlap. Each report names its `tally` (this machine and its usage file): servers on one machine sharing one file are listed with `sameTallyAs` and summed once; the same tally from another machine is counted. Each peer's report is re-read and rendered by this server (its totals recomputed from its rows; a count or cost no real tally reaches, a reply over 256 KiB or more than 1024 rows is refused as unreadable). `combined` sums only the servers that answered; `unavailable` counts the rest. Like a reset, it answers only a client on this machine addressing it as `localhost`, `127.0.0.1` or `[::1]`, and reset never reaches a peer.
 
 ### Qwen3-TTS voice cloning limits
 

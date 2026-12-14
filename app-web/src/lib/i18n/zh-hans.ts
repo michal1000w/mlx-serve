@@ -1385,6 +1385,7 @@ const ZH: Record<string, string> = {
   "1 request ran on a model with no official API price and counts as $0.": "1 个请求运行在无官方 API 价格的模型上，按 $0 计。",
   "Paid provider, not a saving": "付费服务商，不计为节省",
   "Savings scope": "节省范围",
+  "All Macs can be read only on the server's own Mac.": "只能在服务器所在的 Mac 上查看所有 Mac。",
   "The same for every Mac sharing on the LAN, and their sum": "局域网中每台共享的 Mac 的同类数据及其总和",
   "All Macs": "所有 Mac",
   "Same tally as %@": "与 %@ 为同一份统计",

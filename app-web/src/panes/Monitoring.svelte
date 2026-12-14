@@ -3,7 +3,7 @@
   import DataTable, { type Cell } from "../components/DataTable.svelte";
   import Meter from "../components/Meter.svelte";
   import SavingsTable from "../components/SavingsTable.svelte";
-  import { usd } from "../lib/core/savings";
+  import { lanScopeAvailable, usd } from "../lib/core/savings";
   import type { App } from "../lib/app.svelte";
   import { number, modelTotals, rangeRows, rateSeries, windowTotals, type Numbers } from "../lib/core/monitor-history";
   import { bytes, fmt, level } from "../lib/format";
@@ -197,31 +197,39 @@
   </details>
   <section class="monitor-section" id="monitor-savings">
     <h2>{t("Savings")} <small>{t("Versus official API prices")}</small></h2>
-    <div class="segmented" role="group" aria-label={t("Savings scope")}>
-      <button id="savings-scope-server" aria-pressed={ws.usageScope === "server"} onclick={() => ws.setUsageScope("server")}>{t("This server")}</button>
-      <button id="savings-scope-lan" aria-pressed={ws.usageScope === "lan"} onclick={() => ws.setUsageScope("lan")}>{t("All Macs")}</button>
-    </div>
+    {#if lanScopeAvailable(location.hostname)}
+      <div class="segmented" role="group" aria-label={t("Savings scope")}>
+        <button id="savings-scope-server" aria-pressed={ws.usageScope === "server"} onclick={() => ws.setUsageScope("server")}>{t("This server")}</button>
+        <button id="savings-scope-lan" aria-pressed={ws.usageScope === "lan"} onclick={() => ws.setUsageScope("lan")}>{t("All Macs")}</button>
+      </div>
+    {/if}
+    {#if ws.usageRefused}<p class="section-description">{t("All Macs can be read only on the server's own Mac.")}</p>{/if}
     {#if usage === undefined}
       <!-- Not answered yet: nothing to say. -->
     {:else if !usage}
       <p class="section-description">{t("Savings are unavailable from this server.")}</p>
-    {:else if !usage.rows.length}
-      <p class="section-description">{t("Nothing counted yet. Every chat, agent and API request this machine serves adds to it.")}</p>
     {:else}
-      <p class="savings-headline"><strong id="savings-total">{usd(usage.total.cost, usage.currency, language.current)}</strong> {t("saved since %@", [day(usage.since)])}</p>
-      {#if "macs" in usage}
+      {#if usage.rows.length}
+        <p class="savings-headline"><strong id="savings-total">{usd(usage.total.cost, usage.currency, language.current)}</strong> {t("saved since %@", [day(usage.since)])}</p>
+      {:else}
+        <p class="section-description">{t("Nothing counted yet. Every chat, agent and API request this machine serves adds to it.")}</p>
+      {/if}
+      <!-- Every Mac's line, with its reason when not in the sum, whenever another Mac was found. -->
+      {#if "macs" in usage && usage.macs.some((m) => !m.self)}
         <ul id="savings-macs" class="savings-macs">
           {#each usage.macs as m, i (i)}
             <li>{m.name} <span>{m.same ? t("Same tally as %@", [m.same]) : m.cost === null ? t("Unavailable: %@", [m.why]) : usd(m.cost, usage.currency, language.current)}</span></li>
           {/each}
         </ul>
       {/if}
-      <SavingsTable id="monitor-savings-table" label={t("Savings by model")} rows={usage.rows} total={usage.total} currency={usage.currency} />
-      <p class="section-description">
-        {t("Prices per 1M tokens, checked %@. Prompt counts uncached tokens; Generated includes reasoning.", [usage.checked])}
-        {t("Each request is priced when it runs.")}
-        {#if usage.unpriced === 1}{t("1 request ran on a model with no official API price and counts as $0.")}{:else if usage.unpriced}{t("%@ requests ran on models with no official API price and count as $0.", [fmt(usage.unpriced)])}{/if}
-      </p>
+      {#if usage.rows.length}
+        <SavingsTable id="monitor-savings-table" label={t("Savings by model")} rows={usage.rows} total={usage.total} currency={usage.currency} />
+        <p class="section-description">
+          {t("Prices per 1M tokens, checked %@. Prompt counts uncached tokens; Generated includes reasoning.", [usage.checked])}
+          {t("Each request is priced when it runs.")}
+          {#if usage.unpriced === 1}{t("1 request ran on a model with no official API price and counts as $0.")}{:else if usage.unpriced}{t("%@ requests ran on models with no official API price and count as $0.", [fmt(usage.unpriced)])}{/if}
+        </p>
+      {/if}
     {/if}
   </section>
   <section class="monitor-section">

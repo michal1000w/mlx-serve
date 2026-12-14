@@ -43,7 +43,7 @@ export function mockApi(models: object[] = [chatModel, otherModel]) {
   /** A scripted failure for the next media request (any media route), else it succeeds. */
   const failures: { status: number; error: string }[] = [];
   /** What GET /metrics.json answers: a feed, or null for a server started without --metrics. Usage and prices: null = 404. */
-  const state: { metrics: Metrics | null; usage: object | null; usageLan: object | null; prices: object | null } = { metrics: null, usage: null, usageLan: null, prices: null };
+  const state: { metrics: Metrics | null; usage: object | null; usageLan: object | "forbidden" | null; prices: object | null } = { metrics: null, usage: null, usageLan: null, prices: null };
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
   const sse = (frames: object[]) => {
     const encoder = new TextEncoder();
@@ -65,7 +65,7 @@ export function mockApi(models: object[] = [chatModel, otherModel]) {
     if (path === "/props") return json({ memory: { active_bytes: 2 * 1024 ** 3 } });
     if (path === "/v1/models") return json({ data: models });
     if (path === "/v1/usage") return state.usage ? json(state.usage) : json({ error: { message: "not found" } }, 404);
-    if (path === "/v1/usage/lan") return state.usageLan ? json(state.usageLan) : json({ error: { message: "not found" } }, 404);
+    if (path === "/v1/usage/lan") return state.usageLan === "forbidden" ? json({ error: { message: "forbidden" } }, 403) : state.usageLan ? json(state.usageLan) : json({ error: { message: "not found" } }, 404);
     if (path === "/v1/usage/prices") return state.prices ? json(state.prices) : json({ error: { message: "not found" } }, 404);
     if (path === "/metrics.json") return state.metrics ? json(state.metrics) : json({ error: { message: "metrics disabled" } }, 503);
     if (path === "/v1/images/generations" || path.startsWith("/v1/audio/")) {

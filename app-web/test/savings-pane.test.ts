@@ -1,3 +1,4 @@
+import { lanScopeAvailable } from "../src/lib/core/savings";
 import { flushSync } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { assertInert, HOSTILE, HOSTILE_LINE } from "./support/inert";
@@ -241,6 +242,45 @@ describe("lifetime savings in Monitoring", () => {
     flushSync();
     await vi.waitFor(() => expect(text(ui!.q("#savings-total"))).toBe("$1.00"));
     expect(ui.q("#savings-macs")).toBeNull();
+  });
+
+  it("offers All Macs only on the server's own machine", () => {
+    for (const h of ["localhost", "127.0.0.1", "[::1]"]) expect(lanScopeAvailable(h)).toBe(true);
+    for (const h of ["192.168.1.5", "studio.local", "localhost.evil.test"]) expect(lanScopeAvailable(h)).toBe(false);
+  });
+
+  it("falls back to this server, with a note, when the LAN total is refused", async () => {
+    const api = mockApi();
+    api.state.usage = usage([{ model: "local", priced: false, requests: 1, promptTokens: 1, cachedTokens: 0, completionTokens: 1, cost: 0 }]);
+    api.state.usageLan = "forbidden";
+    ui = await mountApp({ hash: "#monitoring", api });
+    await vi.waitFor(() => expect(ui!.qa("#monitor-savings-table tbody tr").length).toBe(1));
+    ui.q<HTMLButtonElement>("#savings-scope-lan")!.click();
+    flushSync();
+    await vi.waitFor(() => expect(text(ui!.q("#monitor-savings"))).toContain("All Macs can be read only on the server's own Mac."));
+    expect(ui.q("#savings-scope-server")!.getAttribute("aria-pressed")).toBe("true");
+    expect(text(ui.q("#monitor-savings"))).not.toContain("Savings are unavailable");
+    await vi.waitFor(() => expect(ui!.qa("#monitor-savings-table tbody tr").length).toBe(1));
+  });
+
+  it("lists each Mac even when no Mac has counted anything yet", async () => {
+    const api = mockApi();
+    const empty = { ...usage([]), totals: { requests: 0, cost: 0, unpricedRequests: 0 } };
+    api.state.usage = empty;
+    api.state.usageLan = {
+      servers: [
+        { name: "this-mac", address: null, self: true, report: empty, unavailable: null, sameTallyAs: null },
+        { name: "mini", address: "10.0.0.3:11234", self: false, report: null, unavailable: "timed out", sameTallyAs: null },
+      ],
+      combined: empty,
+      unavailable: 1,
+    };
+    ui = await mountApp({ hash: "#monitoring", api });
+    await vi.waitFor(() => expect(text(ui!.q("#monitor-savings"))).toContain("Nothing counted yet"));
+    ui.q<HTMLButtonElement>("#savings-scope-lan")!.click();
+    flushSync();
+    await vi.waitFor(() => expect(ui!.qa("#savings-macs li").length).toBe(2));
+    expect(text(ui.qa("#savings-macs li")[1])).toContain("timed out");
   });
 
   it("shows a count of 1e5 or more compactly, its title exact", async () => {

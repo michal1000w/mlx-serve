@@ -45,6 +45,8 @@ export class MonitorWorkspace {
   usage = $state.raw<UsageReport | LanUsage | null | undefined>(undefined);
   /** This server's tally, or every Mac's on the LAN (`/v1/usage/lan`). */
   usageScope = $state<"server" | "lan">("server");
+  /** The LAN scope was refused (a page not on the server's own Mac) and fell back to this server. */
+  usageRefused = $state(false);
   /** English keys: the pane translates them as it draws. */
   status = $state<string>(N("Connecting to metrics…"));
   where = $state<string>(N("Checking storage…"));
@@ -114,7 +116,12 @@ export class MonitorWorkspace {
     this.#usagePoller = new MetricsPoller(
       (signal) => (this.usageScope === "lan" ? fetchLanUsage(client, signal) : fetchUsage(client, signal)),
       (usage) => (this.usage = usage),
-      () => (this.usage = null),
+      (error) => {
+        if (this.usageScope === "lan" && (error as { status?: number }).status === 403) {
+          this.setUsageScope("server");
+          this.usageRefused = true;
+        } else this.usage = null;
+      },
       10000,
     );
     this.#poller.setVisible(true);
@@ -125,6 +132,7 @@ export class MonitorWorkspace {
   setUsageScope(scope: "server" | "lan") {
     if (scope === this.usageScope) return;
     this.usageScope = scope;
+    this.usageRefused = false;
     this.usage = undefined;
     this.#usagePoller?.setVisible(false);
     this.#usagePoller?.setVisible(this.#usageShown);

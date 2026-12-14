@@ -9,24 +9,26 @@ const crt = @import("../../sdk/util/crt.zig");
 
 /// Each peer's whole answer, connect included; peers are asked at once, so this bounds the route.
 pub const PEER_BUDGET_MS: i64 = 2500;
+/// A real report of `ledger.ROWS_MAX` rows is well under this; it bounds what up to `MAX_PEERS` peers can make us hold.
+const REPLY_MAX = 256 * 1024;
 const MAX_PEERS = 32;
 
 pub const Target = struct { name: []const u8, remote: lan.Remote, key: ?[]const u8 = null };
 
 /// A peer's `/v1/usage` body (owned), or why there is none.
 pub const Outcome = union(enum) {
-    report: []u8,
+    report: ledger.Normalized,
     unavailable: []const u8,
 
     pub fn deinit(o: Outcome, alloc: std.mem.Allocator) void {
-        if (o == .report) alloc.free(o.report);
+        if (o == .report) alloc.free(o.report.body);
     }
 };
 
 /// Only the peer's own tally: asking its `/v1/usage/lan` would recount every Mac it can see.
 /// The report is re-rendered from its rows (`ledger.normalize`): nothing a peer adds reaches the client.
 pub fn fetchOne(alloc: std.mem.Allocator, book: *const prices.Book, t: Target, budget_ms: i64, now_ms: i64) Outcome {
-    const reply = lan.get(alloc, t.remote, "/v1/usage", t.key, budget_ms) catch |err| return .{ .unavailable = switch (err) {
+    const reply = lan.get(alloc, t.remote, "/v1/usage", t.key, budget_ms, REPLY_MAX) catch |err| return .{ .unavailable = switch (err) {
         error.Timeout => "timed out",
         error.PeerUnreachable => "unreachable",
         error.BadReply => "unreadable reply",
@@ -70,6 +72,8 @@ pub const Server = struct {
     /// The machine it runs on: null for this one (itself, loopback or one of its own addresses).
     host: ?[]const u8 = null,
     report: ?[]const u8 = null,
+    /// The report's usage file, as checked when it was read.
+    tally: ?[]const u8 = null,
     unavailable: ?[]const u8 = null,
 };
 
@@ -90,7 +94,7 @@ pub fn render(gpa: std.mem.Allocator, book: *const prices.Book, servers: []const
             missing += 1;
             continue;
         };
-        if (try tallyOf(a, r)) |t| {
+        if (s.tally) |t| {
             // A tally names a usage file on one machine: only a server on that same machine can repeat it.
             const seen = try tallies.getOrPut(a, try std.fmt.allocPrint(a, "{s}@{s}", .{ t, s.host orelse "" }));
             if (seen.found_existing) {
@@ -148,21 +152,13 @@ fn ownAddresses(a: std.mem.Allocator) ![]u32 {
     return out.items;
 }
 
-/// A report's `tally`: the usage file it was counted into.
-fn tallyOf(a: std.mem.Allocator, report: []const u8) !?[]const u8 {
-    const v = std.json.parseFromSliceLeaky(std.json.Value, a, report, .{}) catch |err| return if (err == error.OutOfMemory) err else null;
-    if (v != .object) return null;
-    const t = v.object.get("tally") orelse return null;
-    return if (t == .string and t.string.len > 0) t.string else null;
-}
-
 /// The whole answer: `own` (this server's report) first, then every peer discovery knows.
-pub fn gather(alloc: std.mem.Allocator, book: *const prices.Book, own: []const u8, own_name: []const u8, l: ?*lan.Lan, now_ms: i64) ![]u8 {
+pub fn gather(alloc: std.mem.Allocator, book: *const prices.Book, own: []const u8, own_tally: []const u8, own_name: []const u8, l: ?*lan.Lan, now_ms: i64) ![]u8 {
     var arena: std.heap.ArenaAllocator = .init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
     var servers: std.ArrayList(Server) = .empty;
-    try servers.append(a, .{ .name = own_name, .self = true, .report = own });
+    try servers.append(a, .{ .name = own_name, .self = true, .report = own, .tally = own_tally });
     if (l) |x| if (x.discover) {
         const peers = try x.peerAddrs(a);
         const targets = try a.alloc(Target, @min(peers.len, MAX_PEERS));
@@ -175,7 +171,8 @@ pub fn gather(alloc: std.mem.Allocator, book: *const prices.Book, own: []const u
                 .name = t.name,
                 .address = try std.fmt.allocPrint(a, "{d}.{d}.{d}.{d}:{d}", .{ ip[0], ip[1], ip[2], ip[3], t.remote.port }),
                 .host = if (ip[0] == 127 or std.mem.indexOfScalar(u32, own_ips, @bitCast(ip)) != null) null else try std.fmt.allocPrint(a, "{d}.{d}.{d}.{d}", .{ ip[0], ip[1], ip[2], ip[3] }),
-                .report = if (o == .report) o.report else null,
+                .report = if (o == .report) o.report.body else null,
+                .tally = if (o == .report) o.report.tally else null,
                 .unavailable = if (o == .unavailable) o.unavailable else null,
             });
         }
@@ -285,7 +282,7 @@ test "usage lan: peers are asked at once; one that answers counts, a slow or gar
     ;
     const body = try render(a, &book.value, &.{
         .{ .name = "this", .self = true, .report = own },
-        .{ .name = "good", .address = "127.0.0.1:1", .report = outcomes[0].report },
+        .{ .name = "good", .address = "127.0.0.1:1", .report = outcomes[0].report.body },
         .{ .name = "slow", .address = "127.0.0.1:2", .unavailable = outcomes[1].unavailable },
         .{ .name = "junk", .address = "127.0.0.1:3", .unavailable = outcomes[2].unavailable },
     }, 0);
@@ -326,7 +323,7 @@ test "usage lan: with no peers the answer is this server alone" {
     var book = try prices.parse(testing.allocator, fixture_book);
     defer book.deinit();
     const own = "{\"version\":1,\"since\":null,\"models\":[]}";
-    const body = try gather(testing.allocator, &book.value, own, "solo", null, 0);
+    const body = try gather(testing.allocator, &book.value, own, "00", "solo", null, 0);
     defer testing.allocator.free(body);
     const p = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer p.deinit();
@@ -342,8 +339,8 @@ test "usage lan: a server reporting the same tally as one before it is listed bu
         \\{"version":1,"tally":"00000000000000aa","since":null,"models":[{"model":"acme-7b","requests":2,"promptTokens":1,"cachedTokens":0,"completionTokens":1,"cost":0.5}]}
     ;
     const body = try render(testing.allocator, &book.value, &.{
-        .{ .name = "this", .self = true, .report = r },
-        .{ .name = "second", .address = "127.0.0.1:2", .report = r },
+        .{ .name = "this", .self = true, .report = r, .tally = "aa" },
+        .{ .name = "second", .address = "127.0.0.1:2", .report = r, .tally = "aa" },
     }, 0);
     defer testing.allocator.free(body);
     const p = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
@@ -362,8 +359,8 @@ test "usage lan: one tally on two machines is a copy, not a repeat: both are cou
     ;
     const body = try render(testing.allocator, &book.value, &.{
         .{ .name = "this", .self = true, .report = "{\"version\":1,\"models\":[]}" },
-        .{ .name = "honest", .address = "10.0.0.2:1", .host = "10.0.0.2", .report = r },
-        .{ .name = "copycat", .address = "10.0.0.3:1", .host = "10.0.0.3", .report = r },
+        .{ .name = "honest", .address = "10.0.0.2:1", .host = "10.0.0.2", .report = r, .tally = "aa" },
+        .{ .name = "copycat", .address = "10.0.0.3:1", .host = "10.0.0.3", .report = r, .tally = "aa" },
     }, 0);
     defer testing.allocator.free(body);
     const p = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
@@ -383,10 +380,33 @@ test "usage lan: a peer's report is re-rendered from its rows, its tally kept, a
     defer peer.stop();
     const o = fetchOne(a, &book.value, peer.target("peer"), 1000, 0);
     defer o.deinit(a);
-    const p = try std.json.parseFromSlice(std.json.Value, a, o.report, .{});
+    const p = try std.json.parseFromSlice(std.json.Value, a, o.report.body, .{});
     defer p.deinit();
     try testing.expect(p.value.object.get("evil") == null);
     try testing.expectEqualStrings("00000000000000bb", p.value.object.get("tally").?.string);
     try testing.expectEqual(@as(i64, 3), p.value.object.get("totals").?.object.get("requests").?.integer);
     try testing.expectEqualStrings("Acme 7B", p.value.object.get("models").?.array.items[0].object.get("label").?.string);
+}
+
+test "usage lan: a reply past the size cap is unreadable, and an answer carries its checked tally" {
+    const a = testing.allocator;
+    var book = try prices.parse(a, fixture_book);
+    defer book.deinit();
+    const pad = try a.alloc(u8, 300 * 1024);
+    defer a.free(pad);
+    @memset(pad, ' ');
+    const head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"version\":1,\"models\":[]}";
+    @memcpy(pad[0..head.len], head);
+    var big: FakePeer = .{ .listener = -1, .reply = pad };
+    try big.start();
+    defer big.stop();
+    const o1 = fetchOne(a, &book.value, big.target("big"), 2000, 0);
+    defer o1.deinit(a);
+    try testing.expectEqualStrings("unreadable reply", o1.unavailable);
+    var fine: FakePeer = .{ .listener = -1, .reply = ok("{\"version\":1,\"tally\":\"00000000000000cc\",\"models\":[]}") };
+    try fine.start();
+    defer fine.stop();
+    const o2 = fetchOne(a, &book.value, fine.target("fine"), 2000, 0);
+    defer o2.deinit(a);
+    try testing.expectEqualStrings("00000000000000cc", o2.report.tally.?);
 }

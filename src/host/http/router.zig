@@ -475,7 +475,7 @@ pub fn handleConnection(
             defer allocator.free(own);
             var host_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
             const name = if (http_server.g_lan) |l| l.name else std.posix.gethostname(&host_buf) catch "this Mac";
-            const body = try usage_lan.gather(allocator, ledger.book, own, name, http_server.g_lan, @import("../../sdk/util/io_util.zig").nowMs(stream.io));
+            const body = try usage_lan.gather(allocator, ledger.book, own, &ledger.tally, name, http_server.g_lan, @import("../../sdk/util/io_util.zig").nowMs(stream.io));
             defer allocator.free(body);
             return sendResponseQuiet(stream, "200 OK", "application/json", body);
         },

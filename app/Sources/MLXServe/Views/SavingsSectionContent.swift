@@ -36,11 +36,12 @@ struct SavingsSectionContent: View {
                 }
                 if let report {
                     SavingsModelTable(report: report)
-                    if let lan, lan.hasPeers { allMacs(lan) }
-                    footnote(report)
                 } else {
                     empty
                 }
+                // Other Macs' savings show even before this one has counted anything.
+                if let lan, lan.hasPeers { allMacs(lan) }
+                if let report { footnote(report) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -173,9 +174,6 @@ struct SavingsSectionContent: View {
         } else {
             next = SavingsReport.read()
         }
-        // Only while the section shows (this poll runs only then); the server asks every peer, so it is its own call.
-        let nextLan = running && answered ? try? await server.api.fetchLanSavings(port: server.port) : nil
-        if nextLan != lan { lan = nextLan }
         let nextSource = SavingsReport.Source(running: running, answered: answered)
         // Store only what moved: an equal assignment still redraws the form. A changed tally retires a reset error.
         if next != reading {
@@ -183,6 +181,14 @@ struct SavingsSectionContent: View {
             if resetError != nil { resetError = nil }
         }
         if nextSource != source { source = nextSource }
+        // After this server's own numbers are up: the server asks every peer, which can take seconds. Only while the
+        // section shows (this poll runs only then).
+        var fetched: Result<LanSavings?, Error> = .success(nil)
+        if answered {
+            do { fetched = .success(try await server.api.fetchLanSavings(port: server.port)) } catch { fetched = .failure(error) }
+        }
+        let nextLan = LanSavings.after(lan, answered: answered, fetched: fetched)
+        if nextLan != lan { lan = nextLan }
     }
 
     private func reset() async {

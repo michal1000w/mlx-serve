@@ -259,6 +259,16 @@ struct LanSavings: Equatable {
     /// True when another Mac answered or was found: alone, the section says nothing the table does not.
     var hasPeers: Bool { macs.contains { !$0.isSelf } }
 
+    /// What to show after a look: nothing once this server stops answering, the last answer when only the LAN
+    /// call failed (a peer's slowness should not blank the section).
+    static func after(_ last: LanSavings?, answered: Bool, fetched: Result<LanSavings?, Error>) -> LanSavings? {
+        guard answered else { return nil }
+        switch fetched {
+        case .success(let lan): return lan
+        case .failure: return last
+        }
+    }
+
     static func decode(_ data: Data) -> LanSavings? {
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let servers = json["servers"] as? [[String: Any]],

@@ -32,10 +32,11 @@ pub const Counts = struct {
     cost: f64 = 0,
 
     fn add(self: *Counts, o: Counts) void {
-        self.requests +|= o.requests;
-        self.prompt +|= o.prompt;
-        self.cached +|= o.cached;
-        self.completion +|= o.completion;
+        // Capped so a sum always reads back in (`count`), whatever rows a peer repeats.
+        self.requests = @min(self.requests +| o.requests, COUNT_MAX);
+        self.prompt = @min(self.prompt +| o.prompt, COUNT_MAX);
+        self.cached = @min(self.cached +| o.cached, COUNT_MAX);
+        self.completion = @min(self.completion +| o.completion, COUNT_MAX);
         self.cost = @min(self.cost + o.cost, std.math.floatMax(f64));
     }
 };
@@ -497,21 +498,35 @@ pub fn validReport(gpa: std.mem.Allocator, bytes: []const u8) bool {
     return true;
 }
 
+/// More rows than any one server's tally holds: a peer's report past this is refused.
+pub const ROWS_MAX = 1024;
+
+pub const Normalized = struct {
+    body: []u8,
+    /// Its `tally`, hex, up to 32 characters; a slice of `body`.
+    tally: ?[]const u8,
+};
+
 /// A report as this server renders it: rows re-read (labels from `book`), totals recomputed, its `since` and `tally`
-/// kept, anything else dropped. Null when it does not read.
-pub fn normalize(gpa: std.mem.Allocator, book: *const prices.Book, bytes: []const u8, now_ms: i64) !?[]u8 {
+/// kept, anything else dropped. Null when it does not read or holds more than `ROWS_MAX` rows.
+pub fn normalize(gpa: std.mem.Allocator, book: *const prices.Book, bytes: []const u8, now_ms: i64) !?Normalized {
     var t: Table = .empty;
     defer freeTable(gpa, &t);
-    const since = parseInto(gpa, bytes, &t) catch |err| return if (err == error.OutOfMemory) err else null;
-    const parsed = std.json.parseFromSlice(std.json.Value, gpa, bytes, .{}) catch return null;
+    const parsed = std.json.parseFromSlice(std.json.Value, gpa, bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else null;
     defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    if (parsed.value.object.get("models")) |m| if (m == .array and m.array.items.len > ROWS_MAX) return null;
+    const since = parseInto(gpa, bytes, &t) catch |err| return if (err == error.OutOfMemory) err else null;
     const tally: ?[]const u8 = switch (parsed.value.object.get("tally") orelse .null) {
         .string => |x| if (x.len > 0 and x.len <= 32 and for (x) |c| {
             if (!std.ascii.isHex(c)) break false;
         } else true) x else null,
         else => null,
     };
-    return try renderTable(gpa, book, &t, since.get(), now_ms, tally);
+    const body = try renderTable(gpa, book, &t, since.get(), now_ms, tally);
+    // The rendered tally is the same hex string, found again in the body this returns.
+    const at = if (tally) |x| std.mem.indexOf(u8, body, x) else null;
+    return .{ .body = body, .tally = if (at) |i| body[i .. i + tally.?.len] else null };
 }
 
 /// One report summing `reports`, a row per price-book entry (a model with none keeps its own id), costs as each
@@ -1046,4 +1061,23 @@ test "usage ledger: a cost or count past any real tally is refused, and sums sta
     defer p.deinit();
     const cost = p.value.object.get("totals").?.object.get("cost").?;
     try testing.expectApproxEqAbs(@as(f64, 2e9), if (cost == .float) cost.float else @as(f64, @floatFromInt(cost.integer)), 1);
+}
+
+test "usage ledger: a report past 1024 rows is refused, and repeated rows sum to a report that reads again" {
+    var book = try fixtureBook();
+    defer book.deinit();
+    var many: std.ArrayList(u8) = .empty;
+    defer many.deinit(testing.allocator);
+    try many.appendSlice(testing.allocator, "{\"version\":1,\"models\":[");
+    for (0..1025) |i| try many.print(testing.allocator, "{s}{{\"model\":\"m{d}\",\"requests\":1}}", .{ if (i > 0) "," else "", i });
+    try many.appendSlice(testing.allocator, "]}");
+    try testing.expect(try normalize(testing.allocator, &book.value, many.items, 0) == null);
+
+    const dup = "{\"version\":1,\"models\":[{\"model\":\"x\",\"requests\":1000000000000000},{\"model\":\"x\",\"requests\":1000000000000000}]}";
+    const n = (try normalize(testing.allocator, &book.value, dup, 0)).?;
+    defer testing.allocator.free(n.body);
+    try testing.expect(validReport(testing.allocator, n.body));
+    const p = try std.json.parseFromSlice(std.json.Value, testing.allocator, n.body, .{});
+    defer p.deinit();
+    try testing.expectEqual(@as(i64, COUNT_MAX), p.value.object.get("totals").?.object.get("requests").?.integer);
 }

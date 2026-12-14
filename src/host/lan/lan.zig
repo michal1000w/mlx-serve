@@ -1236,7 +1236,7 @@ pub const Reply = struct {
 };
 
 /// GET `path` from a peer, connect to last byte within `budget_ms`; the reply must end with the connection.
-pub fn get(alloc: std.mem.Allocator, remote: Remote, path: []const u8, key: ?[]const u8, budget_ms: i64) error{ PeerUnreachable, Timeout, BadReply, OutOfMemory }!Reply {
+pub fn get(alloc: std.mem.Allocator, remote: Remote, path: []const u8, key: ?[]const u8, budget_ms: i64, max_bytes: usize) error{ PeerUnreachable, Timeout, BadReply, OutOfMemory }!Reply {
     const deadline = monoMs() + budget_ms;
     const fd = connectTimeout(remote.ip4, remote.port, @intCast(@max(1, budget_ms))) catch return error.PeerUnreachable;
     defer _ = std.c.close(fd);
@@ -1253,7 +1253,7 @@ pub fn get(alloc: std.mem.Allocator, remote: Remote, path: []const u8, key: ?[]c
         if ((std.posix.poll(&fds, @intCast(remain)) catch return error.PeerUnreachable) == 0) return error.Timeout;
         const n = readFd(fd, &chunk) catch return error.PeerUnreachable;
         if (n == 0) break;
-        if (resp.items.len + n > 8 * 1024 * 1024) return error.BadReply;
+        if (resp.items.len + n > max_bytes) return error.BadReply;
         try resp.appendSlice(alloc, chunk[0..n]);
     }
     const raw = try resp.toOwnedSlice(alloc);
