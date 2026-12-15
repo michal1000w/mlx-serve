@@ -788,6 +788,10 @@ pub fn idxCompute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
 
 /// q [L, IH, IHD], keys [nb, IHD], head weights [L, IH], meta {p0, ratio}, the weights' scale.
 pub fn idxFill(k: anytype, f: Fill, rng: std.Random, qdt: mlx.mlx_dtype, kdt: mlx.mlx_dtype) !void {
+    return idxFillWithCandidates(k, f, rng, qdt, kdt, 0);
+}
+
+fn idxFillWithCandidates(k: anytype, f: Fill, rng: std.Random, qdt: mlx.mlx_dtype, kdt: mlx.mlx_dtype, blocks: usize) !void {
     const L = k.shape.rows;
     const nb = k.shape.n;
     const ih = k.p.ih;
@@ -795,7 +799,7 @@ pub fn idxFill(k: anytype, f: Fill, rng: std.Random, qdt: mlx.mlx_dtype, kdt: ml
     const q = try k.add(qdt, &.{ L, ih, ihd });
     const keys = try k.add(kdt, &.{ nb, ihd });
     const w = try k.add(act, &.{ L, ih });
-    const meta = try k.add(.int32, &.{2});
+    const meta = try k.add(.int32, &.{2 + L * blocks});
     const wsc = try k.add(.float32, &.{1});
     kit.uniform(rng, q, -2, 2);
     kit.uniform(rng, keys, -2, 2);
@@ -803,6 +807,9 @@ pub fn idxFill(k: anytype, f: Fill, rng: std.Random, qdt: mlx.mlx_dtype, kdt: ml
     // Every query sees most groups; the last few are past the latest ones' reach.
     meta[1] = 1;
     meta[0] = @floatFromInt(nb -| L -| 3);
+    for (0..L) |l| for (0..blocks) |b| {
+        meta[2 + l * blocks + b] = if (b == 0) 0 else if (l % 2 == 0) @floatFromInt((nb - 1) / 8) else -1;
+    };
     wsc[0] = 1 / @sqrt(@as(f64, @floatFromInt(ihd * ih)));
     switch (f) {
         .random => {},
@@ -850,23 +857,27 @@ const IdxScore = struct {
 };
 
 const IdxTile = struct {
-    pub const Params = struct { ih: usize = IH };
+    pub const Params = struct { ih: usize = IH, candidates: bool = false };
     const KT = 64;
+    const blocks: usize = 2;
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows == 0 or s.n == 0 or p.ih % 8 != 0 or p.ih > 128 or s.k % 8 != 0) return null;
-        var g = metal.Geometry{ .grid = .{ ci((s.n + KT - 1) / KT * 128), ci(s.rows), 1 }, .tg = .{ 128, 1, 1 } };
+        const cols = if (p.candidates) blocks * 8 else s.n;
+        var g = metal.Geometry{ .grid = .{ ci((cols + KT - 1) / KT * 128), ci(s.rows), 1 }, .tg = .{ 128, 1, 1 } };
+        if (p.candidates) g.poison = -inf;
         g.out(&.{ ci(s.rows), ci(s.n) }, .float32);
         g.int("IH", p.ih);
         g.int("IHD", s.k);
         g.int("KT", KT);
+        g.int("CAND", if (p.candidates) blocks else 0);
         g.dtype("T", act);
         return g;
     }
 
     pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
         // The wrapper casts q to the keys' dtype (exact: the rope kernel rounded it there).
-        try idxFill(k, f, rng, act, act);
+        try idxFillWithCandidates(k, f, rng, act, act, if (k.p.candidates) blocks else 0);
     }
 
     pub fn count(_: Params, s: Shape) usize {
@@ -875,6 +886,14 @@ const IdxTile = struct {
 
     pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
         try idxCompute(k, out, mag, sum);
+        if (!k.p.candidates) return;
+        const nb = k.shape.n;
+        for (0..k.shape.rows) |l| for (0..nb) |n| {
+            const block: f64 = @floatFromInt(n / 8);
+            for (k.in(3)[2 + l * blocks ..][0..blocks]) |id| {
+                if (block == id) break;
+            } else out[l * nb + n] = -inf;
+        };
     }
 };
 
@@ -1388,7 +1407,7 @@ pub const RopeTail = struct {
         g.out(&.{ ci(s.rows), ci(s.n), ci(s.k) }, p.ot);
         g.int("RD", RD);
         g.int("ROW", s.n * s.k);
-        g.int("QK", @intFromEnum(p.qk));
+        g.int("QK", @backingInt(p.qk));
         g.dtype("T", act);
         g.dtype("OT", p.ot);
         return g;
@@ -4205,10 +4224,10 @@ const MxBank = struct {
 
 const MoeGuSm = struct {
     pub const Params = struct { bits: u32, gs: usize = 64, sbits: u32 = 8, sgs: usize = 64, smx: bool = false, topk: usize = TOPK, experts: usize = 8, lim: f64 = 10 };
-    const NSG = v41.moe_sm_nsg;
-    const RPS = v41.moe_sm_rps;
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        const NSG = v41.moeSmGroups(true, p.bits, p.gs, p.sbits, p.sgs, p.smx);
+        const RPS = v41.moe_sm_nsg * v41.moe_sm_rps / NSG;
         const vpw: usize = switch (p.bits) {
             2, 4, 8 => 32 / p.bits,
             3, 5 => 8,
@@ -4217,7 +4236,7 @@ const MoeGuSm = struct {
         };
         const sgs: usize = if (p.smx) 32 else p.sgs;
         if (s.rows < 2 or s.rows > 6 or p.topk > p.experts or s.n == 0 or s.n % (NSG * RPS) != 0 or s.k % p.gs != 0 or s.k % sgs != 0 or p.gs % vpw != 0) return null;
-        var g = metal.Geometry{ .grid = .{ 32 * NSG, ci(s.rows * p.topk + 1), ci(s.n / (NSG * RPS)) }, .tg = .{ 32 * NSG, 1, 1 } };
+        var g = metal.Geometry{ .grid = .{ ci(32 * NSG), ci(s.rows * p.topk + 1), ci(s.n / (NSG * RPS)) }, .tg = .{ ci(32 * NSG), 1, 1 } };
         g.out(&.{ ci(s.rows * (p.topk + 1)), ci(s.n) }, act);
         g.int("NSG", NSG);
         g.int("RPS", RPS);
@@ -5003,6 +5022,15 @@ pub fn register(set: *kc.Set) !void {
         .served = &.{ .{ .rows = 17, .n = 300, .k = IHD }, .{ .rows = 24, .n = 200, .k = IHD } },
         .known = relu_nan,
     });
+    try kit.add(set, IdxTile, &tile_l, .{ .candidates = true }, .{
+        .name = "dsv41 idx_tile (candidate blocks)",
+        .accum = .f32,
+        .depth = depthIdx,
+        .out = .f32,
+        .tiles = .{ .{}, .{ .size = IdxTile.KT }, .{} },
+        .served = &.{ .{ .rows = 2, .n = 131, .k = IHD }, .{ .rows = 6, .n = 257, .k = IHD } },
+        .known = relu_nan,
+    });
     try kit.add(set, IdxNax, &idx_nax_l, .{}, .{
         .name = "dsv41 idx_nax (wide indexer, NAX matmul2d)",
         .accum = .f32,
@@ -5199,6 +5227,7 @@ pub fn register(set: *kc.Set) !void {
         .{ 2, 64, true },
         .{ 2, 128, true },
         .{ 3, 64, true },
+        .{ 3, 64, false },
         .{ 4, 32, false },
         .{ 6, 64, false },
         .{ 8, 64, false },
@@ -5398,14 +5427,14 @@ fn registerStreamed(set: *kc.Set) !void {
     // The twin's served launches (`gemv_twin.choices`) on the indexer's weights_proj (32 x 5120) and wk (128 x 512);
     // Engram's wkv (25600 x 6144) by its plan's class at 4096 x 1024 (the same MLX tiling: bm 8, bn 1).
     const twins = .{
-        .{ 32, 5120, gtwin.Variant{ .nr = 1, .tm = 4, .bm = 1 }, &[_]Shape{ .{ .rows = 2, .n = 32, .k = 5120 }, .{ .rows = 5, .n = 32, .k = 5120 } } , 1024 },
-        .{ 32, 5120, gtwin.Variant{ .nr = 1, .tm = 1, .bm = 1 }, &[_]Shape{.{ .rows = 6, .n = 32, .k = 5120 }} , 1024 },
+        .{ 32, 5120, gtwin.Variant{ .nr = 1, .tm = 4, .bm = 1 }, &[_]Shape{ .{ .rows = 2, .n = 32, .k = 5120 }, .{ .rows = 5, .n = 32, .k = 5120 } }, 1024 },
+        .{ 32, 5120, gtwin.Variant{ .nr = 1, .tm = 1, .bm = 1 }, &[_]Shape{.{ .rows = 6, .n = 32, .k = 5120 }}, 1024 },
         .{ 128, 512, gtwin.Variant{ .nr = 1, .tm = 4, .bm = 4 }, &[_]Shape{ .{ .rows = 2, .n = 128, .k = 512 }, .{ .rows = 5, .n = 128, .k = 512 } }, 928 },
-        .{ 128, 512, gtwin.Variant{ .nr = 1, .tm = 1, .bm = 4 }, &[_]Shape{.{ .rows = 6, .n = 128, .k = 512 }} , 1024 },
-        .{ 4096, 1024, gtwin.Variant{ .nr = 2, .tm = 1, .bm = 8 }, &[_]Shape{.{ .rows = 2, .n = 4096, .k = 1024 }} , 1024 },
-        .{ 4096, 1024, gtwin.Variant{ .nr = 3, .tm = 1, .bm = 4 }, &[_]Shape{.{ .rows = 3, .n = 4096, .k = 1024 }} , 1024 },
-        .{ 4096, 1024, gtwin.Variant{ .nr = 4, .tm = 1, .bm = 8 }, &[_]Shape{.{ .rows = 4, .n = 4096, .k = 1024 }} , 1024 },
-        .{ 4096, 1024, gtwin.Variant{ .nr = 3, .tm = 2, .bm = 8, .ilv = true }, &[_]Shape{ .{ .rows = 5, .n = 4096, .k = 1024 }, .{ .rows = 6, .n = 4096, .k = 1024 } } , 1024 },
+        .{ 128, 512, gtwin.Variant{ .nr = 1, .tm = 1, .bm = 4 }, &[_]Shape{.{ .rows = 6, .n = 128, .k = 512 }}, 1024 },
+        .{ 4096, 1024, gtwin.Variant{ .nr = 2, .tm = 1, .bm = 8 }, &[_]Shape{.{ .rows = 2, .n = 4096, .k = 1024 }}, 1024 },
+        .{ 4096, 1024, gtwin.Variant{ .nr = 3, .tm = 1, .bm = 4 }, &[_]Shape{.{ .rows = 3, .n = 4096, .k = 1024 }}, 1024 },
+        .{ 4096, 1024, gtwin.Variant{ .nr = 4, .tm = 1, .bm = 8 }, &[_]Shape{.{ .rows = 4, .n = 4096, .k = 1024 }}, 1024 },
+        .{ 4096, 1024, gtwin.Variant{ .nr = 3, .tm = 2, .bm = 8, .ilv = true }, &[_]Shape{ .{ .rows = 5, .n = 4096, .k = 1024 }, .{ .rows = 6, .n = 4096, .k = 1024 } }, 1024 },
     };
     inline for (twins) |tw| {
         const l = comptime twinLaunch(tw[0], tw[1], tw[2], tw[4]);
@@ -5515,6 +5544,47 @@ fn held(x: A) A {
     var o = mlx.mlx_array_new();
     _ = mlx.mlx_array_set(&o, x);
     return o;
+}
+
+test "kernel contract dsv41: packed 3-bit MoE matches byte unpacking bit for bit" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const reference = "#define DSV41_PACKED_AFFINE3 0\n" ++ v41.MOE_HEADER;
+    inline for (.{ .{ MoeGuSm, &gu_l, &gu_sm_l }, .{ MoeDnSm, &dn_l, &dn_sm_l } }) |entry| {
+        const D = entry[0];
+        for ([_]usize{ 1, 2, 6 }) |rows| {
+            const l = if (rows == 1) entry[1] else entry[2];
+            const packed_kern = try v41.buildKernel(l.name, l.inputs, l.outputs, l.source, v41.MOE_HEADER);
+            defer _ = mlx.mlx_fast_metal_kernel_free(packed_kern);
+            const bytes = try v41.buildKernel(if (rows == 1) entry[1].name ++ "_byte" else entry[2].name ++ "_byte", l.inputs, l.outputs, l.source, reference);
+            defer _ = mlx.mlx_fast_metal_kernel_free(bytes);
+            for ([_]bool{ false, true }) |smx| {
+                var sc = v41.Scope.init(a, mlx.gpuStream());
+                defer sc.deinit();
+                const K = 256;
+                const N = 64;
+                // The single-row kernel reads the first token of the same fixture layout.
+                var c = kit.Case(D).init(a, entry[2], .{ .bits = 3, .smx = smx });
+                defer c.deinit();
+                try std.testing.expect(try c.prepare(.{ .rows = @max(2, rows), .n = N, .k = K }, .random, 7));
+                const qp: v41.QuantParams = .{ .bits = 3, .group_size = 64 };
+                const sqp: v41.QuantParams = if (smx) .{ .bits = 8, .group_size = 32, .mode = .mxfp8 } else .{ .bits = 8, .group_size = 64 };
+                const shape: []const c_int = if (D == MoeGuSm) &.{ ci(rows * (TOPK + 1)), N } else &.{ ci(rows), HC, N };
+                const args = c.args[0..l.inputs.len];
+                const expected = if (rows == 1)
+                    try v41.moeKernel(&sc, bytes, args, shape, act, qp, sqp, K, N, TOPK)
+                else
+                    try v41.moeSmKernel(&sc, bytes, args, shape, act, qp, sqp, K, N, TOPK, rows);
+                const actual = if (rows == 1)
+                    try v41.moeKernel(&sc, packed_kern, args, shape, act, qp, sqp, K, N, TOPK)
+                else
+                    try v41.moeSmKernel(&sc, packed_kern, args, shape, act, qp, sqp, K, N, TOPK, rows);
+                const expected_words = try a.dupe(u8, try c.rig.bytesOf(&.{expected}));
+                defer a.free(expected_words);
+                try std.testing.expectEqualSlices(u8, expected_words, try c.rig.bytesOf(&.{actual}));
+            }
+        }
+    }
 }
 
 test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte for byte" {
@@ -5796,6 +5866,23 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
         const r = try ours(IdxTile, a, &tile_l, .{}, .{ .rows = 18, .n = 200, .k = IHD });
         try Expect.same(r.c, r.bytes, &.{try v41.indexScoresTiled(&sc, m, r.c.args[0], r.c.args[1], r.c.args[2], @floatCast(r.c.in(4)[0]), @intFromFloat(r.c.in(3)[0]), @intFromFloat(r.c.in(3)[1]))});
     }
+    {
+        const shape: Shape = .{ .rows = 2, .n = 131, .k = IHD };
+        const r = try ours(IdxTile, a, &tile_l, .{ .candidates = true }, shape);
+        const cols = (shape.n + 7) / 8;
+        var ids: [shape.rows * IdxTile.blocks]i32 = undefined;
+        var mask: [shape.rows * cols]i32 = @splat(0);
+        const meta = r.c.in(3);
+        for (&ids, meta[2..], 0..) |*id, v, i| {
+            const row = i / IdxTile.blocks;
+            // An unreachable selected ID still occupies a candidate slot.
+            id.* = if (v >= 0) @intFromFloat(v) else 1;
+            if (v >= 0) mask[row * cols + @as(usize, @intCast(id.*))] = 1;
+        }
+        const chosen = try sc.ints(&ids, &.{ ci(shape.rows), IdxTile.blocks });
+        const reach = try sc.astype(try sc.ints(&mask, &.{ ci(shape.rows), ci(cols) }), .bool_);
+        try Expect.same(r.c, r.bytes, &.{try v41.candidateScoresTiled(&sc, m, r.c.args[0], r.c.args[1], r.c.args[2], @floatCast(r.c.in(4)[0]), @intFromFloat(meta[0]), @intFromFloat(meta[1]), chosen, reach)});
+    }
     if (m.idx_nax_kernel != null) {
         const r = try ours(IdxNax, a, &idx_nax_l, .{}, .{ .rows = 18, .n = 200, .k = IHD });
         try Expect.same(r.c, r.bytes, &.{try v41.indexScoresNax(&sc, m, r.c.args[0], r.c.args[1], r.c.args[2], @floatCast(r.c.in(4)[0]), @intFromFloat(r.c.in(3)[0]), @intFromFloat(r.c.in(3)[1]))});
@@ -5844,7 +5931,7 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
             try Expect.same(r.c, r.bytes, &.{try v41.moeKernel(&sc, m.moe_dn_kernel, r.c.args[0..11], &.{ 1, HC, 64 }, act, qp, sqp, 256, 64, TOPK)});
         }
     }
-    inline for (.{ .{ 2, true }, .{ 3, true }, .{ 4, false } }) |cfg| {
+    inline for (.{ .{ 2, true }, .{ 3, true }, .{ 3, false }, .{ 4, false } }) |cfg| {
         const bits = cfg[0];
         const smx = cfg[1];
         const qp: v41.QuantParams = .{ .bits = bits, .group_size = 64 };
@@ -5919,9 +6006,21 @@ test "kernel contract dsv41: moe_gu/dn and moe_sm kernels pass gates 1-4" {
             try mine.append(a, k);
         }
     }
-    try std.testing.expectEqual(@as(usize, 18), mine.items.len);
+    try std.testing.expectEqual(@as(usize, 20), mine.items.len);
     var t: kc.gates.Tally = .{};
     try kc.gates.runAll(a, mine.items, 0xc0de, &t);
     try std.testing.expectEqual(mine.items.len, t.passed);
     try std.testing.expectEqual(@as(usize, 0), t.problems());
+}
+
+test "kernel contract dsv41: 3-bit affine verification splits gate-up work across eight SIMD groups" {
+    const t = std.testing;
+    const shape: Shape = .{ .rows = 6, .n = 2304, .k = 5120 };
+    const gu = MoeGuSm.geometry(.{ .bits = 3 }, shape).?;
+    try t.expectEqual(@as(c_int, 256), gu.tg[0]);
+    try t.expectEqual(@as(c_int, 288), gu.grid[2]);
+    for ([_]MoeGuSm.Params{ .{ .bits = 3, .smx = true }, .{ .bits = 2 }, .{ .bits = 3, .gs = 128 } }) |p| {
+        try t.expectEqual(@as(c_int, 64), MoeGuSm.geometry(p, shape).?.tg[0]);
+    }
+    try t.expectEqual(@as(c_int, 64), MoeDnSm.geometry(.{ .bits = 3 }, .{ .rows = 6, .n = 5120, .k = 2304 }).?.tg[0]);
 }

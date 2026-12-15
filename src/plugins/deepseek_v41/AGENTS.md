@@ -38,7 +38,7 @@ Disk and resident lookups must return identical raw codes, scales and biases. Se
 - `decode/moe_fp4.zig`: the MoE's two launches over mxfp4 routed experts (the Lossless pack), rows 1..6, built only
   without NAX (unmeasured on M5); `moe_up` / `moe_down` (NAX only) serve the affine 2/3-bit packs at group 64 or
   128 (the expert-pruned packs are 2-bit g128). Off-NAX affine packs run `moe_gu`/`moe_dn` at `L = 1` and slot-major
-  `moe_gu_sm`/`moe_dn_sm` (`NSG=2, RPS=4`, 1-pair-at-a-time shared MXFP8 loop for M1/M2 occupancy) at `L = 2..6`
+  `moe_gu_sm`/`moe_dn_sm` (eight output rows per group, one per SIMD group for 3-bit g64 gate/up with affine 8-bit g64 shared) at `L = 2..6`
   over 2/3/4/5/6/8-bit affine + MXFP8/affine shared; `blockTail` fuses `attnDecodePartials -> wo_a -> ffnInFused -> ffnDecode` at `L = 1`.
   Otherwise `routed` runs: from `ROWS_SORTED_MIN` rows its routes sorted by expert through `gather_rows` (`routedRows`,
   using pre-built `e.views`), each expert read once for up to four of its routes, and from `ROUTES_SORTED_QMM` routes

@@ -1,3 +1,7 @@
+#ifndef DSV41_PACKED_AFFINE3
+#define DSV41_PACKED_AFFINE3 1
+#endif
+
 template <int BITS, int GS, int K, int R, bool MX, typename X, typename S>
 inline void dsv41_dots(const device uint32_t* w, const device S* sc, const device S* bi, thread const size_t* rows,
                        const device X* x, uint lane, thread float* acc) {
@@ -82,6 +86,27 @@ inline void dsv41_dots(const device uint32_t* w, const device S* sc, const devic
       }
       for (int r = 0; r < R; ++r) {
         const device uint8_t* wb = w8 + rows[r] * KB + size_t(pk) * 6;
+        // Each lane reads three aligned halfwords. Only values 5 and 10 cross a word boundary.
+#if DSV41_PACKED_AFFINE3
+        const ushort3 v = ushort3(*reinterpret_cast<const device packed_ushort3*>(wb));
+        float dq = 0.0f;
+        dq += (v[0] & 0x0007) * xp[0];
+        dq += (v[0] & 0x0038) * xp[1];
+        dq += (v[0] & 0x01c0) * xp[2];
+        dq += ((v[0] & 0x0e00) >> 8) * xp[3];
+        dq += ((v[0] & 0x7000) >> 8) * xp[4];
+        dq += (((uint(v[0]) | (uint(v[1]) << 16)) >> 8) & 0x380) * xp[5];
+        dq += (v[1] & 0x001c) * xp[6];
+        dq += (v[1] & 0x00e0) * xp[7];
+        dq += ((v[1] & 0x0700) >> 8) * xp[8];
+        dq += ((v[1] & 0x3800) >> 8) * xp[9];
+        dq += (((uint(v[1]) | (uint(v[2]) << 16)) >> 8) & 0x1c0) * xp[10];
+        dq += (v[2] & 0x000e) * xp[11];
+        dq += (v[2] & 0x0070) * xp[12];
+        dq += (v[2] & 0x0380) * xp[13];
+        dq += ((v[2] & 0x1c00) >> 8) * xp[14];
+        dq += ((v[2] & 0xe000) >> 8) * xp[15];
+#else
         float dq = 0.0f;
         for (int p = 0; p < 2; ++p) {
           const device uint8_t* wp = wb + p * 3;
@@ -95,6 +120,7 @@ inline void dsv41_dots(const device uint32_t* w, const device S* sc, const devic
           dq += (wp[2] & 0x1c) * xp[o + 6];
           dq += (wp[2] & 0xe0) * xp[o + 7];
         }
+#endif
         acc[r] += float(sc[rows[r] * KG + gi]) * dq + float(bi[rows[r] * KG + gi]) * xs;
       }
     }
@@ -141,4 +167,44 @@ inline void dsv41_dots(const device uint32_t* w, const device S* sc, const devic
     }
   }
   for (int r = 0; r < R; ++r) acc[r] = metal::simd_sum(acc[r]);
+}
+
+#ifndef DSV41_REUSE_AFFINE_SHARED
+#define DSV41_REUSE_AFFINE_SHARED 1
+#endif
+
+// Make each packed weight and its affine parameters available to all tokens before advancing the lane.
+template <int K, int L, typename X, typename S>
+inline void dsv41_affine8_shared(const device uint32_t* w, const device S* sc, const device S* bi,
+                                  thread const size_t (&rows)[2], const device X* x, uint lane,
+                                  thread float (&acc)[2][L]) {
+  constexpr int KW = K / 4, KG = K / 64, R = 2;
+  for (int r = 0; r < R; ++r)
+    for (int t = 0; t < L; ++t) acc[r][t] = 0.0f;
+  for (int pk = int(lane); pk < KW; pk += 32) {
+    const int kb = pk * 4, gi = kb / 64;
+    uint q[R];
+    float s[R], b[R];
+    for (int r = 0; r < R; ++r) {
+      q[r] = w[rows[r] * KW + size_t(pk)];
+      s[r] = float(sc[rows[r] * KG + gi]);
+      b[r] = float(bi[rows[r] * KG + gi]);
+    }
+    for (int t = 0; t < L; ++t) {
+      const device X* xt = x + size_t(t) * K + kb;
+      float xp[4], xs = 0.0f;
+      for (int i = 0; i < 4; ++i) {
+        const float v = float(xt[i]);
+        xs += v;
+        xp[i] = v * (1.0f / float(uint(1) << (8 * i)));
+      }
+      for (int r = 0; r < R; ++r) {
+        float dq = 0.0f;
+        for (int i = 0; i < 4; ++i) dq += xp[i] * float(q[r] & (uint(0xff) << (8 * i)));
+        acc[r][t] += s[r] * dq + b[r] * xs;
+      }
+    }
+  }
+  for (int r = 0; r < R; ++r)
+    for (int t = 0; t < L; ++t) acc[r][t] = metal::simd_sum(acc[r][t]);
 }

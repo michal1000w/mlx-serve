@@ -1,4 +1,4 @@
-// Slot-major multi-row decode MoE gate+up+SwiGLU (L = 2..6): NSG=2 simdgroups/TG, RPS=4 rows/SG.
+// Slot-major multi-row decode MoE gate+up+SwiGLU (L = 2..6): eight output rows per threadgroup.
 // Tokens vary fastest within each routed slot; a single shared slice (u == NROWS * TOPK) reads sw once across all NROWS.
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
@@ -61,6 +61,16 @@ if (u < uint(NROWS * TOPK)) {
           out[size_t(t * (TOPK + 1) + TOPK) * N + n0 + r] = T((g * (g < 0.0f ? y : 1.0f - y)) * up);
         }
       }
+    }
+  } else if constexpr (DSV41_REUSE_AFFINE_SHARED && NSG == 8 && RPS == 1 && BITS == 3 && GS == 64 && !SMX && SBITS == 8 && SGS == 64) {
+    const size_t pair[2] = {rows[0], rows[1]};
+    float a[2][NROWS];
+    dsv41_affine8_shared<K, NROWS>(sw, sscales, sbiases, pair, x, lane, a);
+    if (lane == 0) for (int t = 0; t < NROWS; ++t) {
+      float g = float(T(a[0][t])), up = float(T(a[1][t]));
+      if (lim[0] > 0.0f) { g = metal::min(g, lim[0]); up = metal::clamp(up, -lim[0], lim[0]); }
+      const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(g)));
+      out[size_t(t * (TOPK + 1) + TOPK) * N + n0] = T((g * (g < 0.0f ? y : 1.0f - y)) * up);
     }
   } else {
     for (int t = 0; t < NROWS; ++t) {

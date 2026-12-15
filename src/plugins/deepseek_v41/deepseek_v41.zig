@@ -1660,6 +1660,11 @@ pub const GatherAttn = struct {
     }
 };
 
+fn indexTileEligible(rows: usize, nb: usize, ih: usize, ihd: usize, dtype: mlx.mlx_dtype) bool {
+    return (rows > region_rows or (nb >= 256 and dtype != .float32)) and
+        nb > 0 and ih % 8 == 0 and ih <= 128 and ihd % 8 == 0;
+}
+
 /// The indexer's scores `[L, nb]`: sum over heads of weight * relu(q_h . k_n),
 /// a weight being its projection in f32 times `wsc`, keys read in their cached
 /// dtype, -inf past the groups row l's query sees ((p0 + l + 1) / ratio).
@@ -3378,6 +3383,7 @@ pub fn clampedSwiglu(sc: *Scope, gate: A, up: A, limit: f32) !A {
 pub const Shared = struct {
     topk: A = none, // [L, k] compressed indices, -1 = none
     cand: A = none, // [L, n_blocks] candidate blocks
+    cand_ids: A = none, // [L, candidate_topk_blocks] IDs for the Metal tiled scorer
     img: A = none, // [L] bool: the rows inside an image span (`Spans.img` for this span)
     /// A replay tail's first position: the window band stops there, the decode-width graphs are skipped and no
     /// compressor runs (the split layer's read the whole chunk).
@@ -3799,7 +3805,7 @@ pub fn indexScores(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights: A, 
     const nb = dim(keys, 0);
     const ih = dim(q, 1);
     const ihd = dim(q, 2);
-    if ((L > region_rows or (nb >= 256 and mlx.mlx_array_dtype(keys) != .float32)) and nb > 0 and ih % 8 == 0 and ih <= 128 and ihd % 8 == 0)
+    if (indexTileEligible(L, nb, ih, ihd, mlx.mlx_array_dtype(keys)))
         return indexScoresTiled(sc, m, q, keys, weights, wscale, p0, ratio);
     return indexScoresScalar(sc, m, q, keys, weights, wscale, p0, ratio);
 }
@@ -3841,20 +3847,26 @@ pub fn indexScoresNax(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights: 
 }
 
 pub fn indexScoresTiled(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights: A, wscale: f32, p0: usize, ratio: usize) !A {
+    const meta = try sc.ints(&.{ ci(p0), ci(ratio) }, &.{2});
+    return indexScoresTile(sc, m, q, keys, weights, wscale, meta, 0);
+}
+
+fn indexScoresTile(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights: A, wscale: f32, meta: A, candidate_blocks: usize) !A {
     const L = dim(q, 0);
     const nb = dim(keys, 0);
     const dt = mlx.mlx_array_dtype(keys);
     const kt: usize = if (dt == .float32) 32 else 64; // the staged tile stays at 16 KB
-    const meta = try sc.ints(&.{ @intCast(p0), @intCast(ratio) }, &.{2});
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(nb) }, 2, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci((nb + kt - 1) / kt * 128), ci(L), 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(((if (candidate_blocks > 0) candidate_blocks * 8 else nb) + kt - 1) / kt * 128), ci(L), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "IH", ci(dim(q, 1))));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "IHD", ci(dim(q, 2))));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KT", ci(kt)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "CAND", ci(candidate_blocks)));
+    if (candidate_blocks > 0) try mlx.check(mlx.mlx_fast_metal_kernel_config_set_init_value(cfg, -std.math.inf(f32)));
     const inputs = [_]A{ try sc.astype(q, dt), keys, weights, meta, try sc.keep(mlx.mlx_array_new_data(&[_]f32{wscale}, &[_]c_int{1}, 1, .float32)) };
     const iv = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
     defer _ = mlx.mlx_vector_array_free(iv);
@@ -3863,6 +3875,22 @@ pub fn indexScoresTiled(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, m.idx_tile_kernel, iv, cfg, sc.s));
     var o = mlx.mlx_array_new();
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
+}
+
+fn candidateTileEligible(rows: usize, nb: usize, ih: usize, ihd: usize, dtype: mlx.mlx_dtype, block_size: usize, keep_blocks: usize) bool {
+    return rows <= dkern.max_rows and block_size == 8 and
+        keep_blocks <= nb / (4 * 8) and dtype == .bfloat16 and
+        indexTileEligible(rows, nb, ih, ihd, dtype);
+}
+
+pub fn candidateScoresTiled(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights: A, wscale: f32, p0: usize, ratio: usize, chosen: A, mask: A) !A {
+    const active = try sc.takeAlong(mask, chosen, -1);
+    const ids = try sc.where(active, chosen, try sc.i(-1));
+    const pos = try sc.ints(&.{ ci(p0), ci(ratio) }, &.{2});
+    const meta = try sc.concat(&.{ pos, try sc.reshape(ids, &.{-1}) }, 0);
+    // The source top-k supplies unique block IDs, so each output key has one writer.
+    // Keep the original key extent for top-k ties.
+    return indexScoresTile(sc, m, q, keys, weights, wscale, meta, dim(chosen, 1));
 }
 
 pub fn indexScoresScalar(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights: A, wscale: f32, p0: usize, ratio: usize) !A {
@@ -4274,20 +4302,27 @@ fn indexerQ(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0: u
     if (try indexerFused(sc, m, li, w, q, keys, p0, r, sh)) |picks| return picks;
     const wscale = 1.0 / @sqrt(@as(f32, @floatFromInt(ihd))) / @sqrt(@as(f32, @floatFromInt(ih)));
     // A query sees the groups that end at or before it.
-    var scores = try indexScores(sc, m, q, keys, w, wscale, p0, r); // [L, nb]
+    const cand_src = c.dsv41_candidate_source;
+    const sparse = cand_src >= 0 and li > @as(usize, @intCast(cand_src)) and sh.cand_ids.ctx != null and sh.cand.ctx != null and
+        mlx.streamIsGpu(sc.s) and !device.naxAvailable() and device.deviceGeneration().gen >= 15 and
+        candidateTileEligible(L, nb, ih, ihd, mlx.mlx_array_dtype(keys), c.dsv41_candidate_block_size, c.dsv41_candidate_topk_blocks);
+    var scores = if (sparse)
+        try candidateScoresTiled(sc, m, q, keys, w, wscale, p0, r, sh.cand_ids, sh.cand)
+    else
+        try indexScores(sc, m, q, keys, w, wscale, p0, r);
     const lens_h = try sc.a.alloc(i32, L);
     defer sc.a.free(lens_h);
     for (lens_h, 0..) |*v, l| v.* = @intCast((p0 + l + 1) / r);
     const lens_i = try sc.ints(lens_h, &.{ ci(L), 1 });
     const ninf = try sc.f(-std.math.inf(f32));
 
-    const cand_src = c.dsv41_candidate_source;
     const bs: usize = c.dsv41_candidate_block_size;
     const n_blocks = (nb + bs - 1) / bs;
     const kb: usize = c.dsv41_candidate_topk_blocks;
     if (cand_src >= 0 and li == @as(usize, @intCast(cand_src)) and n_blocks <= kb) {
         // Every block is kept; the ones it would mask are all -inf in the later sources too (same ratio).
         sh.cand = none;
+        sh.cand_ids = none;
     } else if (cand_src >= 0 and li == @as(usize, @intCast(cand_src))) {
         var padded = scores;
         if (n_blocks * bs > nb) padded = try sc.concat(&.{ scores, try sc.broadcast(ninf, &.{ ci(L), ci(n_blocks * bs - nb) }) }, -1);
@@ -4297,10 +4332,11 @@ fn indexerQ(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0: u
         const bidx = try sc.reshape(try sc.arange(0, n_blocks), &.{ 1, ci(n_blocks) });
         blocks = try sc.where(try sc.op2(mlx.mlx_equal, try sc.astype(bidx, .float32), last), try sc.f(std.math.inf(f32)), blocks);
         const chosen = try topkRows(sc, m, blocks, kb);
+        sh.cand_ids = chosen;
         const reach = try sc.op2(mlx.mlx_greater, try sc.takeAlong(blocks, chosen, -1), ninf);
         var o = mlx.mlx_array_new();
         sh.cand = try sc.res(mlx.mlx_put_along_axis(&o, try sc.zeros(&.{ ci(L), ci(n_blocks) }, .bool_), chosen, reach, -1, sc.s), &o);
-    } else if (cand_src >= 0 and li > @as(usize, @intCast(cand_src)) and sh.cand.ctx != null) {
+    } else if (cand_src >= 0 and li > @as(usize, @intCast(cand_src)) and sh.cand.ctx != null and !sparse) {
         if (mlx.mlx_array_dtype(sh.cand) != .bool_) return error.Dsv41CandidateIds;
         var o = mlx.mlx_array_new();
         const rep = try sc.res(mlx.mlx_repeat_axis(&o, sh.cand, ci(bs), -1, sc.s), &o);
@@ -4330,7 +4366,10 @@ fn indexerFused(sc: *Scope, m: *Dsv41Model, li: usize, w: A, q: A, keys: A, p0: 
     const scores = (try dkern.idx_score.scores(sc, m, ks, q, w, keys, p0, r, if (cand.ctx != null) cand else null)) orelse return null;
     const out = (try dkern.topk.select(sc, m, kt, .{ .scores = scores, .cand = cand, .p0 = p0, .ratio = r, .made = made })) orelse
         return if (cand.ctx != null) error.Dsv41CandidateIds else null;
-    if (made) sh.cand = out.cand;
+    if (made) {
+        sh.cand = out.cand;
+        sh.cand_ids = none;
+    }
     return out.picks;
 }
 
@@ -4505,15 +4544,21 @@ pub fn moeKernel(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, ins: []const A, sh
 pub const moe_sm_nsg = 2;
 pub const moe_sm_rps = 4;
 
+pub fn moeSmGroups(gu: bool, bits: usize, gs: usize, sbits: usize, sgs: usize, smx: bool) usize {
+    return if (gu and bits == 3 and gs == 64 and sbits == 8 and sgs == 64 and !smx) 8 else moe_sm_nsg;
+}
+
 pub fn moeSmKernel(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, ins: []const A, shape: []const c_int, dt: mlx.mlx_dtype, qp: QuantParams, sqp: QuantParams, K: usize, N: usize, topk: usize, nrows: usize) !A {
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, shape.ptr, shape.len, dt));
     const gu = shape.len == 2;
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32 * moe_sm_nsg, if (gu) ci(nrows * topk + 1) else ci(nrows), ci(N / (moe_sm_nsg * moe_sm_rps))));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32 * moe_sm_nsg, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSG", moe_sm_nsg));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RPS", moe_sm_rps));
+    const groups = moeSmGroups(gu, qp.bits, qp.group_size, sqp.bits, sqp.group_size, sqp.mode == .mxfp8);
+    const rows = moe_sm_nsg * moe_sm_rps / groups;
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(32 * groups), if (gu) ci(nrows * topk + 1) else ci(nrows), ci(N / (moe_sm_nsg * moe_sm_rps))));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(32 * groups), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSG", ci(groups)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RPS", ci(rows)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", ci(K)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N", ci(N)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TOPK", ci(topk)));
@@ -6209,6 +6254,8 @@ fn monoUs() i64 {
 /// layers, evaluated per layer when there are several spans.
 pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Spans, held: []A, lo: usize, hi: usize) !void {
     const n_spans = sp.xs.len;
+    var candidate_ids: A = none;
+    defer hold(&candidate_ids, none);
     // Wide spans run a layer's row-wise stages over the whole chunk, attention's core per span.
     const wide = n_spans > 1 and sp.span > region_rows and m.trace == null;
     // The kept projection outputs: a kept set no wide layer of this pass took is let go at its end.
@@ -6223,7 +6270,7 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
             defer sc.deinit();
             var x = try spanInAt(&sc, m, gpa, sp, li, k, st.verify != null);
             const a, const b = sp.bounds(k);
-            var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k], .floor = sp.floor, .img = try sp.imgSlice(&sc, a, b), .last_row = sp.floor != null and li + 1 == m.n_layers and k + 1 == n_spans and m.trace == null };
+            var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k], .cand_ids = candidate_ids, .floor = sp.floor, .img = try sp.imgSlice(&sc, a, b), .last_row = sp.floor != null and li + 1 == m.n_layers and k + 1 == n_spans and m.trace == null };
             var pre = sp.pres[k];
             x = try block(&sc, m, st, li, x, &pre, sp.p0 + k * sp.span, &sh);
             if (m.trace) |t| try t.put("stream_{d}", .{li}, x);
@@ -6231,6 +6278,7 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
             hold(&sp.pres[k], pre);
             hold(&sp.topks[k], sh.topk);
             hold(&sp.cands[k], sh.cand);
+            if (n_spans == 1) hold(&candidate_ids, sh.cand_ids);
         }
         if (li + 1 == m.n_layers) if (m.stream_tap) |t| try t.record(m.s, m.n_layers, sp.xs);
         const decode = n_spans == 1 and sp.L <= region_rows;
@@ -11115,6 +11163,92 @@ fn randIdxInputs(sc: *Scope, key: A, L: usize, nb: usize, ih: usize, ihd: usize,
     return .{ .q = if (widen_q) try sc.astype(t[0], .float32) else t[0], .keys = t[1], .w = t[2] };
 }
 
+test "dsv41 candidate tile eligibility preserves scalar index scores" {
+    try testing.expect(!candidateTileEligible(1, 255, 32, 128, .bfloat16, 8, 1));
+    try testing.expect(candidateTileEligible(1, 256, 32, 128, .bfloat16, 8, 1));
+    try testing.expect(!candidateTileEligible(1, 65535, 32, 128, .bfloat16, 8, 2048));
+    try testing.expect(candidateTileEligible(6, 65536, 32, 128, .bfloat16, 8, 2048));
+}
+
+test "dsv41 candidate index scores: exact dense mask at 64K and 128K" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    const gpa = testing.allocator;
+    var m: Dsv41Model = undefined;
+    m.idx_tile_kernel = try buildKernel("dsv41_index_tile", &IDX_INS, &.{"scores"}, IDX_TILE_SOURCE, "");
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_tile_kernel);
+    m.topk_kernel = try buildKernel("dsv41_topk", &.{"x"}, &.{"out"}, TOPK_SOURCE, TOPK_HEADER);
+    m.topk_tg = 1024;
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.topk_kernel);
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 13));
+    for ([_]usize{ 1, 6 }) |rows| for ([_]usize{ 65536, 131072 }) |p0| {
+        var sc = Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        const nb = p0 + rows;
+        const in = try randIdxInputs(&sc, key, rows, nb, 32, 128, .bfloat16, true);
+        const tie_q = try sc.broadcast(try sc.f(0), &.{ ci(rows), 32, 128 });
+        const ids = try gpa.alloc(i32, rows * 2048);
+        defer gpa.free(ids);
+        const cols = (nb + 7) / 8;
+        for (0..rows) |r| {
+            const row = ids[r * 2048 ..][0..2048];
+            for (row[0..2047], 0..) |*id, j| id.* = ci((j * 5 + r) % (cols - 1));
+            row[2047] = ci(cols - 1);
+        }
+        const chosen = try sc.ints(ids, &.{ ci(rows), 2048 });
+        var reachable: [2048]i32 = @splat(1);
+        reachable[2046] = 0;
+        const reach = try sc.broadcast(try sc.ints(&reachable, &.{2048}), &.{ ci(rows), 2048 });
+        var o = mlx.mlx_array_new();
+        const mask = try sc.res(mlx.mlx_put_along_axis(&o, try sc.zeros(&.{ ci(rows), ci(cols) }, .bool_), chosen, reach, -1, sc.s), &o);
+        var expanded = mlx.mlx_array_new();
+        const rep = try sc.res(mlx.mlx_repeat_axis(&expanded, mask, 8, -1, sc.s), &expanded);
+        const view = try sc.slice(rep, -1, 0, nb);
+        const ninf = try sc.f(-std.math.inf(f32));
+        for ([_]A{ in.q, tie_q }) |q| {
+            const dense = try indexScoresTiled(&sc, &m, q, in.keys, in.w, 0.015625, p0, 1);
+            const want = try sc.where(view, dense, ninf);
+            const got = try candidateScoresTiled(&sc, &m, q, in.keys, in.w, 0.015625, p0, 1, chosen, mask);
+            const want_scores = try hostF32(want);
+            defer gpa.free(want_scores);
+            const got_scores = try hostF32(got);
+            defer gpa.free(got_scores);
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_scores), std.mem.sliceAsBytes(got_scores));
+            const a = try hostI32(try topkRows(&sc, &m, want, 512));
+            defer gpa.free(a);
+            const b = try hostI32(try topkRows(&sc, &m, got, 512));
+            defer gpa.free(b);
+            try testing.expectEqualSlices(i32, a, b);
+        }
+        if (dkern.ubenchOn()) {
+            try mlx.check(mlx.mlx_array_eval(in.q));
+            try mlx.check(mlx.mlx_array_eval(in.keys));
+            try mlx.check(mlx.mlx_array_eval(in.w));
+            try mlx.check(mlx.mlx_array_eval(chosen));
+            try mlx.check(mlx.mlx_array_eval(view));
+            const io = std.Io.Threaded.global_single_threaded.io();
+            const iou = @import("../../sdk/util/io_util.zig");
+            var times: [2][9]u64 = undefined;
+            for (0..11) |repetition| for (0..2) |arm| {
+                const sparse = (arm + repetition) % 2 == 1;
+                var timed = Scope.init(gpa, mlx.gpuStream());
+                defer timed.deinit();
+                const t0 = iou.nowUsMonotonic(io);
+                const scores = if (sparse)
+                    try candidateScoresTiled(&timed, &m, in.q, in.keys, in.w, 0.015625, p0, 1, chosen, mask)
+                else
+                    try timed.where(view, try indexScoresTiled(&timed, &m, in.q, in.keys, in.w, 0.015625, p0, 1), ninf);
+                try mlx.check(mlx.mlx_array_eval(try topkRows(&timed, &m, scores, 512)));
+                if (repetition >= 2) times[@intFromBool(sparse)][repetition - 2] = @intCast(iou.nowUsMonotonic(io) - t0);
+            };
+            for (&times) |*t| std.mem.sort(u64, t, {}, std.sort.asc(u64));
+            std.debug.print("[dec-ubench] candidate scores plus topk R={d} pos={d}: dense {d} us, candidate {d} us\n", .{ rows, p0, times[0][4], times[1][4] });
+        }
+    };
+}
+
 fn expectF32Eq(gpa: std.mem.Allocator, want_a: A, got_a: A) !void {
     const want = try hostF32(want_a);
     defer gpa.free(want);
@@ -13197,6 +13331,73 @@ test "dsv41 ffnDecode multi-row (L = 2..6) matches composed path across quant wi
             }
             try testing.expect(@sqrt(err2 / @max(ref2, 1e-12)) < 1.5e-2);
         }
+    }
+}
+
+test "dsv41 affine shared expert row reuse preserves verify bits" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const bench = if (env.span(.DSV41_DEC_UBENCH)) |v| std.mem.eql(u8, v, "shared affine") else false;
+    const gpa = testing.allocator;
+    const d: c_int = if (bench) 5120 else 256;
+    const inter: c_int = if (bench) 2304 else 256;
+    const E: c_int = 16;
+    const k = 6;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const iou = @import("../../sdk/util/io_util.zig");
+    const f = try FfnFixture.init(gpa, E, d, inter, 3, .affine);
+    defer f.deinit(gpa);
+    const gu_opt = f.m.moe_gu_sm_kernel.?;
+    const ref_header = "#define DSV41_REUSE_AFFINE_SHARED 0\n" ++ MOE_HEADER;
+    const gu_ref = try buildKernel("dsv41_moe_gu_sm_ref", &MOE_GU_INS, &.{"out"}, MOE_GU_SM_SOURCE, ref_header);
+    defer _ = mlx.mlx_fast_metal_kernel_free(gu_ref);
+    defer f.m.moe_gu_sm_kernel = gu_opt;
+    for (2..7) |row_count| {
+        const L = ci(row_count);
+        var init_sc = Scope.init(gpa, mlx.gpuStream());
+        defer init_sc.deinit();
+        var key = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(key);
+        try mlx.check(mlx.mlx_random_key(&key, row_count));
+        var rx = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_random_normal(&rx, &.{ L, 4, d }, 3, .bfloat16, 0, 0.5, key, init_sc.s));
+        const x1 = try init_sc.keep(rx);
+        const h = try init_sc.reshape(try init_sc.slice(x1, 1, 0, 1), &.{ L, d });
+        const wts = try init_sc.broadcast(try init_sc.f(1.0 / @as(f32, k)), &.{ L, k });
+        const sp: Split = .{
+            .pre = none,
+            .post = try init_sc.broadcast(try init_sc.f(0.7), &.{ L, 4 }),
+            .comb = try init_sc.broadcast(try init_sc.f(0.25), &.{ L, 4, 4 }),
+        };
+        var route_ids: [6 * k]u32 = undefined;
+        var rng = std.Random.DefaultPrng.init(7);
+        const count: usize = if (bench) 32 else 1;
+        var ids: [32]A = undefined;
+        for (ids[0..count]) |*idx| {
+            for (route_ids[0 .. row_count * k]) |*id| id.* = rng.random().uintLessThan(u32, E);
+            idx.* = try init_sc.keep(mlx.mlx_array_new_data(&route_ids, &.{ L, k }, 2, .uint32));
+        }
+        try evalAll(&.{ x1, h, wts, sp.post, sp.comb });
+        var words: [2][]f32 = undefined;
+        var totals: [2]i64 = @splat(0);
+        const trials: usize = if (bench) 10 else 2;
+        for (0..trials) |trial| {
+            const arm = trial % 2;
+            f.m.moe_gu_sm_kernel = if (arm == 0) gu_ref else gu_opt;
+            var sc = Scope.init(gpa, mlx.gpuStream());
+            defer sc.deinit();
+            var x = x1;
+            const t0 = iou.nowUsMonotonic(io);
+            for (ids[0..count]) |idx| {
+                const z = try sc.reshape(try sc.slice(x, 1, 0, 1), &.{ L, d });
+                x = (try ffnDecode(&sc, &f.m, &f.ly, z, idx, wts, x, &sp)) orelse return error.TestUnexpectedResult;
+            }
+            try evalAll(&.{x});
+            if (trial >= 2) totals[arm] += iou.nowUsMonotonic(io) - t0;
+            if (trial < 2) words[arm] = try hostF32(x);
+        }
+        defer for (words) |w| gpa.free(w);
+        try testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(words[0])), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(words[1])));
+        if (bench) std.debug.print("[shared-affine] L={d} ref {d:.1} us opt {d:.1} us ratio {d:.3}\n", .{ L, @as(f64, @floatFromInt(totals[0])) / 128, @as(f64, @floatFromInt(totals[1])) / 128, @as(f64, @floatFromInt(totals[0])) / @as(f64, @floatFromInt(totals[1])) });
     }
 }
 

@@ -2,8 +2,15 @@ const int l = threadgroup_position_in_grid.y, n0 = threadgroup_position_in_grid.
 const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
 const int nb = keys_shape[0];
 const int seen = (meta[0] + l + 1) / meta[1];
+auto key = [&](int slot) -> int {
+  if (!CAND) return slot;
+  const int block = slot / 8;
+  if (block >= CAND) return -1;
+  const int id = meta[2 + l * CAND + block];
+  return id < 0 ? -1 : id * 8 + slot % 8;
+};
 const int end = metal::min(nb, n0 + KT);
-if (n0 >= seen) {
+if (!CAND && n0 >= seen) {
   for (int n = n0 + int(tid); n < end; n += 128) scores[size_t(l) * nb + n] = -INFINITY;
   return;
 }
@@ -12,8 +19,8 @@ using T4 = metal::vec<T, 4>;
 threadgroup T kt[KT * IHD];
 threadgroup float wt[IH], red[4][64];
 for (uint i = tid; i < KT * C4; i += 128) {
-  const int n = n0 + int(i / C4);
-  ((threadgroup T4*)kt)[i] = n < nb ? ((const device T4*)keys)[size_t(n) * C4 + i % C4] : T4(0);
+  const int n = key(n0 + int(i / C4));
+  ((threadgroup T4*)kt)[i] = n >= 0 && n < nb ? ((const device T4*)keys)[size_t(n) * C4 + i % C4] : T4(0);
 }
 if (tid < IH) wt[tid] = float(w[size_t(l) * IH + tid]) * wsc[0];
 threadgroup_barrier(metal::mem_flags::mem_threadgroup);
@@ -55,6 +62,6 @@ for (int r = 0; r < RT; ++r)
   }
 if (lane < 8)
   for (int c = 0; c < CT; ++c) {
-    const int n = n0 + int(sg) * (KT / 4) + c * 8 + col;
-    if (n < nb) scores[size_t(l) * nb + n] = n < seen ? s[c] : -INFINITY;
+    const int n = key(n0 + int(sg) * (KT / 4) + c * 8 + col);
+    if (n >= 0 && n < nb) scores[size_t(l) * nb + n] = n < seen ? s[c] : -INFINITY;
   }
