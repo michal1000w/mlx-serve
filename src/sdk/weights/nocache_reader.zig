@@ -24,6 +24,8 @@ const Desc = struct {
     /// The sequential position (`read`, `seek`, `tell`: the header parse).
     pos: u64 = 0,
     label: [:0]u8,
+    virtual_header: ?[]const u8 = null,
+    physical_payload_start: u64 = 0,
 
     fn open(path: [:0]const u8) !*Desc {
         if (comptime !builtin.os.tag.isDarwin()) return error.NoCacheUnsupported;
@@ -38,6 +40,71 @@ const Desc = struct {
         errdefer a.destroy(d);
         d.* = .{ .fd = fd, .size = @intCast(size), .label = try a.dupeSentinel(u8, path, 0) };
         return d;
+    }
+
+    /// MLX's ShapeElem is signed 32-bit. CVQ kernels consume the code bytes as a
+    /// flat buffer, so expose oversized one-dimensional blobs as two dimensions.
+    fn normalizePackedHeader(d: *Desc) !void {
+        const a = std.heap.c_allocator;
+        var length: [8]u8 = undefined;
+        if (d.size < length.len) return error.InvalidSafetensorsHeader;
+        d.readAt(&length, 0);
+        const header_len = std.mem.readInt(u64, &length, .little);
+        const max_header_len = 100_000_000; // MLX's safetensors parser limit.
+        if (header_len == 0 or header_len >= max_header_len or header_len > d.size - length.len)
+            return error.InvalidSafetensorsHeader;
+        const raw = try a.alloc(u8, header_len);
+        defer a.free(raw);
+        d.readAt(raw, length.len);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidSafetensorsHeader;
+
+        var changed = false;
+        var tensors = parsed.value.object.iterator();
+        while (tensors.next()) |entry| {
+            if (!std.mem.endsWith(u8, entry.key_ptr.*, ".cvq_v2_codes")) continue;
+            const tensor = entry.value_ptr;
+            if (tensor.* != .object) continue;
+            const dtype = tensor.object.get("dtype") orelse continue;
+            if (dtype != .string or !std.mem.eql(u8, dtype.string, "U8")) continue;
+            const shape = tensor.object.getPtr("shape") orelse continue;
+            if (shape.* != .array or shape.array.items.len != 1) continue;
+            const dim = shape.array.items[0];
+            if (dim != .integer or dim.integer <= std.math.maxInt(i32)) continue;
+            const block = 65536;
+            if (@rem(dim.integer, block) != 0 or @divExact(dim.integer, block) > std.math.maxInt(i32))
+                return error.UnsupportedPackedShape;
+            try shape.array.append(.{ .integer = block });
+            shape.array.items[0] = .{ .integer = @divExact(dim.integer, block) };
+            changed = true;
+        }
+        if (!changed) return;
+
+        var header: std.Io.Writer.Allocating = .init(a);
+        defer header.deinit();
+        try header.writer.writeAll(&length);
+        try std.json.Stringify.value(parsed.value, .{}, &header.writer);
+        const virtual_len = header.written().len - length.len;
+        if (virtual_len >= max_header_len) return error.InvalidSafetensorsHeader;
+        std.mem.writeInt(u64, header.written()[0..8], virtual_len, .little);
+        d.virtual_header = try header.toOwnedSlice();
+        d.physical_payload_start = length.len + header_len;
+    }
+
+    fn logicalSize(d: *const Desc) u64 {
+        const header = d.virtual_header orelse return d.size;
+        return d.size - d.physical_payload_start + header.len;
+    }
+
+    fn readVirtual(d: *const Desc, buf: []u8, off: u64) void {
+        const header = d.virtual_header orelse return d.readAt(buf, off);
+        if (off >= header.len)
+            return d.readAt(buf, d.physical_payload_start + (off - header.len));
+
+        const n = @min(buf.len, header.len - off);
+        @memcpy(buf[0..n], header[off..][0..n]);
+        if (n < buf.len) d.readAt(buf[n..], d.physical_payload_start);
     }
 
     fn preadAligned(d: *const Desc, dst: [*]u8, len: usize, need: usize, off: u64) void {
@@ -175,7 +242,7 @@ fn seek(ctx: ?*anyopaque, off: i64, whence: c_int) callconv(.c) c_int {
     const base: i64 = switch (whence) {
         0 => 0,
         1 => @intCast(d.pos),
-        2 => @intCast(d.size),
+        2 => @intCast(d.logicalSize()),
         else => std.debug.panic("nocache reader: {s}: seek whence {d}", .{ d.label, whence }),
     };
     d.pos = @intCast(base + off);
@@ -184,13 +251,13 @@ fn seek(ctx: ?*anyopaque, off: i64, whence: c_int) callconv(.c) c_int {
 
 fn read(ctx: ?*anyopaque, data: [*]u8, n: usize) callconv(.c) usize {
     const d = of(ctx);
-    d.readAt(data[0..n], d.pos);
+    d.readVirtual(data[0..n], d.pos);
     d.pos += n;
     return n;
 }
 
 fn readAtOffset(ctx: ?*anyopaque, data: [*]u8, n: usize, off: usize) callconv(.c) usize {
-    of(ctx).readAt(data[0..n], off);
+    of(ctx).readVirtual(data[0..n], off);
     return n;
 }
 
@@ -205,6 +272,7 @@ fn label(ctx: ?*anyopaque) callconv(.c) [*:0]const u8 {
 fn free(ctx: ?*anyopaque) callconv(.c) void {
     const d = of(ctx);
     _ = std.c.close(d.fd);
+    if (d.virtual_header) |header| std.heap.c_allocator.free(header);
     std.heap.c_allocator.free(d.label);
     std.heap.c_allocator.destroy(d);
 }
@@ -213,7 +281,20 @@ const vtable: mlx.mlx_io_vtable = .{ .is_open = isOpen, .good = isOpen, .tell = 
 
 /// `path`'s tensors past the page cache, lazily as `mlx_load_safetensors` loads them.
 pub fn loadSafetensors(tensors: *mlx.mlx_map_string_to_array, meta: *mlx.mlx_map_string_to_string, path: [*:0]const u8, s: mlx.mlx_stream) !void {
+    try loadDesc(tensors, meta, try Desc.open(std.mem.span(path)), s);
+}
+
+/// Load CVQ-v2 safetensors whose opaque U8 code payloads can exceed MLX's shape limit.
+pub fn loadPackedSafetensors(tensors: *mlx.mlx_map_string_to_array, meta: *mlx.mlx_map_string_to_string, path: [*:0]const u8, s: mlx.mlx_stream) !void {
     const d = try Desc.open(std.mem.span(path));
+    d.normalizePackedHeader() catch |err| {
+        free(d);
+        return err;
+    };
+    try loadDesc(tensors, meta, d, s);
+}
+
+fn loadDesc(tensors: *mlx.mlx_map_string_to_array, meta: *mlx.mlx_map_string_to_string, d: *Desc, s: mlx.mlx_stream) !void {
     const r = mlx.mlx_io_reader_new(d, vtable);
     defer _ = mlx.mlx_io_reader_free(r);
     try mlx.check(mlx.mlx_load_safetensors_reader(tensors, meta, r, s));
@@ -318,4 +399,65 @@ test "nocache reader: Desc.readAt matches across stack, medium, and parallel mul
     defer std.heap.page_allocator.free(aligned_got);
     d.readAt(aligned_got, 0);
     try t.expectEqualSlices(u8, image, aligned_got);
+}
+
+test "nocache reader: oversized packed codes preserve lazy companion bytes" {
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const t = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = t.tmpDir(.{});
+    defer td.cleanup();
+    var dir_buf: [512]u8 = undefined;
+    const dir = dir_buf[0..try td.dir.realPath(io, &dir_buf)];
+    const path = try std.fmt.allocPrintSentinel(t.allocator, "{s}/packed.safetensors", .{dir}, 0);
+    defer t.allocator.free(path);
+
+    const codes_len = 3068133376;
+    const hdr = "{\"w.cvq_v2_codes\":{\"dtype\":\"U8\",\"shape\":[3068133376],\"data_offsets\":[0,3068133376]},\"tail\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[3068133376,3068133379]}}";
+    const bytes = [_]u8{ 19, 51, 233 };
+    var prefix: [8 + hdr.len]u8 = undefined;
+    std.mem.writeInt(u64, prefix[0..8], hdr.len, .little);
+    @memcpy(prefix[8..], hdr);
+    try td.dir.writeFile(io, .{ .sub_path = "packed.safetensors", .data = &prefix });
+    const fd = std.c.open(path, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+    try t.expect(fd >= 0);
+    defer _ = std.c.close(fd);
+    try t.expectEqual(@as(i64, prefix.len + codes_len), std.c.lseek(fd, prefix.len + codes_len, std.c.SEEK.SET));
+    try t.expectEqual(@as(isize, bytes.len), std.c.write(fd, &bytes, bytes.len));
+
+    const d = try Desc.open(path);
+    defer free(d);
+    try d.normalizePackedHeader();
+    const virtual_header = d.virtual_header.?;
+    try t.expect(virtual_header.len != prefix.len);
+    try t.expectEqual(@as(c_int, 0), seek(d, -@as(i64, bytes.len), 2));
+    try t.expectEqual(virtual_header.len + codes_len, tell(d));
+    var got: [bytes.len]u8 = undefined;
+    try t.expectEqual(bytes.len, read(d, &got, got.len));
+    try t.expectEqualSlices(u8, &bytes, &got);
+    try t.expectEqual(bytes.len, readAtOffset(d, &got, got.len, virtual_header.len + codes_len));
+    try t.expectEqualSlices(u8, &bytes, &got);
+    var crossing: [2]u8 = undefined;
+    try t.expectEqual(@as(usize, crossing.len), readAtOffset(d, &crossing, crossing.len, virtual_header.len - 1));
+    try t.expectEqualSlices(u8, &.{ '}', 0 }, &crossing);
+
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var tensors = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(tensors);
+    var meta = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(meta);
+    try loadPackedSafetensors(&tensors, &meta, path, s);
+    var codes = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(codes);
+    try mlx.check(mlx.mlx_map_string_to_array_get(&codes, tensors, "w.cvq_v2_codes"));
+    try t.expectEqual(@as(usize, codes_len), mlx.mlx_array_size(codes));
+    try t.expectEqual(@as(usize, 2), mlx.mlx_array_ndim(codes));
+    try t.expectEqual(@as(i32, codes_len / 65536), mlx.mlx_array_shape(codes)[0]);
+    try t.expectEqual(@as(i32, 65536), mlx.mlx_array_shape(codes)[1]);
+    var tail = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(tail);
+    try mlx.check(mlx.mlx_map_string_to_array_get(&tail, tensors, "tail"));
+    try mlx.check(mlx.mlx_array_eval(tail));
+    try t.expectEqualSlices(u8, &bytes, mlx.mlx_array_data_uint8(tail).?[0..bytes.len]);
 }

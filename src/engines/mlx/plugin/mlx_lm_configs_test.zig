@@ -30,7 +30,14 @@ fn pinned(comptime file: []const u8) Case {
     return .{ .file = file, .json = @embedFile("../../../fixtures/model-configs/" ++ file ++ ".json") };
 }
 
-const cases = [_]Case{
+const ergo_cases = [_]Case{
+    pinned("ergo-cvq-v23"),
+    pinned("ergo-native-bf16"),
+    pinned("ergo-native-mxfp4"),
+    pinned("ergo-native-mxfp8"),
+};
+
+const cases = ergo_cases ++ [_]Case{
     case("mlx-community_Llama-3.2-1B-Instruct-4bit"),
     case("mlx-community_Mistral-7B-Instruct-v0.3-4bit"),
     case("mlx-community_Qwen2.5-0.5B-Instruct-4bit"),
@@ -79,15 +86,22 @@ const cases = [_]Case{
 const uncovered = [_][]const u8{
     // No mlx-lm pack of these: the configs the families pin themselves.
     "nemotron_h_puzzle",
-    "nemotron_h_omni",  "gemma4_text",
-    "embedding_gemma2", "gemma4_unified_text",
-    "qwen3_moe_text",   "qwen4_exp_text",
-    "qwen3_5_text",     "qwen3_5_moe_text",
-    "glm5_next_text",   "nemo_speechlm",
+    "nemotron_h_omni",
+    "gemma4_text",
+    "embedding_gemma2",
+    "gemma4_unified_text",
+    "qwen3_moe_text",
+    "qwen4_exp_text",
+    "qwen3_5_text",
+    "qwen3_5_moe_text",
+    "glm5_next_text",
+    "nemo_speechlm",
     "nemotron_transcribe",
     // Qwen4: pinned by the plugin's own configs (`tiny_dense`).
-    "qwen4",            "qwen4_text",
-    "qwen4_moe",        "qwen4_moe_text",
+    "qwen4",
+    "qwen4_text",
+    "qwen4_moe",
+    "qwen4_moe_text",
     // mlx-community's Nemotron-Nano-9B-v2 has a bare `Infinity`, which the legacy parse refuses too.
     "nemotron_h",
 };
@@ -100,9 +114,12 @@ fn withCopy(a: std.mem.Allocator, json: []const u8) ![]u8 {
 }
 
 fn verdict(a: std.mem.Allocator, json: []const u8) !abi.Verdict {
-    const mem: MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = json }} };
-    const dir = mem.packDir();
     const mt = try sdk_plugin.modelTypeOf(a, json);
+    const mem: MemDir = .{ .files = if (std.mem.eql(u8, mt, "ergo"))
+        (try @import("../../../plugins/ergo/config.zig").fixturePack(a, json)).files
+    else
+        &.{.{ .name = "config.json", .bytes = json }} };
+    const dir = mem.packDir();
     const table = plugin_config.claimant(mt, json, &dir) orelse return abi.Verdict.refuse(.unsupported, "no claimant");
     var p: abi.Parsed = .{};
     const v = table.parse(&dir, abi.Str.of(json), .{}, null, false, &p);
@@ -143,4 +160,25 @@ test "mlx-lm configs: a quantization_config naming a quant_method (openai/gpt-os
 
 test {
     _ = @import("../../../sdk/config/quantization_config.zig");
+}
+
+test "mlx-lm configs: Ergo plugin registration claims and parses each released layout through the served registry" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (ergo_cases) |release| {
+        const fixture = try @import("../../../plugins/ergo/config.zig").fixturePack(a, release.json);
+        const mem: MemDir = .{ .files = fixture.files };
+        const dir = mem.packDir();
+        const table = plugin_config.claimant("ergo", release.json, &dir) orelse return error.MissingErgoClaimant;
+        try testing.expectEqualStrings("ergo", table.name.slice());
+        var parsed: abi.Parsed = .{};
+        const result = table.parse(&dir, .of(release.json), .{}, null, false, &parsed);
+        if (!result.isOk()) std.debug.print("{s}: {s}\n", .{ release.file, result.why.slice() });
+        try testing.expectEqual(.ok, result.code);
+        defer table.free_parsed(&parsed);
+        try testing.expectEqual(@as(u32, 8192), parsed.shell.hidden_size);
+        try testing.expectEqual(@as(u32, 262144), parsed.shell.vocab_size);
+        try testing.expectEqual(@as(u32, 64), parsed.shell.num_hidden_layers);
+    }
 }

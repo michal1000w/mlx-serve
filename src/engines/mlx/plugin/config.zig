@@ -39,6 +39,7 @@ pub const Binding = struct {
         kv_per_token: u64 = 0,
         fixed_slot_bytes: u64 = 0,
         state_per_token: u64 = 0,
+        prefill_streams: u64 = 0,
         prefill_attn_keys: ?*const fn (p: *const abi.Parsed, seq: u64) callconv(.c) u64 = null,
     };
 
@@ -52,6 +53,7 @@ pub const Binding = struct {
             .kv_per_token = bill.kv_per_token,
             .fixed_slot_bytes = bill.fixed_slot_bytes,
             .state_per_token = bill.state_per_token,
+            .prefill_streams = bill.prefill_streams,
             .prefill_attn_keys = bill.prefill_attn_keys,
         };
     }

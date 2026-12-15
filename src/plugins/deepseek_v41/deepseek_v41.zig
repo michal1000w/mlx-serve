@@ -2246,25 +2246,22 @@ fn evalWeights(m: *Dsv41Model) !void {
 /// pages, and a pack near the RAM size had them compressed until the kernel killed the process.
 fn wireLoaded(m: *const Dsv41Model) !void {
     _ = mlx.applyWiredPolicy();
-    try submitWired(m);
+    try residency.submit(m.s);
 }
 
+const residency = @import("../../mlx/residency.zig");
+
 pub fn requireEngramWiring(target: ?usize, accepted: usize, active: u64) !void {
-    if (active == 0 or (target orelse 0) < active or accepted < active) return error.EngramResidentWiringInsufficient;
+    residency.require(target, accepted, active) catch return error.EngramResidentWiringInsufficient;
 }
 
 extern fn dsv41_wired_size() usize;
 
 pub fn confirmEngramWiring(target: usize, accepted: usize, active: u64, wired: usize, payload: u64) !void {
-    try requireEngramWiring(target, accepted, active);
-    if (wired < @max(active, payload)) return error.EngramResidentWiringInsufficient;
+    residency.confirm(target, accepted, active, wired, payload) catch return error.EngramResidentWiringInsufficient;
 }
 
-pub fn engramWiringFootprint(memory: system.MlxMemory, resources: usize, page: usize) u64 {
-    // The Metal set accounts allocation sizes, while MLX bills buffer lengths.
-    // Leave room for its 1 MiB heap and up to one page of padding per resource.
-    return memory.active +| memory.pool +| (1 << 20) +| (resources *| page);
-}
+pub const engramWiringFootprint = residency.footprint;
 
 pub fn wireEngram(m: *const Dsv41Model) !void {
     if (comptime builtin.os.tag != .macos) return error.EngramResidentUnsupported;
@@ -2273,15 +2270,7 @@ pub fn wireEngram(m: *const Dsv41Model) !void {
     try verifyEngramWiring(m, policy.target orelse return error.EngramResidentWiringInsufficient);
 }
 
-pub const EngramWiringCheck = struct {
-    verified_generation: u64,
-
-    pub fn verify(self: *EngramWiringCheck, generation: u64, context: anytype, verifyWiring: anytype) !void {
-        if (self.verified_generation == generation) return;
-        try verifyWiring(context);
-        self.verified_generation = generation;
-    }
-};
+pub const EngramWiringCheck = residency.Check;
 
 /// Reapply after bringing in the final weights, including host-owned vision arrays.
 pub fn finalizeEngramWiring(m: *Dsv41Model) !void {
@@ -2304,29 +2293,13 @@ fn verifyCurrentEngramWiring(m: *const Dsv41Model) !void {
 
 pub fn verifyEngramWiring(m: *const Dsv41Model, target: usize) !void {
     if (comptime builtin.os.tag != .macos) return error.EngramResidentUnsupported;
-    _ = mlx.mlx_clear_cache();
-    const memory = system.memoryNow();
-    const resources = mlx.metalResourceLimit();
-    if (resources == 0) return error.EngramResidentWiringInsufficient;
-    const accepted = mlx.wired_limit_shared.get().load(.acquire);
-    const footprint = engramWiringFootprint(memory, resources, std.heap.pageSize());
-    try requireEngramWiring(target, accepted, footprint);
     var payload: u64 = 0;
     for (m.engrams) |*layer| payload +|= layer.table.residentBytes();
-    if (!mlx.rebuildWiredSet(accepted)) return error.EngramResidentWiringInsufficient;
-    const wired = dsv41_wired_size();
-    try confirmEngramWiring(target, accepted, memory.active, wired, payload);
-    try submitWired(m);
-    log.info("deepseek_v41: Engram wired with model ({d} MiB in Metal residency sets, {d} MiB accepted capacity)\n", .{ wired >> 20, accepted >> 20 });
-}
-
-fn submitWired(m: *const Dsv41Model) !void {
-    const one = mlx.mlx_array_new_float(1.0);
-    defer _ = mlx.mlx_array_free(one);
-    var o = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(o);
-    try mlx.check(mlx.mlx_add(&o, one, one, m.s));
-    try mlx.check(mlx.mlx_array_eval(o));
+    const wired = residency.verify(m.s, target, payload) catch |err| switch (err) {
+        error.InsufficientMemory => return error.EngramResidentWiringInsufficient,
+        else => return err,
+    };
+    log.info("deepseek_v41: Engram wired with model ({d} MiB in Metal residency sets, {d} MiB accepted capacity)\n", .{ wired >> 20, mlx.wired_limit_shared.get().load(.acquire) >> 20 });
 }
 
 /// The arrays inside `v` (structs, optionals and arrays of them).

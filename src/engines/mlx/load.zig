@@ -107,8 +107,6 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const scanned = try residentModelDiskBytes(sch.allocator, sch.io, params.model_dir, params.config);
         break :blk residentGateBytes(scanned, params.entry.bytes_on_disk, true).?;
     });
-    try decideServedContext(params, model_bytes, ane_declined or (params.gguf == null and engines_served.aneWanted(params.config, params.ane)));
-    params.config.repro_inputs = @import("repro.zig").inputsDigest(sch.io, sch.allocator, params.model_dir);
 
     // GPU-memory pre-flight (MLX path). A Metal OOM during weight load / warmup
     // is thrown by MLX as a C++ exception that can't be caught across the C ABI,
@@ -123,17 +121,35 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // switch brings its own, and no pairing table has to decide which sidecar
     // goes with which checkpoint.
     const chosen_drafter = drafterFor(params.no_drafter, params.drafter_dir, params.config.drafter_override);
-    var in_dir_drafter: ?[]u8 = if (chosen_drafter == null)
+    const allow_sidecar = ergoAllowsSidecar(params.config, explicitSidecar(chosen_drafter)) catch |err| {
+        log.err("ergo: DSpark requires a CVQ v2.3 target\n", .{});
+        return err;
+    };
+    var in_dir_drafter: ?[]u8 = if (chosen_drafter == null and allow_sidecar)
         dflash_mod.resolveInDirDrafter(sch.io, sch.allocator, params.model_dir)
     else
         null;
     defer if (in_dir_drafter) |p| sch.allocator.free(p);
-    makeRoomInRam(sch, params.entry.id, model_bytes);
+    const sidecar = chosen_drafter orelse in_dir_drafter orelse "";
+    const ergo = params.config.isErgo();
+    if (ergo and !@import("builtin").os.tag.isDarwin()) return error.ErgoRequiresMetal;
+    var ergo_draft: ErgoDraft = .{};
+    if (ergo and sidecar.len > 0) {
+        var cfg = try dflash_mod.parseConfig(sch.io, sch.allocator, sidecar);
+        defer cfg.deinit(sch.allocator);
+        ergo_draft = try ErgoDraft.plan(params.config, &cfg, modelDiskBytes(sch.io, sidecar));
+    }
+    const mandatory_draft_bytes = if (in_dir_drafter == null) ergo_draft.peak_bytes else 0;
+    makeRoomInRam(sch, params.entry.id, model_bytes +| mandatory_draft_bytes);
     const live_before = mlxActiveBytes();
-    if (!scheduler_mod.skip_mem_preflight) {
+    if (try preflightRequired(scheduler_mod.skip_mem_preflight, ergo, mlx.WiredMode.fromEnv(env.span(.MLX_SERVE_WIRED)))) {
         const gb = 1024.0 * 1024.0 * 1024.0;
-        const sidecar: []const u8 = chosen_drafter orelse in_dir_drafter orelse "";
-        const drafter_bytes: u64 = if (sidecar.len == 0) 0 else drafterResidentBytes(modelDiskBytes(sch.io, sidecar), dflash_mod.sidecarQuantBits(sch.io, sch.allocator, sidecar));
+        const drafter_bytes = if (ergo)
+            ergo_draft.peak_bytes
+        else if (sidecar.len > 0)
+            drafterResidentBytes(modelDiskBytes(sch.io, sidecar), dflash_mod.sidecarQuantBits(sch.io, sch.allocator, sidecar))
+        else
+            0;
         const mtp_bytes, const coarse_bytes = mtpBill(sch, params);
         const weights_bytes = model_bytes + drafter_bytes + mtp_bytes + coarse_bytes;
         const avail_bytes = availForLoad(sch.io, weights_bytes);
@@ -154,6 +170,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 });
                 sch.allocator.free(in_dir_drafter.?);
                 in_dir_drafter = null;
+                ergo_draft = .{};
             },
             .refuse => {
                 const need = loadRequirementBytes(weights_bytes);
@@ -178,9 +195,12 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         }
     }
 
+    if (ergo) ergo_draft.apply(params.config);
+    try decideServedContext(params, model_bytes, ergo_draft.resident_bytes, ane_declined or (params.gguf == null and engines_served.aneWanted(params.config, params.ane)));
+    params.config.repro_inputs = @import("repro.zig").inputsDigest(sch.io, sch.allocator, params.model_dir);
     {
-        const sidecar = chosen_drafter orelse in_dir_drafter orelse "";
-        const total = model_bytes + (if (sidecar.len > 0) modelDiskBytes(sch.io, sidecar) else 0);
+        const selected = chosen_drafter orelse in_dir_drafter orelse "";
+        const total = model_bytes + (if (selected.len > 0) modelDiskBytes(sch.io, selected) else 0);
         params.entry.load_progress.beginReading(total, status.getAppMemFootprintMb(), io_util.nowMsMonotonic(sch.io));
     }
 
@@ -196,8 +216,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
 
     // Weights — first mlx call. Binds the stream on this thread.
     const weights_ptr = try sch.allocator.create(Weights);
-    var finalizing_engram = false;
-    errdefer if (finalizing_engram) {
+    var finalizing_residency = ergo;
+    errdefer if (finalizing_residency) {
         _ = mlx.mlx_clear_cache();
     };
     errdefer sch.allocator.destroy(weights_ptr);
@@ -371,17 +391,24 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             break :blk "";
         },
     };
+    const ergo_module = @import("plugin/intree.zig").ergoModule(xfm_ptr);
     if (drafter_dir.len > 0 and dflash_mod.probeIsDflash(sch.io, sch.allocator, drafter_dir)) {
         {
+            if (ergo_module != null) {
+                // The target's load map has released the original signed head.
+                _ = mlx.mlx_clear_cache();
+                const capacity = try @import("../../mlx/residency.zig").maxLoadCapacity();
+                try capacity.requireAdditional(ergo_draft.sidecar_bytes);
+            }
             const d = try sch.allocator.create(DflashModel);
             d.* = dflash_mod.loadDflash(sch.io, sch.allocator, mlx.gpuStream(), drafter_dir) catch |err| {
                 sch.allocator.destroy(d);
                 log.err("Failed to load DFlash assistant at {s}: {s}\n", .{ drafter_dir, @errorName(err) });
                 return err;
             };
+            dflash_ptr = d;
+            if (ergo_module) |mdl| try @import("../../plugins/ergo/plugin.zig").verifyWiring(mdl);
             d.bind(xfm_ptr) catch |err| {
-                d.deinit();
-                sch.allocator.destroy(d);
                 log.err(
                     "DFlash assistant at {s} is incompatible with target: {s}\n" ++
                         "  (assistant+target must share hidden_size, the mask token and\n" ++
@@ -391,7 +418,6 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 );
                 return err;
             };
-            dflash_ptr = d;
             const wide_lane = dflash_mod.wideVerifyLaneAvailable() or xfm_ptr.ternaryWideVerify();
             const block_cap = dflash_mod.blockCapForMachine(ane_mod.chipBrand(), d.selector != null and xfm_ptr.specTreeSupported());
             sch.drafter_block_size = dflash_mod.resolveBlockSize(
@@ -479,6 +505,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     params.config.dflash_bound = xfm_ptr.config.dflash_bound;
     if (params.config.dflash_bound and std.meta.activeTag(params.config.mtp_acceptance_override orelse generate_mod.mtp_acceptance_default) != .exact)
         log.info("[dflash] MTP acceptance forced to exact while the drafter is bound\n", .{});
+
+    if (ergo_module) |mdl| {
+        if (dflash_ptr == null) try @import("../../plugins/ergo/plugin.zig").verifyWiring(mdl);
+    }
 
     // After the drafter binds: an exact-mode arch runs its row kernels only then.
     // DIAGNOSTIC (diag decode-fwd-ubench=N): time N decode-width forward
@@ -767,6 +797,11 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         }
     }
 
+    if (ergo) {
+        params.entry.load_progress.begin(.warming_up, 0, io_util.nowMsMonotonic(sch.io));
+        try validateErgoDecode(xfm_ptr);
+    }
+
     // Eager warmup: faults weight pages + compiles the decode-path kernels
     // on this thread's stream. ~600-900 ms at boot but the first user request
     // skips a cold path — observed savings on Gemma 4 E4B 4-bit.
@@ -806,8 +841,12 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // The host can evaluate vision weights after the plugin's initial wiring.
     // A refusal here still runs the load's local ownership cleanup.
     if (@import("plugin/intree.zig").dsv41RequiringEngramWiring(xfm_ptr)) |mdl| {
-        finalizing_engram = true;
+        finalizing_residency = true;
         try finishEngramResidency(@import("../../plugins/deepseek_v41/deepseek_v41.zig").finalizeEngramWiring(mdl));
+    }
+
+    if (ergo_module) |mdl| {
+        try @import("../../plugins/ergo/plugin.zig").finalizeWiring(mdl);
     }
 
     // ── Phase 05: install everything onto the LoadedModel entry, mark
@@ -999,7 +1038,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     }
     // Commit the same validated weight estimate used by the eviction gate
     // and preflight (zero means no disk estimate), plus a GPU-resident n-gram table.
-    const bytes_resident = committedTextBytes(model_bytes, params.config) + pleTableBill(sch.io, params.config);
+    const bytes_resident = params.config.resident_bill +| pleTableBill(sch.io, params.config);
 
     const bytes_live = mlxActiveBytes() -| live_before;
 
@@ -1043,6 +1082,62 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     }
 }
 
+fn ergoAllowsSidecar(c: *const model_mod.ModelConfig, explicit: bool) !bool {
+    if (!c.isErgo()) return true;
+    const binding = c.plugin orelse return true;
+    const ergo = @import("../../plugins/ergo/config.zig");
+    if (binding.outside or !std.mem.eql(u8, binding.table.name.slice(), ergo.plugin.name)) return true;
+    return ergo.of(&binding.parsed).allowsSidecar(explicit);
+}
+
+const ErgoDraft = struct {
+    sidecar_bytes: u64 = 0,
+    resident_bytes: u64 = 0,
+    peak_bytes: u64 = 0,
+    ctx_bytes_per_token: u64 = 0,
+    rolling_capacity: u32 = 0,
+
+    fn plan(target: *const model_mod.ModelConfig, draft: *const dflash_mod.DflashConfig, disk_bytes: u64) !ErgoDraft {
+        if (!draft.ergo_dspark or disk_bytes == 0) return error.DflashTargetMismatch;
+        const cache = transformer_mod.KVCache;
+        const max_append = @max(target.prefillChunkMax(), draft.block_size);
+        const needed = @as(usize, draft.sliding_window) + cache.tail_slack + cache.ring_drop_align - 1 + max_append;
+        const head = @import("../../plugins/ergo/draft_head.zig");
+        const resident = try std.math.add(u64, disk_bytes, head.additionalResidentBytes(target.vocab_size, target.hidden_size));
+        // Plugin loading drops the original codes before the sidecar is read.
+        const conversion = head.conversionBytes(target.vocab_size, target.hidden_size);
+        return .{
+            .sidecar_bytes = disk_bytes,
+            .resident_bytes = resident,
+            .peak_bytes = @max(resident, conversion),
+            .ctx_bytes_per_token = dflash_mod.ctxBytesPerToken(draft),
+            .rolling_capacity = @intCast(cache.nextCapacity(needed - 1, needed)),
+        };
+    }
+
+    fn apply(self: ErgoDraft, target: *model_mod.ModelConfig) void {
+        target.drafter_ctx_bytes_per_token = self.ctx_bytes_per_token;
+        target.drafter_ctx_rolling_capacity = self.rolling_capacity;
+    }
+};
+
+fn validateErgoDecode(model: *Transformer) !void {
+    const dummy: [1]i32 = .{@intCast(model.config.bos_token_id orelse 2)};
+    const tokens = mlx.mlx_array_new_data(&dummy, &.{ 1, 1 }, 2, .int32);
+    defer _ = mlx.mlx_array_free(tokens);
+    const logits = try model.forward(tokens);
+    defer _ = mlx.mlx_array_free(logits);
+    try mlx.check(mlx.mlx_array_eval(logits));
+    const values = mlx.mlx_array_data_float32(logits) orelse return error.InvalidErgoWarmupLogits;
+    var nonzero = false;
+    for (values[0..mlx.mlx_array_size(logits)]) |value| {
+        if (!std.math.isFinite(value)) return error.InvalidErgoWarmupLogits;
+        nonzero = nonzero or value != 0;
+    }
+    if (!nonzero) return error.InvalidErgoWarmupLogits;
+    try model.resetCache();
+}
+
 /// `billed` where it fits as memory stands, with the MTP terms, else the bill without the plugin's accelerators
 /// (`declineAccel`); before anything reads the bill. Nothing is unloaded here: the preflight makes room for the bill
 /// this returns, so an idle model never leaves for an optional speed-up. An optional drafter is the preflight's to drop.
@@ -1066,15 +1161,16 @@ fn mtpBill(sch: *Scheduler, params: anytype) struct { u64, u64 } {
 /// The served context of an MLX load, before the plugin opens: from static inputs (the model's own resident bill
 /// under the context ceiling), the remembered record when the key holds. A streamed bank's is its grant at load.
 /// `declined`: the Neural Engine was wanted and the GPU serves it instead.
-fn decideServedContext(params: anytype, model_bytes: u64, declined: bool) !void {
+fn decideServedContext(params: anytype, model_bytes: u64, draft_bytes: u64, declined: bool) !void {
     const config = params.config;
-    config.resident_bill = committedTextBytes(model_bytes, config);
+    config.resident_bill = committedTextBytes(model_bytes, config) +| draft_bytes;
     const bank = config.caps().streamed_weights;
     var in = context_mod.unrecordedInputs(config, context_mod.staticMemoryLimit(config));
     in.runtime_limit = if (bank) null else 0;
     in.runtime = if (bank) .mlx_bank else .mlx;
     in.declined = declined;
     in.key = served_context.keyOf(params.entry.path, config.settings_key, served_context.launchNow());
+    if (draft_bytes > 0) in.key = std.hash.Wyhash.hash(in.key, std.mem.asBytes(&draft_bytes));
     params.entry.served = served_context.begin(&params.entry.served, in);
     config.served = &params.entry.served;
     if (params.entry.served.state == .unservable) {
@@ -1289,4 +1385,61 @@ test "Engram residency: late wiring pressure is retryable and other load errors 
     try std.testing.expectError(error.InsufficientMemory, finishEngramResidency(error.EngramResidentWiringInsufficient));
     try std.testing.expectError(error.MissingWeight, finishEngramResidency(error.MissingWeight));
     try finishEngramResidency({});
+}
+
+test "Ergo admission bills one sidecar and one affine head after selection" {
+    var target: model_mod.ModelConfig = .{ .model_type = "ergo", .vocab_size = 262_144, .hidden_size = 8192, .mtp_override = false };
+    var draft: dflash_mod.DflashConfig = undefined;
+    draft.ergo_dspark = false;
+    const disk = 6_476_228_000;
+    try testing.expectError(error.DflashTargetMismatch, ErgoDraft.plan(&target, &draft, disk));
+    draft.ergo_dspark = true;
+    draft.sliding_window = 32_768;
+    draft.block_size = 9;
+    draft.num_hidden_layers = 5;
+    draft.num_key_value_heads = 8;
+    draft.head_dim = 128;
+    try testing.expectError(error.DflashTargetMismatch, ErgoDraft.plan(&target, &draft, 0));
+    const plan = try ErgoDraft.plan(&target, &draft, disk);
+    try testing.expectEqual(@as(u64, disk + 134_217_728), plan.resident_bytes);
+    try testing.expectEqual(plan.resident_bytes, plan.peak_bytes);
+    const conversion_dominates = try ErgoDraft.plan(&target, &draft, 1);
+    try testing.expectEqual(@as(u64, 134_217_729), conversion_dominates.resident_bytes);
+    try testing.expectEqual(@as(u64, 2_282_749_960), conversion_dominates.peak_bytes);
+    plan.apply(&target);
+    try testing.expectEqual(@as(u64, 20_480), target.drafter_ctx_bytes_per_token);
+    try testing.expectEqual(@as(u32, 41_216), target.drafter_ctx_rolling_capacity);
+    var settings_buf: [256]u8 = undefined;
+    const selected = plugin_driver.loadSettings(&settings_buf, &target);
+    try testing.expect(std.mem.indexOf(u8, selected, "\"ergo_dspark\":true") != null);
+    (ErgoDraft{}).apply(&target);
+    try testing.expectEqual(@as(u64, 0), target.drafter_ctx_bytes_per_token);
+    try testing.expectEqual(@as(u32, 0), target.drafter_ctx_rolling_capacity);
+    const dropped = plugin_driver.loadSettings(&settings_buf, &target);
+    try testing.expect(std.mem.indexOf(u8, dropped, "\"ergo_dspark\"") == null);
+}
+
+fn explicitSidecar(chosen: ?[]const u8) bool {
+    return if (chosen) |path| path.len != 0 else false;
+}
+
+fn preflightRequired(skip: bool, ergo: bool, mode: mlx.WiredMode) !bool {
+    if (ergo and mode != .max) return error.ErgoRequiresMaxWiring;
+    return !skip or ergo;
+}
+
+test "Ergo residency: disabled drafter is not a request for native drafting" {
+    try testing.expect(!explicitSidecar(drafterFor(true, "drafter", null)));
+    try testing.expect(!explicitSidecar(drafterFor(false, "", "off")));
+    try testing.expect(!explicitSidecar(drafterFor(false, "", "auto")));
+    try testing.expect(explicitSidecar(drafterFor(false, "drafter", null)));
+}
+
+test "Ergo residency: max wiring and memory preflight are mandatory" {
+    try testing.expect(try preflightRequired(true, true, .max));
+    try testing.expect(try preflightRequired(false, true, .max));
+    try testing.expectError(error.ErgoRequiresMaxWiring, preflightRequired(false, true, .off));
+    try testing.expectError(error.ErgoRequiresMaxWiring, preflightRequired(false, true, .fit));
+    try testing.expect(!try preflightRequired(true, false, .off));
+    try testing.expect(try preflightRequired(false, false, .fit));
 }

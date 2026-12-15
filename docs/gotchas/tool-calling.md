@@ -127,6 +127,13 @@ only the JSON shapes. Fix: the truncated branch also runs the XML-function and e
 `maxTokensHit` + an unclosed opener to the truncation nudge. Guard: `recovers truncated <function=…>`, corpus
 "Truncated tool-call OPENER recovery", `ChatTurnEngineTruncationTests`.
 
+### A complete invalid Ergo tool body could become an empty call
+
+A forced Ergo turn emitted a balanced control frame with null arguments before a valid retry. Scanning for a
+closer swallowed the retry. At EOS, the same balanced body with a missing closer took the truncation fallback
+and manufactured empty arguments. Advance past the balanced body in both cases. The Ergo format corpus covers
+the valid retry and the rejected body with and without its closer.
+
 ### The Hermes JSON arm had no truncation salvage
 Defect: a 4.4 KB qwen4_exp `edit` that hit EOS inside a string came back as an empty `stop`. Cause: only the
 balanced-object case was handled, and the stream flush cut the text at `<tool_call>`. Fix: `truncatedJsonCallName`

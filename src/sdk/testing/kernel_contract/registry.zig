@@ -43,6 +43,10 @@ const areas = .{
     @import("../../../plugins/idol/contract.zig"),
     @import("../../../plugins/inkling2/contract.zig"),
     @import("../../../plugins/acestep/contract.zig"),
+    @import("../../../plugins/ergo/cvq_down_contract.zig"),
+    @import("../../../plugins/ergo/w8_contract.zig"),
+    @import("../../../plugins/ergo/hadamard_contract.zig"),
+    @import("../../../plugins/ergo/cvq_up_contract.zig"),
     @import("../../../plugins/muse_spark/contract.zig"),
 };
 

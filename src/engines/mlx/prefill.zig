@@ -19,6 +19,8 @@ const plugin_settle = @import("plugin/settle.zig");
 const Transformer = transformer_mod.Transformer;
 const KVCache = transformer_mod.KVCache;
 const Generator = generate_mod.Generator;
+const ergoRequestNeedsPlain = @import("generate/init.zig").ergoRequestNeedsPlain;
+const ergoDraftWidth = @import("spec/dflash.zig").ergoDraftWidth;
 const dflash_mod = @import("spec/dflash/dflash.zig");
 const testing = std.testing;
 
@@ -189,6 +191,15 @@ fn respellPrompt(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, xfm: *Transf
     return true;
 }
 
+fn ergoReplayFits(prompt_len: usize, boundary: ?usize) bool {
+    return prompt_len <= (boundary orelse prompt_len);
+}
+
+fn ergoTapReplayAllowed(cached_rows: u32, remaining: u32) bool {
+    // At most two 32-row chunks, and no more replayed rows than requested output rows.
+    return cached_rows > 0 and cached_rows <= @min(64, remaining);
+}
+
 pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // Mark the phase for the whole of prefill, and clear both signals on EVERY
     // exit path (success, cancel, error). `requests_prefilling` flips at entry
@@ -291,6 +302,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     var hot_matched: u32 = 0;
     // Are the restored rows the slot's own? A RAM checkout or a disk restore both credit them.
     var hot_checked_out: bool = false;
+    var protect_restored = true;
     // The DFlash assistant's context rides the prefix cache: a restore
     // forwards no trunk layers, so without it the assistant starts every
     // reused turn blind and drafts against nothing. Measured on Muse 4-bit,
@@ -411,11 +423,39 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         }
     };
 
+    if (module_binding == null and use_dflash and hot_matched > 0) {
+        const cfg = slot.dflash.?.config;
+        const anchor = slot.full_prompt.len;
+        const cap = xfm_ptr.config.contextCap();
+        const remaining: u32 = @intCast(@min(slot.max_tokens, @as(usize, cap) -| anchor));
+        const base = if (dflash_restored) |dc| dc.base_pos else hot_matched;
+        if (cfg.ergo_dspark and ergoReplayFits(anchor, slot.boundary_max_tail) and
+            ergoTapReplayAllowed(hot_matched, remaining) and
+            ergoDraftWidth(1, remaining, anchor, cap, 0, cfg.sliding_window) > 0 and
+            ergoDraftWidth(1, remaining, anchor, cap, base, cfg.sliding_window) == 0 and
+            !ergoRequestNeedsPlain(xfm_ptr, sampling, slot.max_tokens))
+        {
+            // The trunk KV has no activations for the assistant's missing tap rows.
+            // Re-forward the prompt so its first eligible DSpark round has full coverage.
+            log.debug("  [hot-cache] Ergo DSpark missing taps; re-forwarding {d} cached prompt tokens\n", .{hot_matched});
+            if (dflash_restored) |*dc| dc.deinit();
+            dflash_restored = null;
+            if (mtp_restored) |*mr| mr.cache.deinit();
+            mtp_restored = null;
+            resetRestoredSlot(slot, "Ergo DSpark requires missing tap rows");
+            hot_matched = 0;
+            hot_checked_out = false;
+            protect_restored = false;
+            prefill_tokens = slot.full_prompt;
+            publishHotCacheResidency(sch);
+        }
+    }
+
     // A request admitted at another prefill's chunk boundary must not turn into a long prefill of its
     // own: the restore covered less than the pre-filter peeked (SSD tier, lien, QSA gap, a checkout
     // taken meanwhile). Nothing has been forwarded yet, so hand the entry back and let it wait.
     if (slot.boundary_max_tail) |max_tail| if (prefill_tokens.len > max_tail) {
-        resetRestoredSlot(slot);
+        resetRestoredSlot(slot, "tail over the boundary limit");
         return error.BoundaryTailTooLarge;
     };
 
@@ -495,8 +535,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 // Per-model, off the slot: `sch.hot_prefix_cache` is whichever model loaded last.
                 // Captured by pointer: a `|hc|` capture would evict from a stack copy.
                 const report = if (slot.prefix_cache) |hc|
-                    // Never evict the entry this request restored from: its buffers are shared.
-                    hc.evictLruToAdmit(slot.full_prompt.len, &probe, Probe.call, true)
+                    // Protect the restored entry only while the slot shares its buffers.
+                    hc.evictLruToAdmit(slot.full_prompt.len, &probe, Probe.call, protect_restored)
                 else
                     prefix_cache_mod.EvictionReport{ .admitted = false };
                 publishHotCacheResidency(sch);
@@ -784,4 +824,21 @@ test "sumInflightGeneratedTokens sums active slots, excludes finished/cancelled/
     a.finished = true;
     b.finished = true;
     try testing.expectEqual(@as(u64, 0), sumInflightGeneratedTokens(active[0..]));
+}
+
+test "Ergo missing-tap replay is bounded by cache rows and remaining generation" {
+    try testing.expect(!ergoTapReplayAllowed(0, 48));
+    try testing.expect(ergoTapReplayAllowed(33, 48));
+    try testing.expect(ergoTapReplayAllowed(64, 64));
+    try testing.expect(!ergoTapReplayAllowed(65, 128));
+    try testing.expect(ergoTapReplayAllowed(33, 33));
+    try testing.expect(!ergoTapReplayAllowed(34, 33));
+    try testing.expect(!ergoTapReplayAllowed(33, 0));
+    try testing.expect(!ergoTapReplayAllowed(32_768, 48));
+}
+
+test "Ergo replay fits a nested prefill only if the full prompt fits" {
+    try testing.expect(ergoReplayFits(1050, null));
+    try testing.expect(ergoReplayFits(1024, 1024));
+    try testing.expect(!ergoReplayFits(1050, 1024));
 }

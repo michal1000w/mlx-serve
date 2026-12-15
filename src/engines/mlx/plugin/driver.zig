@@ -151,6 +151,9 @@ pub fn plannedLoadSettings(buf: []u8, config: *const ModelConfig, planned_distri
     if (planned_distributed or config.dist_span != null or config.dist_dsv41 != null or config.dist_shard != null) {
         w.print("{s}\"distributed\":true", .{if (w.end > 1) "," else ""}) catch unreachable;
     }
+    if (config.isErgo() and config.drafter_ctx_rolling_capacity > 0) {
+        w.print("{s}\"ergo_dspark\":true", .{if (w.end > 1) "," else ""}) catch unreachable;
+    }
     if (config.stream_experts_override) |st| {
         if (w.end > 1) w.writeByte(',') catch unreachable;
         switch (st) {
@@ -1203,7 +1206,10 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     const caps = b.parsed.caps;
     // Drafters, an MTP head and a masked text encoder (LTX's, `Transformer.embedding`) read the trunk's table and head.
     const has_head = if (b.table.spec) |sp| sp.head != null else false;
-    const trunk = (caps.dflash_capture or caps.prefill_mask or has_head) and adoptTrunkWeights(&xfm, b.table, m);
+    const ergo_drafts = config.isErgo() and config.drafter_ctx_rolling_capacity > 0;
+    const draft_capture = caps.dflash_capture and (!config.isErgo() or ergo_drafts);
+    const trunk = (draft_capture or caps.prefill_mask or has_head) and adoptTrunkWeights(&xfm, b.table, m);
+    if (ergo_drafts and !trunk) return error.PluginTrunkWeightsUnavailable;
     if (trunk) try adoptRotations(&xfm, b.table, m);
     intree.lendTrunk(&xfm);
     xfm.dense_attn_proj = @import("../load/init.zig").denseAttnProj(&xfm.config, xfm.config.num_experts > 0, &res.weights);
@@ -1646,7 +1652,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
             freeOut(&out, captured[0..ids.len]);
             log.err("[plugin] {s}: forward failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
             // A prompt past what the model serves is the request's to fix: the host answers it as the overflow 400.
-            return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
+            return forwardFailure(v);
         }
     }
     // A `.kv_step` slot advances it too, as the legacy layered forward did: MiMo's MTP rollback truncates from it.
@@ -3795,4 +3801,15 @@ test "plugin driver forward routes through DistHooks.serve when dist_peer is set
     defer _ = mlx.mlx_array_free(logits);
     try t.expectEqual(@as(u32, 1), rm.dist_stage1_calls);
     try t.expectEqual(@as(u32, 1), rm.direct_calls);
+}
+
+fn forwardFailure(v: abi.Verdict) anyerror {
+    if (v.code == .failed and std.mem.eql(u8, v.why.slice(), "InsufficientMemory")) return error.InsufficientMemory;
+    return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
+}
+
+test "Ergo residency failure is a retryable memory refusal" {
+    try std.testing.expectEqual(error.InsufficientMemory, forwardFailure(abi.Verdict.refuse(.failed, "InsufficientMemory")));
+    try std.testing.expectEqual(error.PromptPastServedContext, forwardFailure(abi.Verdict.refuse(.too_large, "context")));
+    try std.testing.expectEqual(error.PluginForwardFailed, forwardFailure(abi.Verdict.refuse(.failed, "other")));
 }

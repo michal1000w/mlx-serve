@@ -49,7 +49,7 @@ const mtpBatchedTypicalGraph = @import("../spec/mtp/batched_graph.zig").mtpBatch
 const mtpDepthCapFree = @import("../spec/mtp/ev_plan.zig").mtpDepthCapFree;
 const mtpDraftGreedyFor = @import("../spec/mtp/depth.zig").mtpDraftGreedyFor;
 const mtpEvCosts = @import("../spec/mtp/ev_costs.zig").mtpEvCosts;
-const nextChunkEnd = @import("prefill_chunk.zig").nextChunkEnd;
+const cappedChunkEnd = @import("prefill_chunk.zig").cappedChunkEnd;
 const chunkEndAtCut = @import("../fusion.zig").chunkEndAtCut;
 const fusion = @import("../fusion.zig");
 const pickLookupPromptSource = @import("../spec/pld.zig").pickLookupPromptSource;
@@ -59,9 +59,9 @@ const resolveMtpDepthCapForProfile = @import("../spec/mtp/ev_plan.zig").resolveM
 const sampleTokenLazy = @import("../sampling/lazy.zig").sampleTokenLazy;
 const shouldCheckpointSsmPrefill = @import("prefill_chunk.zig").shouldCheckpointSsmPrefill;
 const ssmCapturePos = @import("prefill_chunk.zig").ssmCapturePos;
-const ssmSnapshotBackoff = @import("prefill_chunk.zig").ssmSnapshotBackoff;
+const cappedSnapshotBackoff = @import("prefill_chunk.zig").cappedSnapshotBackoff;
 const WholePromptPlan = @import("prefill_chunk.zig").WholePromptPlan;
-const wholePromptPlan = @import("prefill_chunk.zig").wholePromptPlan;
+const cappedWholePromptPlan = @import("prefill_chunk.zig").cappedWholePromptPlan;
 const PromptCheckpoints = @import("../ssm/checkpoint.zig").PromptCheckpoints;
 const fileCheckpoint = @import("../ssm/checkpoint.zig").fileCheckpoint;
 const CheckpointSink = @import("../kv/cache_ops.zig").CheckpointSink;
@@ -71,6 +71,29 @@ const plugin_driver = @import("../plugin/driver.zig");
 /// The most rows a spec round's verify writes past its last accepted token: an MTP chain at its deepest, or a DFlash
 /// block.
 pub const verify_rows_max: usize = @max(mtp_group_planner.MAX_DEPTH + 1, dflash_policy.MAX_ROWS);
+
+fn samplingForDecode(xfm: *const Transformer, sampling_in: SamplingParams) SamplingParams {
+    var sampling = sampling_in;
+    sampling.temperature = SamplingParams.phaseTemperature(sampling_in.temperature, sampling.thinking_temperature, sampling.think_bound);
+    // MLX_SERVE_KEYED_SAMPLING extends keyed sampling to clean requests on other trunks.
+    sampling.keyed = (xfm.config.rowExactDecode() or (env.on(.MLX_SERVE_KEYED_SAMPLING) and !sampling.shapesLogits())) and mlx.metalKernelsAvailable();
+    return sampling;
+}
+
+pub fn ergoRequestNeedsPlain(xfm: *const Transformer, sampling_in: SamplingParams, max_tokens: u32) bool {
+    return ergoDflashNeedsPlain(samplingForDecode(xfm, sampling_in), sampling_in.temperature, max_tokens);
+}
+
+fn ergoDflashNeedsPlain(sampling: SamplingParams, answer_temperature: f32, max_tokens: u32) bool {
+    if (@import("../spec/dflash.zig").ergoSeededSamplingNeedsPlain(sampling, answer_temperature)) return true;
+    const bound = sampling.think_bound orelse return false;
+    if (!bound.in_think and bound.opener_id == null) return false;
+    if (sampling.thinking_temperature) |temp| if (temp != answer_temperature) return true;
+    // The forced closer matters only if there are still output tokens after the budget runs out.
+    const until_open: u32 = if (bound.in_think) 0 else if (bound.opener_next != null and !bound.opener_seen) 2 else 1;
+    const remaining_budget = if (bound.in_think) bound.budget -| bound.count else bound.budget;
+    return !bound.fired and remaining_budget < max_tokens -| until_open;
+}
 
 /// The ONE home of per-request fields that are identical for every
 /// spec-dispatch arm: each arm builds its own `Generator` literal and returns
@@ -100,16 +123,12 @@ pub fn initWithOptions(
     // sampling path (serial, PLD/drafter/MTP corrections, draft heads,
     // stochastic-verify filters, batched decode via `gen.sampling`)
     // inherits the model's mask without per-site wiring.
-    var sampling = sampling_in;
+    var sampling = samplingForDecode(xfm, sampling_in);
     const answer_temperature = sampling_in.temperature;
-    sampling.temperature = SamplingParams.phaseTemperature(answer_temperature, sampling.thinking_temperature, sampling.think_bound);
     sampling.suppress_mask = if (sampling_in.suppress_cjk)
         xfm.suppress_mask_cjk orelse return error.SuppressCjkUnavailable
     else
         xfm.suppress_mask;
-    // MLX_SERVE_KEYED_SAMPLING: every clean sampled request keyed, not only a row-exact trunk's; DSpark's stochastic
-    // arm then takes the serial verdict (spec/dspark.zig `serialVerdict`).
-    sampling.keyed = (xfm.config.rowExactDecode() or (env.on(.MLX_SERVE_KEYED_SAMPLING) and !sampling.shapesLogits())) and mlx.metalKernelsAvailable(); // the keyed sampler is a Metal kernel
     sampling.position_base = pickLookupPromptSource(prompt_ids, options_in.lookup_prompt).len;
     // Spec drafts and verify rows share the serial sampler's keys, so an
     // unseeded sampled request gets its own random seed.
@@ -128,6 +147,17 @@ pub fn initWithOptions(
     // and per-site wiring is the class the spec-dispatch rule warns
     // about).
     var options = options_in;
+    if (max_tokens > 1 and options.dflash_enabled and options.dflash != null and options.dflash.?.config.ergo_dspark and
+        ergoDflashNeedsPlain(sampling, answer_temperature, max_tokens))
+    {
+        // Ergo rounds can cross a reasoning boundary before the per-token sampler sees it.
+        options.dflash_enabled = false;
+        options.dflash = null;
+        options.skip_lazy_preforward = true;
+        if (options.dflash_ctx_restored) |*restored| restored.deinit();
+        options.dflash_ctx_restored = null;
+        log.debug("  dflash=disabled (Ergo request requires token-by-token sampling)\n", .{});
+    }
     var dspark_active = false;
     var dspark_stochastic = false;
     var dspark_typical: ?mtp_acceptance.Typical = null;
@@ -250,7 +280,9 @@ pub fn initWithOptions(
     const total_ctx_for_chunk = options.ssm_checkpoint_pos_offset + prompt_ids.len;
     // A model that sizes its own prompt passes cuts the chunk loop's rows (the prompt less its logits row) at the width the
     // request was admitted at (`ModelTable.passes`).
-    const PREFILL_CHUNK: usize = xfm.config.passPrefillChunk(decodeShareCapped(options.pinned_prefill_chunk, options.decode_share_width_cap), prompt_ids.len -| 1) orelse
+    const prefill_hard_max = xfm.config.prefillChunkHardMax();
+    const prefill_width_max: usize = if (prefill_hard_max == 0) std.math.maxInt(usize) else prefill_hard_max;
+    const PREFILL_CHUNK = @min(prefill_width_max, xfm.config.passPrefillChunk(decodeShareCapped(options.pinned_prefill_chunk, options.decode_share_width_cap), prompt_ids.len -| 1) orelse
         decodeShareCapped(xfm.config.cappedPrefillChunk(effectivePrefillChunk(
             xfm.config.prefillScoreHeadDim(),
             xfm.config.num_attention_heads,
@@ -259,7 +291,7 @@ pub fn initWithOptions(
             xfm.config.isMoe(),
             xfm.config.longCtxGated(),
             options.pinned_prefill_chunk,
-        )), options.decode_share_width_cap);
+        )), options.decode_share_width_cap));
     // Phase-level prefill instrumentation. Enabled at debug level OR via
     // diag prefill-trace (which forces the trace line at info).
     // Phase 0 of plan 04 — gives us a decomposed view of where cold prefill
@@ -412,7 +444,7 @@ pub fn initWithOptions(
 
     if (final_start > 0) {
         const prefix_len = prompt_ids.len - 1;
-        const snapshot_backoff = ssmSnapshotBackoff(want_state_cp, prefix_len, ssm_cp_offset > 0);
+        const snapshot_backoff = cappedSnapshotBackoff(want_state_cp, prefix_len, ssm_cp_offset > 0, prefill_hard_max);
         const loop_end = prefix_len - snapshot_backoff;
         final_start = loop_end;
         // Per-chunk adaptive width: the first chunk runs the admitted width; every boundary
@@ -421,7 +453,7 @@ pub fn initWithOptions(
         // The scaled tail-merge bound reads the arch predicate, never `chunk_width_hook != null`
         // (installed process-wide).
         const width_is_adaptive = options.adaptive_chunk_width;
-        const cap_adapt: u32 = @intCast(effectivePrefillChunk(
+        const cap_adapt: u32 = @intCast(@min(prefill_width_max, effectivePrefillChunk(
             xfm.config.prefillScoreHeadDim(),
             xfm.config.num_attention_heads,
             total_ctx_for_chunk,
@@ -429,7 +461,7 @@ pub fn initWithOptions(
             xfm.config.isMoe(),
             xfm.config.longCtxGated(),
             0,
-        ));
+        )));
         adapt_state.width_min = @intCast(PREFILL_CHUNK);
         adapt_state.width_max = @intCast(PREFILL_CHUNK);
         var cur_chunk: usize = PREFILL_CHUNK;
@@ -463,7 +495,7 @@ pub fn initWithOptions(
             if ((want_ssm_cp or options.branch_by_plugin) and options.branch_hook != null and c > ssm_cp_offset and c - ssm_cp_offset < loop_end) c - ssm_cp_offset else null
         else
             null;
-        const one_chunk = loop_end == 0 or nextChunkEnd(0, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid) == loop_end;
+        const one_chunk = loop_end == 0 or cappedChunkEnd(0, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid, prefill_hard_max) == loop_end;
         const boundary_rel: ?usize = if (want_ssm_cp) fusion.boundaryInLoop(options.boundary_cut, ssm_cp_offset, loop_end, one_chunk) else null;
 
         // A one-chunk prompt joins the batched prefill: its forwards and snapshot come back as rows.
@@ -515,8 +547,9 @@ pub fn initWithOptions(
             // chunk-locally. Boundary alignment is in ABSOLUTE position
             // (pos + offset), so the saved snapshot list is correct for
             // the full prompt, not the truncated tail.
-            const end = chunkEndAtCut(pos, chunkEndAtCut(pos, nextChunkEnd(pos, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid), branch_rel), boundary_rel);
-            if (fold_tail and end == loop_end) {
+            const chunk_end = cappedChunkEnd(pos, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid, prefill_hard_max);
+            const end = chunkEndAtCut(pos, chunkEndAtCut(pos, chunk_end, branch_rel), boundary_rel);
+            if (fold_tail and end == loop_end and prompt_ids.len - pos <= prefill_width_max) {
                 folded_at = loop_end;
                 break;
             }
@@ -719,7 +752,7 @@ pub fn initWithOptions(
             var widen_ctx: ?*anyopaque = null;
             if (pos < loop_end) {
                 if (options.chunk_width_hook) |hk| {
-                    const next_w = hk.call(hk.ctx, ssm_cp_offset + pos, @intCast(cur_chunk), cap_adapt, &adapt_state);
+                    const next_w: u32 = @intCast(@min(prefill_width_max, hk.call(hk.ctx, ssm_cp_offset + pos, @intCast(cur_chunk), cap_adapt, &adapt_state)));
                     if (next_w != 0 and next_w != cur_chunk) {
                         if (next_w < cur_chunk) {
                             commitAdaptiveWidth(&cur_chunk, &adapt_state, next_w);
@@ -890,11 +923,11 @@ pub fn initWithOptions(
             ctx.cp_sink = &prompt_cp_sink;
         }
     } else if (final_start == 0 and tail_len > 1) {
-        whole_plan = try wholePromptPlan(allocator, prompt_ids.len, PREFILL_CHUNK, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, options.adaptive_chunk_width, dense_low_grid, .{
+        whole_plan = try cappedWholePromptPlan(allocator, prompt_ids.len, PREFILL_CHUNK, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, options.adaptive_chunk_width, dense_low_grid, .{
             .max = options.ssm_checkpoint_max,
             .thin = cp_thin,
             .low_anchors = options.ssm_low_anchors,
-        });
+        }, prefill_hard_max);
         ctx.prompt_spans = whole_plan.?.spans;
         // The cache capacity the chunk loop reserves: a model that appends span by span grows it no more often.
         ctx.cache.reserve(@intCast(reservedPrefillTokens(&xfm.config, total_ctx_for_chunk, max_tokens, PREFILL_CHUNK)));
@@ -1183,7 +1216,7 @@ pub fn initWithOptions(
                 break :blk_ring r;
             },
             .dflash_block_size = dflash_bs,
-            .dflash_pol = if (dflash_active and options.dflash_policy) .{ .plain = xfm.dflash_plain } else null,
+            .dflash_pol = if (dflash_active and options.dflash_policy and !options.dflash.?.config.ergo_dspark) .{ .plain = xfm.dflash_plain } else null,
             .dflash_min_accepted_per_round = options.dflash_min_accepted_per_round,
             .mtp = if (mtp_active) options.mtp else null,
             .mtp_accept_graph = accept_route.graph,
@@ -1394,4 +1427,29 @@ test "initWithOptions: suppress_cjk wires the CJK mask and fails without one" {
     var gen = try initWithOptions(io, a, &xfm, &tok, &prompt, 4, cjk, &.{}, .{ .skip_lazy_preforward = true });
     defer gen.deinit(a);
     try testing.expectEqual(xfm.suppress_mask_cjk.?.ctx, gen.sampling.suppress_mask.?.ctx);
+}
+
+test "Ergo generation routes reasoning conflicts and seeded stochastic requests to plain decode" {
+    var bound: @import("../../../sdk/request/request.zig").ThinkBound = .{
+        .budget = 3,
+        .opener_id = 1,
+        .closer_id = 2,
+        .forced = &.{2},
+        .in_think = true,
+    };
+    try testing.expectEqual(true, ergoDflashNeedsPlain(.{ .think_bound = &bound, .temperature = 0 }, 0, 12));
+    try testing.expect(!ergoDflashNeedsPlain(.{ .think_bound = &bound, .temperature = 0 }, 0, 3));
+    bound.budget = std.math.maxInt(u32);
+    try testing.expect(ergoDflashNeedsPlain(.{ .think_bound = &bound, .thinking_temperature = 0 }, 0.6, 12));
+    try testing.expect(ergoDflashNeedsPlain(.{ .think_bound = &bound, .thinking_temperature = 0.9 }, 0.6, 12));
+    try testing.expect(!ergoDflashNeedsPlain(.{ .think_bound = &bound, .thinking_temperature = 0.6 }, 0.6, 12));
+    try testing.expect(!ergoDflashNeedsPlain(.{ .thinking_temperature = 0.9 }, 0.6, 12));
+    bound.in_think = false;
+    try testing.expect(ergoDflashNeedsPlain(.{ .think_bound = &bound, .thinking_temperature = 0.9 }, 0.6, 12));
+    bound.opener_id = null;
+    bound.budget = 0;
+    try testing.expect(!ergoDflashNeedsPlain(.{ .think_bound = &bound, .thinking_temperature = 0.9 }, 0.6, 12));
+    try testing.expect(ergoDflashNeedsPlain(.{ .seed = 42, .temperature = 0.6 }, 0.6, 12));
+    try testing.expect(!ergoDflashNeedsPlain(.{ .seed = 42, .temperature = 0.6, .keyed = true }, 0.6, 12));
+    try testing.expect(!ergoDflashNeedsPlain(.{ .seed = 42, .temperature = 0 }, 0, 12));
 }

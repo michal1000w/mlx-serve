@@ -28,6 +28,7 @@ pub const types = [_][]const u8{
     "nemotron_h_puzzle",
     "deepseek_v4",
     "deepseek_v41",
+    "ergo",
     "inkling2_loop",
     "lfm2_vl",
     "lfm2-vl",

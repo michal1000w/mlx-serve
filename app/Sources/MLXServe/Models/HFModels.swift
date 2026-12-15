@@ -24,6 +24,7 @@ private let supportedArchitectureTagPrefixes: [String] = [
     "lfm",        // lfm2, lfm2_vl (Liquid state-space hybrid; VL serves images)
     "bert",       // encoder-only embedding models (/v1/embeddings)
     "laguna",     // poolside Laguna S 2.1 — repos tag "laguna" and/or "laguna-s-2.1"
+    "ergo",       // Amazon Ergo CVQ
     "inkling",    // Thinking Machines Inkling 2 — repos tag "inkling" and/or "inkling2_loop"
     "muse",       // meta-models Muse-Glimmer-30B — repos tag "muse_glimmer" (and *_text)
     "bailing",    // inclusionAI Ling 3.0 — repos tag "bailing_moe_v3" and/or "bailing_hybrid"
@@ -70,6 +71,7 @@ let supportedModelTypes: Set<String> = [
     "gguf", "deepseek_v4",
     "deepseek_v41", // DeepSeek-V4.1-Flash: MLX packs (src/plugins/deepseek_v41/deepseek_v41.zig), the EXL3 repack through the turboexl3_ds41 plugin
     "gpt_oss",
+    "ergo",
 ]
 
 /// model_type prefixes/exact values for native media-generation checkpoints

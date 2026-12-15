@@ -146,7 +146,9 @@ pub fn resolvePrefillChunk(
     // Nothing fits the share — the model barely fits at all. Take the narrowest
     // rung: it is the smallest bill this box can be asked for, and returning 0
     // would read as "not pinned" and hand the forward the launch width.
-    return PREFILL_CHUNK_LADDER[PREFILL_CHUNK_LADDER.len - 1];
+    const narrowest = PREFILL_CHUNK_LADDER[PREFILL_CHUNK_LADDER.len - 1];
+    const max = config.prefillChunkMax();
+    return if (max == 0) narrowest else @min(max, narrowest);
 }
 
 /// The width `--prefill-chunk` asked for, or 0. The bill must let it outrank the pin as the
@@ -168,7 +170,7 @@ pub fn billedPrefillChunk(
     hot_cache_ask: u64,
     chunk_override: u32,
 ) u32 {
-    if (chunk_override > 0) return chunk_override;
+    if (chunk_override > 0) return if (config.isErgo()) @intCast(config.cappedPrefillChunk(chunk_override)) else chunk_override;
     return @min(resolvePrefillChunk(config, kv_bits, ceiling, active_mem, ctx_kv_bytes, hot_cache_ask), autoPrefillChunkCap(mlx.cudaAvailable()));
 }
 
@@ -278,11 +280,16 @@ pub fn prefillNeededAtChunk(
     // A model that sizes its own prompt passes (`ModelTable.passes`) bills them.
     if (config.passPromptBill(seq, chunk, kv_bits)) |b| return b;
     if (config.isDsv41()) return dsv41PrefillMemoryNeeded(config, seq, chunk);
-    const drafter: u64 = (seq +| @min(@as(u64, max_tokens), transformer_mod.KVCache.RESERVE_GEN_HEADROOM)) *| config.drafter_ctx_bytes_per_token;
+    const drafter = unboundedDrafterBytes(config, seq, max_tokens);
     if (config.isGlm5()) return glm5PrefillMemoryNeeded(config, seq, max_tokens, kv_bits, chunk, warm) +| drafter;
     return prefillMemoryNeeded(seq, heads, kv_heads, config.kvBytesPerToken(), hdim, config.prefillScoreHeadDim(), hidden, ffn, kv_bits, chunk, config.prefillAttnKeys(seq), prefillStreamBytesPerToken(config), prefillDequantWeightBytes(config), prefillRequestTerms(config, seq, max_tokens, kv_bits, chunk, warm)) +
         qsaMaskBytes(config, @min(chunk, @max(seq, 1)), seq) +
         drafter;
+}
+
+fn unboundedDrafterBytes(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u32) u64 {
+    if (config.drafter_ctx_rolling_capacity > 0) return 0;
+    return (seq +| @min(@as(u64, max_tokens), transformer_mod.KVCache.RESERVE_GEN_HEADROOM)) *| config.drafter_ctx_bytes_per_token;
 }
 
 /// Per-slot un-materialized decode state for `PromiseLedger` once prefill scratch is freed (or for a sibling joining
@@ -293,7 +300,7 @@ pub fn prefillDecodePromiseBytes(config: *const model_mod.ModelConfig, prompt_le
     const seq: u64 = @intCast(prompt_len);
     const kv_bits: u64 = if (kv_cfg.scheme == .off) 16 else kv_cfg.bits;
     if (config.isDsv41()) return dsv41_mod.prefillBytes(config, config.kvBytesPerToken(), seq, 1, 0);
-    const drafter: u64 = (seq +| @min(@as(u64, max_tokens), transformer_mod.KVCache.RESERVE_GEN_HEADROOM)) *| config.drafter_ctx_bytes_per_token;
+    const drafter = unboundedDrafterBytes(config, seq, max_tokens);
     if (config.isGlm5()) return glm5DecodePromiseBytes(config, seq, max_tokens, kv_bits) +| drafter;
     const floor_scaled: u64 = PREFILL_RUNTIME_FLOOR_BYTES * 5 / 4;
     return prefillNeededAtChunk(config, seq, max_tokens, kv_bits, 1, .{ .mtp_on = enable_mtp }) -| floor_scaled;
@@ -1876,4 +1883,21 @@ test "prefill chunk: a model's own prompt passes set the pin, the cut and the bi
     // A table from before the field plans nothing and bills nothing of its own.
     table.size = @offsetOf(abi.ModelTable, "passes");
     try t.expect(cfg.passHooks() == null and cfg.passPromptBill(4096, 4096, 16) == null);
+}
+
+test "Ergo admission caps the automatic and explicit prefill widths" {
+    const t = std.testing;
+    const cfg: model_mod.ModelConfig = .{ .model_type = "ergo" };
+    try t.expectEqual(@as(u32, 32), billedPrefillChunk(&cfg, 16, 512 << 30, 418 << 30, 0, 0, 0));
+    try t.expectEqual(@as(u32, 32), billedPrefillChunk(&cfg, 16, 512 << 30, 418 << 30, 0, 0, 4096));
+    try t.expectEqual(@as(u32, 16), billedPrefillChunk(&cfg, 16, 512 << 30, 418 << 30, 0, 0, 16));
+    try t.expectEqual(@as(usize, 32), cfg.cappedPrefillChunk(4096));
+}
+
+test "Ergo admission reserves the selected sidecar's bounded rolling cache" {
+    var cfg: model_mod.ModelConfig = .{ .model_type = "ergo" };
+    const baseline = slotFixedKvBytes(&cfg, 16, 32);
+    cfg.drafter_ctx_bytes_per_token = 20_480;
+    cfg.drafter_ctx_rolling_capacity = 41_216;
+    try std.testing.expectEqual(baseline + 2 * 41_216 * 20_480, slotFixedKvBytes(&cfg, 16, 32));
 }

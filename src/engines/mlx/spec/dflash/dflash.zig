@@ -113,6 +113,7 @@ pub const DflashConfig = struct {
     /// v1/v2 sidecar so far is neox (half-split); DSpark's is not, and the
     /// wrong half rotates silently.
     rope_traditional: bool = false,
+    ergo_dspark: bool = false,
     /// Block-causal attention inside the drafted block (`is_causal: true`, e.g.
     /// RadixArk/Qwen4-35B-A3B-Dflash2). Context rows remain fully attended (within
     /// `sliding_window` on SWA layers); block row `i` attends block rows `0..=i`.
@@ -190,6 +191,7 @@ fn probeIsDflashGguf(allocator: std.mem.Allocator, path: []const u8) bool {
 /// Effective default quantization width for a parsed DFlash config: DFlash2 sidecars
 /// quantize to 4-bit on non-NAX for all hidden sizes >= 1024 (and >= 4096 on NAX) to shrink per-round draft reads.
 fn defaultQuantBitsForCfg(cfg: *const DflashConfig, nax: bool) u32 {
+    if (cfg.ergo_dspark) return 0;
     const base = defaultQuantBits(nax);
     if (base == DEFAULT_QUANT_BITS and cfg.isDflash2()) {
         if (cfg.hidden_size >= 4096) return 4;
@@ -490,6 +492,11 @@ fn loadWeightsFromGguf(allocator: std.mem.Allocator, f: *const gguf.File, s: mlx
     return w;
 }
 
+fn jsonIntEquals(value: ?std.json.Value, expected: i64) bool {
+    const v = value orelse return false;
+    return v == .integer and v.integer == expected;
+}
+
 pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !DflashConfig {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, content, .{});
     defer parsed.deinit();
@@ -681,6 +688,25 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
         if (layer_types[i] == .sliding_attention and sliding == 0) return error.IncompleteDflashConfig;
     }
 
+    // Amazon's native DSpark sidecar omits is_causal. Its sliding Qwen3
+    // layers use causal attention independently of the raw target taps.
+    const ergo_dspark = jsonIntEquals(root.get("num_target_layers"), 64) and
+        jsonIntEquals(root.get("vocab_size"), 262144) and
+        jsonIntEquals(root.get("draft_vocab_size"), 262144) and
+        anchor_row_drafts and !has_own_lm_head and markov_rank == 256 and
+        hidden_size == 8192 and num_layers == 5 and n_heads == 64 and kv_heads == 8 and
+        head_dim == 128 and intermediate == 16384 and sliding == 32768 and block_size == 9 and
+        mask_token_id == 4 and std.mem.eql(u32, target_layer_ids, &.{ 1, 16, 31, 46, 61 }) and
+        std.mem.allEqual(LayerType, layer_types, .sliding_attention);
+    if (ergo_dspark) {
+        if (rope_traditional or rope_theta != 1_000_000 or eps != 1e-12 or
+            selector_rank != 0 or conv_kernel_size != 0 or lilicorr or has_attn_sinks or
+            logit_softcap != 0 or output_multiplier != 1)
+            return error.InvalidDflashConfigValue;
+        is_causal = true;
+        target_hidden_reduction = .none;
+    }
+
     return DflashConfig{
         .hidden_size = hidden_size,
         .num_hidden_layers = num_layers,
@@ -702,6 +728,7 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
         .logit_softcap = logit_softcap,
         .output_multiplier = output_multiplier,
         .is_causal = is_causal,
+        .ergo_dspark = ergo_dspark,
         .target_hidden_reduction = target_hidden_reduction,
         .markov_rank = markov_rank,
         .rope_traditional = rope_traditional,
@@ -1252,6 +1279,14 @@ pub const DflashModel = struct {
     }
 
     fn bindImpl(self: *DflashModel, target: *Transformer, draft_head_bits: u32, strict_head: bool) !void {
+        const ergo = std.mem.eql(u8, target.config.model_type, "ergo");
+        if (self.config.ergo_dspark != ergo) return error.DflashTargetMismatch;
+        if (ergo and (target.config.vocab_size != 262144 or target.config.num_hidden_layers != 64 or
+            !arrayMatches(target.emb_w, .bfloat16, &.{ 262144, 8192 }) or target.emb_s.ctx != null or
+            !arrayMatches(target.lm_head_w, .uint32, &.{ 262144, 2048 }) or
+            !arrayMatches(target.lm_head_s, .float32, &.{ 262144, 64 }) or
+            !arrayMatches(target.lm_head_b, .float32, &.{ 262144, 64 })))
+            return error.DflashTargetMismatch;
         if (self.config.hidden_size != target.config.hidden_size) {
             log.err("[dflash] hidden_size mismatch: assistant={d}, target={d}\n", .{
                 self.config.hidden_size, target.config.hidden_size,
@@ -1397,7 +1432,7 @@ pub const DflashModel = struct {
             self.draft_head_group = 0;
         }
         if (self.own_lm_head != null) return;
-        if (bits == 0) {
+        if (bits == 0 or self.config.ergo_dspark) {
             log.info("[dflash] draft lm_head: trunk head (no requantization)\n", .{});
             return;
         }
@@ -1667,6 +1702,56 @@ fn quantizeDense(raw: mlx.mlx_array, bits: u32, group: u32, s: mlx.mlx_stream) !
 
 /// Load a DFlash assistant from `model_dir`. After loading, call
 /// `bind(target)` before serving.
+fn arrayMatches(a: mlx.mlx_array, dtype: mlx.mlx_dtype, shape: []const c_int) bool {
+    return a.ctx != null and mlx.mlx_array_dtype(a) == dtype and std.mem.eql(c_int, mlx.getShape(a), shape);
+}
+
+fn requireErgoDraftWeight(weights: *const Weights, name: []const u8, shape: []const c_int) !void {
+    const a = weights.get(name) orelse return error.MissingDflashWeight;
+    if (!arrayMatches(a, .bfloat16, shape)) {
+        log.err("[dflash] Ergo DSpark weight {s}: expected BF16 {any}\n", .{ name, shape });
+        return error.InvalidDflashConfigValue;
+    }
+}
+
+fn validateErgoDraftWeights(weights: *const Weights) !void {
+    const WeightShape = struct { name: []const u8, shape: []const c_int };
+    for ([_]WeightShape{
+        .{ .name = "fc.weight", .shape = &.{ 8192, 40960 } },
+        .{ .name = "hidden_norm.weight", .shape = &.{8192} },
+        .{ .name = "norm.weight", .shape = &.{8192} },
+        .{ .name = "markov_head.markov_w1.weight", .shape = &.{ 262144, 256 } },
+        .{ .name = "markov_head.markov_w2.weight", .shape = &.{ 262144, 256 } },
+        .{ .name = "confidence_head.proj.weight", .shape = &.{ 1, 8448 } },
+        .{ .name = "confidence_head.proj.bias", .shape = &.{1} },
+    }) |t| try requireErgoDraftWeight(weights, t.name, t.shape);
+
+    var key: [96]u8 = undefined;
+    for (0..5) |layer| {
+        for ([_]WeightShape{
+            .{ .name = "input_layernorm.weight", .shape = &.{8192} },
+            .{ .name = "post_attention_layernorm.weight", .shape = &.{8192} },
+            .{ .name = "self_attn.q_norm.weight", .shape = &.{128} },
+            .{ .name = "self_attn.k_norm.weight", .shape = &.{128} },
+            .{ .name = "self_attn.q_proj.weight", .shape = &.{ 8192, 8192 } },
+            .{ .name = "self_attn.k_proj.weight", .shape = &.{ 1024, 8192 } },
+            .{ .name = "self_attn.v_proj.weight", .shape = &.{ 1024, 8192 } },
+            .{ .name = "self_attn.o_proj.weight", .shape = &.{ 8192, 8192 } },
+            .{ .name = "mlp.gate_proj.weight", .shape = &.{ 16384, 8192 } },
+            .{ .name = "mlp.up_proj.weight", .shape = &.{ 16384, 8192 } },
+            .{ .name = "mlp.down_proj.weight", .shape = &.{ 8192, 16384 } },
+        }) |t| try requireErgoDraftWeight(weights, try std.fmt.bufPrint(&key, "layers.{d}.{s}", .{ layer, t.name }), t.shape);
+    }
+    var iter = weights.map.keyIterator();
+    while (iter.next()) |name| {
+        if (std.mem.endsWith(u8, name.*, ".scales") or
+            std.mem.endsWith(u8, name.*, ".biases") or
+            std.mem.eql(u8, name.*, "lm_head.weight") or
+            std.mem.eql(u8, name.*, "embed_tokens.weight"))
+            return error.UnsupportedDflashQuant;
+    }
+}
+
 pub fn loadDflash(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -1708,14 +1793,17 @@ fn loadDflashImpl(
 
     var weights = if (gguf_file) |*gf|
         try loadWeightsFromGguf(allocator, gf, s)
+    else if (cfg.ergo_dspark)
+        try @import("../../../../sdk/weights/load.zig").loadWeightsOpt(io, allocator, model_dir, .{ .keep_f16 = true, .nocache = true })
     else
         try model_mod.loadWeights(io, allocator, model_dir);
     defer weights.deinit();
 
     const nax = transformer_mod.verifyQmmNaxAvailable();
-    const eff_bits: u32 = explicit_bits orelse defaultQuantBitsForCfg(&cfg, nax);
+    const eff_bits: u32 = if (cfg.ergo_dspark) 0 else explicit_bits orelse defaultQuantBitsForCfg(&cfg, nax);
     // Selector hidden_projection is tiny (~1M params); keep it at the base default when auto-quantizing large DFlash2 to 4-bit.
-    const sel_bits: u32 = explicit_bits orelse defaultQuantBits(nax);
+    const sel_bits: u32 = if (cfg.ergo_dspark) 0 else explicit_bits orelse defaultQuantBits(nax);
+    if (cfg.ergo_dspark) try validateErgoDraftWeights(&weights);
 
     var own_lm_head: ?DflashLinear = null;
     errdefer if (own_lm_head) |*head| head.deinit();
@@ -1860,7 +1948,7 @@ fn loadDflashImpl(
         if (markov) |*mh| mh.appendEval(eval_vec);
         if (head) |*hd| hd.appendEval(eval_vec);
         if (own_lm_head) |*lm_head| lm_head.appendEval(eval_vec);
-        _ = mlx.mlx_eval(eval_vec);
+        try mlx.check(mlx.mlx_eval(eval_vec));
     }
     // Hand the bf16 sources the load-time quantization freed back to the OS
     // instead of leaving them in MLX's buffer pool.
@@ -1962,6 +2050,21 @@ pub const DflashCtx = struct {
     /// Absolute trunk position one past the last cached context token.
     pub fn absLen(self: *const DflashCtx) usize {
         return self.base_pos + self.cache.step;
+    }
+
+    /// All draft layers have equal-length dense buffers. Express a common
+    /// ring drop in the outer origin so RAM and SSD snapshots keep their
+    /// existing contiguous layout and RoPE positions stay unchanged.
+    fn rebaseSliding(self: *DflashCtx) void {
+        const drop = self.cache.entries[0].base;
+        if (drop == 0) return;
+        for (self.cache.entries) |*entry| {
+            std.debug.assert(entry.base == drop);
+            entry.base = 0;
+            entry.offset -= drop;
+        }
+        self.cache.step -= drop;
+        self.base_pos += drop;
     }
 
     /// Collect cache buffers for a batched eval (prefill-chunk discipline:
@@ -3377,8 +3480,14 @@ pub fn appendContext(
         }
         defer _ = mlx.mlx_array_free(k);
         defer _ = mlx.mlx_array_free(v);
-        _ = try ctx.cache.update(@intCast(li), k, v, s, 0);
+        if (cfg.ergo_dspark) {
+            const window = cfg.sliding_window;
+            _ = try ctx.cache.updateSliding(@intCast(li), k, v, s, window, window, window + KVCache.tail_slack);
+        } else {
+            _ = try ctx.cache.update(@intCast(li), k, v, s, 0);
+        }
     }
+    if (cfg.ergo_dspark) ctx.rebaseSliding();
 }
 
 /// A copy of `x` in `like`'s dtype. An f16 trunk (Hadamard packs) feeding a
@@ -3537,14 +3646,15 @@ pub fn forwardBlock(
         defer _ = mlx.mlx_array_free(bk);
         defer _ = mlx.mlx_array_free(bv);
 
-        // Append block K/V into spare capacity; the view spans ctx + block.
-        const view = try ctx.cache.update(@intCast(li), bk, bv, s, 0);
-        // A sliding layer never sees context before the first query's window:
-        // attend over the rest, so the cost stops growing with the context.
-        const skip: usize = if (lw.layer_type == .sliding_attention)
-            @min(ctx_len, (anchor_pos -| (cfg.sliding_window - 1)) -| ctx.base_pos)
-        else
-            0;
+        // The rolling cache returns exactly the positions in the mask.
+        // Its retention slack keeps the complete context window through
+        // scratch appends, which are truncated before rebasing coordinates.
+        const view = if (cfg.ergo_dspark) blk: {
+            const window = cfg.sliding_window;
+            const span: u32 = @intCast(ctx_len - swa_skip + q_len);
+            break :blk try ctx.cache.updateSliding(@intCast(li), bk, bv, s, span, window, window + KVCache.tail_slack);
+        } else try ctx.cache.update(@intCast(li), bk, bv, s, 0);
+        const skip = if (!cfg.ergo_dspark and lw.layer_type == .sliding_attention) swa_skip else 0;
         var kv_k = view.k;
         var kv_v = view.v;
         var cut: [2]mlx.mlx_array = .{ .{ .ctx = null }, .{ .ctx = null } };
@@ -3647,6 +3757,7 @@ pub fn forwardBlock(
 
     // Evict the block K/V — the context cache must be exactly as it was.
     try ctx.cache.truncate(ctx_len, s);
+    if (cfg.ergo_dspark) ctx.rebaseSliding();
 
     const out = try rmsNormFn(x, model.final_norm, cfg.rms_norm_eps, s);
     _ = mlx.mlx_array_free(x);
@@ -6397,4 +6508,149 @@ test "dflash: selectorTraceApply matches synchronous selectPath greedy tokens id
     try mlx.check(mlx.mlx_array_eval(got));
     const gd = mlx.mlx_array_data_int32(got).?;
     for (0..m) |t| try testing.expectEqual(@as(i32, @intCast(sync_path.ids[t])), gd[t]);
+}
+
+test "dflash: Ergo DSpark preserves the released draft contract" {
+    const raw =
+        \\{"architectures":["DSparkDraftModel"], "model_type":"qwen3", "dtype":"bfloat16",
+        \\ "dflash_config":{"attention_mode":"gqa","confidence_head_alpha":1.0,
+        \\    "confidence_head_with_markov":true,"enable_confidence_head":true,
+        \\    "markov_head_type":"vanilla","markov_rank":256,"mask_token_id":4,
+        \\    "projector_type":"dspark","target_layer_ids":[1,16,31,46,61]},
+        \\ "enable_confidence_head":true,"confidence_head_with_markov":true,
+        \\ "markov_head_type":"vanilla","markov_rank":256,"block_size":8,
+        \\ "draft_vocab_size":262144,"vocab_size":262144,"hidden_size":8192,
+        \\ "num_target_layers":64,"num_hidden_layers":5,"intermediate_size":16384,
+        \\ "num_attention_heads":64,"num_key_value_heads":8,"head_dim":128,
+        \\ "rms_norm_eps":1e-12,"rope_theta":1000000,
+        \\ "rope_parameters":{"rope_theta":1000000,"rope_type":"default"},
+        \\ "sliding_window":32768,"layer_types":["sliding_attention","sliding_attention",
+        \\    "sliding_attention","sliding_attention","sliding_attention"]}
+    ;
+    var cfg = try parseConfigFromJson(testing.allocator, raw);
+    defer cfg.deinit(testing.allocator);
+    try testing.expect(cfg.ergo_dspark);
+    try testing.expectEqual(@as(f32, 1_000_000), cfg.rope_theta);
+    try testing.expectEqual(@as(u32, 256), cfg.markov_rank);
+    try testing.expect(cfg.is_causal);
+    try testing.expect(!cfg.rope_traditional);
+    try testing.expect(cfg.anchor_row_drafts);
+    try testing.expectEqual(@as(u32, 9), cfg.block_size);
+    try testing.expectEqual(@as(u32, 32768), cfg.sliding_window);
+    try testing.expectEqual(TargetHiddenReduction.none, cfg.target_hidden_reduction);
+    try testing.expectEqualSlices(u32, &.{ 1, 16, 31, 46, 61 }, cfg.captureIds());
+    try testing.expectEqual(@as(u32, 0), defaultQuantBitsForCfg(&cfg, false));
+}
+
+test "dflash: Ergo DSpark projects through the borrowed affine head" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    // Two output rows encode signed +1 and -2. The per-row FP32 scales
+    // are 0.25 and 0.5. Eight BF16 all-one inputs exercise block dispatch.
+    var words: [64]u32 = @splat(0x81818181);
+    @memset(words[32..], 0x7e7e7e7e);
+    const scales = [_]f32{ 0.25, 0.5 };
+    const bias = [_]f32{ -32, -64 };
+    const input: [8 * 128]u16 = @splat(0x3f80);
+    const w = mlx.mlx_array_new_data(&words, &.{ 2, 32 }, 2, .uint32);
+    defer _ = mlx.mlx_array_free(w);
+    const sc = mlx.mlx_array_new_data(&scales, &.{ 2, 1 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(sc);
+    const bi = mlx.mlx_array_new_data(&bias, &.{ 2, 1 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(bi);
+    const x = mlx.mlx_array_new_data(&input, &.{ 1, 8, 128 }, 3, .bfloat16);
+    defer _ = mlx.mlx_array_free(x);
+    var trunk: Transformer = undefined;
+    trunk.config = .{ .model_type = "ergo", .hidden_size = 128, .vocab_size = 2 };
+    trunk.s = s;
+    trunk.rht = null;
+    trunk.ternary_2bit = false;
+    trunk.bits_cache = .{};
+    trunk.lm_head_w = w;
+    trunk.lm_head_s = sc;
+    trunk.lm_head_b = bi;
+    var model: DflashModel = undefined;
+    model.s = s;
+    model.config.ergo_dspark = true;
+    model.config.output_multiplier = 1;
+    model.config.logit_softcap = 0;
+    model.own_lm_head = null;
+    model.draft_head = null;
+    model.rerank_coarse = null;
+    try model.buildDraftHead(&trunk, 4);
+    try testing.expect(model.draft_head == null);
+    const y = try model.draftLogits(&trunk, x);
+    defer _ = mlx.mlx_array_free(y);
+    try testing.expectEqualSlices(c_int, &.{ 1, 8, 2 }, mlx.getShape(y));
+    const actual = try TinyFix.readF32(y, testing.allocator, s);
+    defer testing.allocator.free(actual);
+    for (0..8) |i| {
+        try testing.expectApproxEqAbs(@as(f32, 32), actual[2 * i], 1e-4);
+        try testing.expectApproxEqAbs(@as(f32, -128), actual[2 * i + 1], 1e-4);
+    }
+}
+
+test "dflash: Ergo rolling draft cache matches full-buffer causal attention" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const s = mlx.gpuStream();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [512]u8 = undefined;
+    const dir = path[0..try tmp.dir.realPath(io, &path)];
+    try TinyFix.writeAssistant(io, tmp.dir, dir, s);
+    var model = try loadDflashQuant(io, allocator, s, dir, 0);
+    defer model.deinit();
+    model.config.is_causal = true;
+    model.config.sliding_window = 8;
+    for (model.layers) |*layer| layer.layer_type = .sliding_attention;
+    var plain = try DflashCtx.init(allocator, &model, 115);
+    defer plain.deinit();
+    var rolling = try DflashCtx.init(allocator, &model, 115);
+    defer rolling.deinit();
+
+    // Long prefill chunks followed by a mix of full and partial commits.
+    // The total crosses the allocator's growth boundary multiple times.
+    const writes = [_]usize{ 253, 199, 100, 4, 1, 3, 250, 1, 2, 4, 3 };
+    var pos: usize = 115;
+    for (writes, 0..) |n, i| {
+        const c0 = try TinyFix.capArr(n, 400 + i, s);
+        defer _ = mlx.mlx_array_free(c0);
+        const c1 = try TinyFix.capArr(n, 410 + i, s);
+        defer _ = mlx.mlx_array_free(c1);
+        model.config.ergo_dspark = false;
+        try appendContext(&model, &plain, &.{ c0, c1 }, pos);
+        model.config.ergo_dspark = true;
+        try appendContext(&model, &rolling, &.{ c0, c1 }, pos);
+        pos += n;
+        if (i == 1) {
+            var snap = try rolling.cache.snapshot();
+            defer snap.deinit();
+            try rolling.cache.restore(&snap);
+        }
+
+        const noise = try TinyFix.capArr(4, 500 + i, s);
+        defer _ = mlx.mlx_array_free(noise);
+        model.config.ergo_dspark = false;
+        const expected = try forwardBlock(&model, &plain, noise, pos);
+        defer _ = mlx.mlx_array_free(expected);
+        model.config.ergo_dspark = true;
+        const result = try forwardBlock(&model, &rolling, noise, pos);
+        defer _ = mlx.mlx_array_free(result);
+        var eq = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(eq);
+        try mlx.check(mlx.mlx_array_equal(&eq, result, expected, false, s));
+        var equal = false;
+        try mlx.check(mlx.mlx_array_item_bool(&equal, eq));
+        try testing.expect(equal);
+        try testing.expectEqual(pos, rolling.absLen());
+    }
+    try testing.expect(rolling.base_pos > 115);
+    for (rolling.cache.entries, plain.cache.entries) |actual, expected| {
+        try testing.expect(KVCache.bufferCapacity(actual.keys) <= 512);
+        try testing.expect(KVCache.bufferCapacity(expected.keys) > 512);
+        try testing.expectEqual(@as(usize, 0), actual.base);
+        try testing.expectEqual(rolling.cache.step, actual.offset);
+    }
 }

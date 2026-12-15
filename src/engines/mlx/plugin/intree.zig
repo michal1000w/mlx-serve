@@ -47,6 +47,12 @@ pub fn dsv41(xfm: *const Transformer) ?*v41plugin.Module {
     return if (served(b.table, @import("../../../plugins/deepseek_v41/config.zig").plugin.name)) v41plugin.moduleOf(b.model) else null;
 }
 
+pub fn ergoModule(xfm: *const Transformer) ?*anyopaque {
+    const binding = xfm.config.plugin orelse return null;
+    if (binding.outside or !served(binding.table, @import("../../../plugins/ergo/config.zig").plugin.name)) return null;
+    return module(xfm);
+}
+
 pub fn dsv41RequiringEngramWiring(xfm: *const Transformer) ?*v41plugin.Module {
     const binding = xfm.config.plugin orelse return null;
     if (binding.outside) return null;

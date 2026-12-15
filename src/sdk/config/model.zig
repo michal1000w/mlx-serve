@@ -533,6 +533,8 @@ pub const ModelConfig = struct {
     stream_experts_override: ?@import("../weights/streamed.zig").Setting = null,
     /// Dense context K/V a loaded DFlash drafter keeps per trunk token, per request. Stamped at load.
     drafter_ctx_bytes_per_token: u64 = 0,
+    /// Maximum allocated rows per buffer for a rolling draft cache. Zero is unbounded.
+    drafter_ctx_rolling_capacity: u32 = 0,
     /// `drafter` setting: null or "auto" = the in-dir probe, "off", or a path. Owned.
     drafter_override: ?[]const u8 = null,
     /// The pack's `config_overrides` document that was deep-merged into the bytes this config was parsed
@@ -1021,7 +1023,13 @@ pub const ModelConfig = struct {
     /// chunk replays a window through its decoder layers, reading their whole expert banks, and fuller expert tiles
     /// pay; past 8192 its per-row costs grow).
     pub fn prefillChunkMax(self: *const ModelConfig) u32 {
-        return if (self.isDsv41()) 8192 else 0;
+        if (self.isDsv41()) return 8192;
+        return self.prefillChunkHardMax();
+    }
+
+    /// The largest actual forward span the architecture accepts. Zero means the planner may merge a short tail.
+    pub fn prefillChunkHardMax(self: *const ModelConfig) u32 {
+        return if (self.isErgo()) @import("../../plugins/ergo/model_config.zig").max_prefill_rows else 0;
     }
 
     /// `width` no wider than `prefillChunkMax`, an explicit `--prefill-chunk` included. A model that sizes its own
@@ -1295,6 +1303,10 @@ pub const ModelConfig = struct {
     pub fn isNemoSpeech(self: *const ModelConfig) bool {
         const b = self.plugin orelse return false;
         return self.pluginHears() and std.mem.eql(u8, b.table.name.slice(), "nemotron_transcribe");
+    }
+
+    pub fn isErgo(self: *const ModelConfig) bool {
+        return std.mem.eql(u8, self.model_type, "ergo");
     }
 
     pub fn isDsv41(self: *const ModelConfig) bool {
@@ -4935,9 +4947,21 @@ pub fn loadModelWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []c
         pk_ctx = .{ .b = b, .keep_vision_tower = load_vision and !config.plugin_media, .is_dsv41 = config.isDsv41() };
         break :blk .{ .ctx = &pk_ctx, .keep = &PluginKeep.call };
     } else null;
-    // A pack an outside quant plugin reads keeps its tensors as stored: the plugin reads its own dtypes.
-    const keep_f16 = config.actDtype() == .float16 or @import("../quant/outside.zig").claimsPack(io, allocator, model_dir);
-    var weights = try loadWeightsOpt(io, allocator, model_dir, .{ .vision = load_vision, .audio_tower = config.qwen_audio != null or config.pluginHears(), .keep_f16 = keep_f16, .skip = if (config.isQwen4() and config.embedded_ple_payload_bytes != null) qwen4_exp.embeddedTensorName else null, .keep_key = plugin_keep, .defer_qwen4_norms = config.isQwen4(), .dsv41 = config.isDsv41(), .nocache = pluginTensorNocache(config) or largePackNocache(io, model_dir), .modelopt = config.modelopt });
+    // Ergo and outside quant plugins read their tensors in the stored dtypes.
+    const ergo = std.mem.eql(u8, config.model_type, "ergo");
+    const keep_f16 = ergo or config.actDtype() == .float16 or @import("../quant/outside.zig").claimsPack(io, allocator, model_dir);
+    var weights = try loadWeightsOpt(io, allocator, model_dir, .{
+        .vision = load_vision,
+        .audio_tower = config.qwen_audio != null or config.pluginHears(),
+        .keep_f16 = keep_f16,
+        .skip = if (config.isQwen4() and config.embedded_ple_payload_bytes != null) qwen4_exp.embeddedTensorName else null,
+        .keep_key = plugin_keep,
+        .defer_qwen4_norms = config.isQwen4(),
+        .dsv41 = config.isDsv41(),
+        .nocache = pluginTensorNocache(config) or largePackNocache(io, model_dir),
+        .packed_cvq = ergo and builtin.os.tag.isDarwin(),
+        .modelopt = config.modelopt,
+    });
     errdefer weights.deinit();
     // Still lazy here, so the other ranks' tensors are dropped before any byte is read.
     // A `ModelTable.dist` plugin keeps global checkpoint layer names filtered by `keep_key`, without renumbering,
@@ -10326,4 +10350,42 @@ test "safetensorsPackBytes: sums shards and file symlinks while skipping non-saf
     const path_len = try tmp.dir.realPath(io, &path_buf);
     try std.testing.expectEqual(@as(u64, 10 + 6 + 4), safetensorsPackBytes(io, path_buf[0..path_len]));
     try std.testing.expectEqual(@as(u64, 0), safetensorsPackBytes(io, "/nonexistent-mlx-serve-dir-check"));
+}
+
+test "loadModelWeights: Ergo reads oversized packed codes and preserves f32 scales" {
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const codes_len = 3068133376;
+    const codes_name = "layers.0.feed_forward.up_proj.cvq_v2_codes";
+    const scale_name = "layers.0.feed_forward.expert_output_norm.scale";
+    const hdr = "{\"" ++ codes_name ++ "\":{\"dtype\":\"U8\",\"shape\":[3068133376],\"data_offsets\":[0,3068133376]}," ++
+        "\"" ++ scale_name ++ "\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[3068133376,3068133380]}}";
+    var prefix: [8 + hdr.len]u8 = undefined;
+    std.mem.writeInt(u64, prefix[0..8], hdr.len, .little);
+    @memcpy(prefix[8..], hdr);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &prefix });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/model.safetensors", .{dir}, 0);
+    defer testing.allocator.free(path);
+    const fd = std.c.open(path, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+    try testing.expect(fd >= 0);
+    defer _ = std.c.close(fd);
+    try testing.expectEqual(@as(i64, prefix.len + codes_len), std.c.lseek(fd, prefix.len + codes_len, std.c.SEEK.SET));
+    const scale: f32 = 1.0001;
+    var bytes: [4]u8 = undefined;
+    std.mem.writeInt(u32, &bytes, @bitCast(scale), .little);
+    try testing.expectEqual(@as(isize, bytes.len), std.c.write(fd, &bytes, bytes.len));
+
+    var cfg: ModelConfig = .{ .model_type = "ergo" };
+    var weights = try loadModelWeights(io, testing.allocator, dir, &cfg, false);
+    defer weights.deinit();
+    const codes = weights.get(codes_name) orelse return error.MissingCodes;
+    try testing.expectEqual(@as(usize, codes_len), mlx.mlx_array_size(codes));
+    const norm = weights.get(scale_name) orelse return error.MissingScale;
+    try testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(norm));
+    try mlx.check(mlx.mlx_array_eval(norm));
+    try testing.expectEqual(scale, mlx.mlx_array_data_float32(norm).?[0]);
 }

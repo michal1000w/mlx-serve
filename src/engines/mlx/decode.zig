@@ -378,12 +378,19 @@ pub fn runSingleDecodeTick(sch: *Scheduler, slot: *Slot) !void {
         },
         else => inner_err = e,
     };
+    return finishSingleDecodeTick(slot, inner_err);
+}
+
+fn finishSingleDecodeTick(slot: *Slot, inner_err: ?anyerror) !void {
     mlx.checkErrorDecode() catch |mlx_err| {
         log.err("[scheduler] decode aborted: MLX failure mid-generation ({s}) — failing this request, the server keeps serving\n", .{@errorName(mlx_err)});
         slot.markError(@errorName(mlx_err));
         return;
     };
-    if (inner_err) |e| return e;
+    if (inner_err) |e| {
+        if (e != error.InsufficientMemory) return e;
+        slot.markError(@errorName(e));
+    }
 }
 
 fn runSingleDecodeTickInner(sch: *Scheduler, slot: *Slot) !void {
@@ -786,4 +793,26 @@ test "a crowded MTP row runs the per-tick guards before it joins the batched tic
         try testing.expect(bound.fired);
         try testing.expectEqual(.errored, slot.state);
     }
+}
+
+test "Ergo residency pressure errors only the affected decode slot" {
+    var slots: [2]Slot = undefined;
+    for (&slots) |*slot| {
+        slot.io = testing.io;
+        slot.allocator = testing.allocator;
+        slot.out_mu = .init;
+        slot.out_cond = .init;
+        slot.out_event = .unset;
+        slot.sink = null;
+        slot.finished = false;
+        slot.error_code = null;
+    }
+    defer for (&slots) |*slot| {
+        if (slot.error_code) |code| testing.allocator.free(code);
+    };
+    try finishSingleDecodeTick(&slots[0], error.InsufficientMemory);
+    try finishSingleDecodeTick(&slots[1], null);
+    try testing.expect(slots[0].errorNameIs("InsufficientMemory"));
+    try testing.expect(slots[1].error_code == null);
+    try testing.expectError(error.PluginForwardFailed, finishSingleDecodeTick(&slots[1], error.PluginForwardFailed));
 }

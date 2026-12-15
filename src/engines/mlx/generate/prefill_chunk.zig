@@ -14,7 +14,6 @@ const glm5_bill = @import("../admission/glm5_bill.zig");
 const getEffectiveContextLength = @import("../admission/context.zig").getEffectiveContextLength;
 const verify_rows_max = @import("init.zig").verify_rows_max;
 
-
 /// `--prefill-chunk` for an embedded engine's u32 chunk (ds4): 0 = the engine's default.
 pub fn explicitPrefillChunkU32() u32 {
     if (!generate_mod.prefillCli().explicit) return 0;
@@ -235,6 +234,20 @@ pub fn nextChunkEnd(
     want_ssm_cp: bool,
     ssm_cp_stride: usize,
     ssm_cp_offset: usize,
+    adaptive_width: bool,
+    dense_low_grid: bool,
+) usize {
+    return cappedChunkEnd(pos, prefix_len, default_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, adaptive_width, dense_low_grid, 0);
+}
+
+/// A zero max_chunk keeps the nominal width and tail-merging rules unconstrained.
+pub fn cappedChunkEnd(
+    pos: usize,
+    prefix_len: usize,
+    default_chunk: usize,
+    want_ssm_cp: bool,
+    ssm_cp_stride: usize,
+    ssm_cp_offset: usize,
     // Is the per-chunk adaptive width live for this prefill? Only then does the merge bound scale.
     adaptive_width: bool,
     // Does this arch get the dense low anchors? Same gate as the checkpoint-retention
@@ -242,8 +255,10 @@ pub fn nextChunkEnd(
     // stride-boundary chunking byte-for-byte: a coarsened stride must not buy
     // extra MoE chunks (each one re-streams the expert weights).
     dense_low_grid: bool,
+    max_chunk: usize,
 ) usize {
-    var end = @min(pos + default_chunk, prefix_len);
+    const cap_end = if (max_chunk == 0) prefix_len else pos +| max_chunk;
+    var end = @min(pos +| default_chunk, prefix_len, cap_end);
     if (want_ssm_cp and ssm_cp_stride > 0) {
         const abs_pos = pos + ssm_cp_offset;
         const abs_end = end + ssm_cp_offset;
@@ -261,7 +276,7 @@ pub fn nextChunkEnd(
             cut_abs = low_anchor + ssm_cp_offset;
         if (cut_abs != 0) return cut_abs - ssm_cp_offset;
     }
-    if (end < prefix_len and prefix_len - end < tailMergeMaxFor(default_chunk, adaptive_width)) {
+    if (end < prefix_len and prefix_len <= cap_end and prefix_len - end < tailMergeMaxFor(default_chunk, adaptive_width)) {
         // Absorb a tiny tail instead of paying a full graph build + eval
         // barrier for a few tokens. With checkpointing active this can only
         // extend within a boundary-free span (the boundary case returned
@@ -306,6 +321,12 @@ pub fn ssmSnapshotBackoff(want_ssm_cp: bool, prefix_len: usize, restored: bool) 
     if (!want_ssm_cp) return 0;
     if (prefix_len <= SSM_SNAPSHOT_BACKOFF) return if (restored) prefix_len else 0;
     return SSM_SNAPSHOT_BACKOFF;
+}
+
+/// Leave room for the final logits row in the same forward as the backoff.
+pub fn cappedSnapshotBackoff(want_ssm_cp: bool, prefix_len: usize, restored: bool, max_chunk: usize) usize {
+    const backoff = ssmSnapshotBackoff(want_ssm_cp, prefix_len, restored);
+    return if (max_chunk == 0) backoff else @min(backoff, max_chunk - 1);
 }
 
 /// Under `longCtxGated` the chunk loop lays dense checkpoint anchors every 8192
@@ -488,15 +509,30 @@ pub fn wholePromptPlan(
     dense_low_grid: bool,
     keep: CheckpointKeep,
 ) !WholePromptPlan {
+    return cappedWholePromptPlan(allocator, n, chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, adaptive_width, dense_low_grid, keep, 0);
+}
+
+pub fn cappedWholePromptPlan(
+    allocator: std.mem.Allocator,
+    n: usize,
+    chunk: usize,
+    want_ssm_cp: bool,
+    ssm_cp_stride: usize,
+    ssm_cp_offset: usize,
+    adaptive_width: bool,
+    dense_low_grid: bool,
+    keep: CheckpointKeep,
+    max_chunk: usize,
+) !WholePromptPlan {
     var spans: std.ArrayList(u64) = .empty;
     errdefer spans.deinit(allocator);
     var cps: std.ArrayList(u64) = .empty;
     errdefer cps.deinit(allocator);
     const prefix_len = n -| 1;
-    const loop_end = prefix_len - ssmSnapshotBackoff(want_ssm_cp, prefix_len, ssm_cp_offset > 0);
+    const loop_end = prefix_len - cappedSnapshotBackoff(want_ssm_cp, prefix_len, ssm_cp_offset > 0, max_chunk);
     var pos: usize = 0;
     while (pos < loop_end) {
-        const end = nextChunkEnd(pos, loop_end, chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, adaptive_width, dense_low_grid);
+        const end = cappedChunkEnd(pos, loop_end, chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, adaptive_width, dense_low_grid, max_chunk);
         try spans.append(allocator, end + ssm_cp_offset);
         if (want_ssm_cp and ssmCapturePos(ssm_cp_stride, end + ssm_cp_offset, dense_low_grid)) try cps.append(allocator, end + ssm_cp_offset);
         pos = end;
@@ -524,7 +560,6 @@ pub fn wholePromptCheckpointBound(n: usize, base_stride: usize, dense_low_grid: 
 }
 
 // ── tests ──
-
 
 test "decodeShareCapped: the share cap narrows an explicit and an env width" {
     const saved_override = generate_mod.prefillCli().override;
@@ -1312,4 +1347,33 @@ test "reservedPrefillTokens: a reserving model reserves its whole request to the
     var toy = ling;
     toy.model_type = "toy_hybrid";
     try t.expectEqual(@as(u64, 33_591 + 512), reservedPrefillTokens(&toy, 33_591, 11_198, 512));
+}
+
+test "Ergo generation keeps a 34-token prompt inside the hard prefill row cap" {
+    const cfg: model_mod.ModelConfig = .{ .model_type = "ergo" };
+    const cap = cfg.prefillChunkHardMax();
+    try std.testing.expectEqual(@as(usize, 32), cappedChunkEnd(0, 33, 32, false, 0, 0, false, false, cap));
+    try std.testing.expectEqual(@as(usize, 33), cappedChunkEnd(32, 33, 32, false, 0, 0, false, false, cap));
+    try std.testing.expectEqual(@as(usize, 32), cappedChunkEnd(0, 33, 64, false, 0, 0, false, false, cap));
+    try std.testing.expectEqual(@as(usize, 31), cappedChunkEnd(0, 31, 24, false, 0, 0, false, false, cap));
+    try std.testing.expectEqual(@as(usize, 33), cappedChunkEnd(0, 33, 32, false, 0, 0, false, false, 0));
+    try std.testing.expectEqual(@as(usize, 16), cappedChunkEnd(0, 33, 32, true, 16, 0, false, false, cap));
+    var whole = try cappedWholePromptPlan(std.testing.allocator, 34, 32, false, 0, 0, false, false, .{}, cap);
+    defer whole.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(u64, &.{ 32, 33, 34 }, whole.spans);
+    var checkpointed = try cappedWholePromptPlan(std.testing.allocator, 10, 4, true, 16, 8, false, false, .{}, 4);
+    defer checkpointed.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(u64, &.{ 12, 14, 18 }, checkpointed.spans);
+    try std.testing.expectEqualSlices(u64, &.{14}, checkpointed.checkpoints);
+}
+
+test "DeepSeek V4.1 merges a short tail past its preferred chunk width" {
+    const cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41" };
+    const preferred = cfg.cappedPrefillChunk(16_384);
+    try testing.expectEqual(@as(usize, 8192), preferred);
+    const hard = cfg.prefillChunkHardMax();
+    try testing.expectEqual(@as(usize, 8193), cappedChunkEnd(0, 8193, preferred, false, 0, 0, false, false, hard));
+    var plan = try cappedWholePromptPlan(testing.allocator, 8194, preferred, false, 0, 0, false, false, .{}, hard);
+    defer plan.deinit(testing.allocator);
+    try testing.expectEqualSlices(u64, &.{ 8193, 8194 }, plan.spans);
 }

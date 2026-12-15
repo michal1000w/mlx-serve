@@ -2168,6 +2168,27 @@ const corpus = [_]Expect{
         .tool_name = "list_files",
         .tool_count = 1,
     },
+    .{
+        .family = "ergo",
+        .name = "live forced opener with null arguments followed by a valid control call",
+        .raw = "I<ctrl3>{\"name\":\"record_probe\",\"arguments\":null}<ctrl3>{\"name\":\"record_probe\",\"arguments\":{\"label\":\"Orchid\",\"count\":3}}<ctrl4>",
+        .tool_name = "record_probe",
+        .tool_count = 1,
+        .tool_arg_key = "label",
+        .tool_arg_value = "Orchid",
+    },
+    .{
+        .family = "ergo",
+        .name = "null control call arguments do not create a tool call",
+        .raw = "<ctrl3>{\"name\":\"record_probe\",\"arguments\":null}<ctrl4>",
+        .no_tool_calls = true,
+    },
+    .{
+        .family = "ergo",
+        .name = "balanced null control call at EOS cannot become an empty call",
+        .raw = "<ctrl3>{\"name\":\"record_probe\",\"arguments\":null}",
+        .no_tool_calls = true,
+    },
 };
 
 /// Control tags that must never appear in visible content, regardless of
@@ -2749,7 +2770,7 @@ test "format corpus: no flush boundary lands inside a tool-call opener, any fami
     const gate_split_markers = [_][]const u8{
         "<tool_call", "<|tool_call", "<atem:",
         "<｜DSML｜",
-        "<function",  "<invoke",
+        "<function",  "<invoke",     "<ctrl3>",
     };
     var checked: usize = 0;
     for (corpus) |entry| {

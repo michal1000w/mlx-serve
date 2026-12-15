@@ -82,7 +82,12 @@ test "served audit: every fixture config of a served type is claimed, or its dec
     for (registry.model_configs) |f| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = f.bytes });
+        if (std.mem.eql(u8, sdk_plugin.modelTypeOf(arena, f.bytes) catch "", "ergo")) {
+            const fixture = try @import("../../../plugins/ergo/config.zig").fixturePack(arena, f.bytes);
+            for (fixture.files) |file| try tmp.dir.writeFile(io, .{ .sub_path = file.name, .data = file.bytes });
+        } else {
+            try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = f.bytes });
+        }
         var buf: [512]u8 = undefined;
         const dir = buf[0..try tmp.dir.realPath(io, &buf)];
         const row = auditPack(io, arena, dir, f.bytes);

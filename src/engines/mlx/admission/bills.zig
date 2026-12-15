@@ -163,7 +163,17 @@ fn slotFixedKvBytesUpTo(config: *const model_mod.ModelConfig, kv_bits: u64, chun
     // The ring, and the copy of its window at the prompt's end the hot cache keeps (`KVCache.ringTail`).
     const tail: u64 = sliding_ring.tailRows(@intCast(keep -| model_mod.ModelConfig.SLIDING_RING_SLACK));
     const ring_rows: u64 = @min(keep +| chunk, rows) +| @min(tail, rows);
-    return config.qsaRingBytes() +| kvBytesPerTokenAtBits(config.slidingRowBytes(), kv_bits) *| ring_rows;
+    return config.qsaRingBytes() +| kvBytesPerTokenAtBits(config.slidingRowBytes(), kv_bits) *| ring_rows +| rollingDrafterBytes(config, rows, chunk);
+}
+
+/// The rolling draft cache may allocate its replacement before freeing its previous buffer.
+fn rollingDrafterBytes(config: *const model_mod.ModelConfig, rows: u64, chunk: u64) u64 {
+    if (config.drafter_ctx_rolling_capacity == 0) return 0;
+    const cache = transformer_mod.KVCache;
+    const cap: usize = config.drafter_ctx_rolling_capacity;
+    const needed: usize = @intCast(@min(cap, rows +| @max(chunk, 9)));
+    const capacity = @min(cap, cache.nextCapacity(needed - 1, needed));
+    return 2 * capacity * config.drafter_ctx_bytes_per_token;
 }
 
 const sdk_bill = @import("../../../sdk/bill/prefill.zig");
@@ -172,7 +182,6 @@ pub const kvBytesPerTokenAtBits = sdk_bill.kvBytesPerTokenAtBits;
 pub const PREFILL_RUNTIME_FLOOR_BYTES = sdk_bill.PREFILL_RUNTIME_FLOOR_BYTES;
 pub const PrefillRequestTerms = sdk_bill.PrefillRequestTerms;
 pub const prefillMemoryNeeded = sdk_bill.prefillMemoryNeeded;
-
 
 /// How many MoE layers' gather-sort expansions coexist between eval points.
 /// Mirrors `Transformer.MOE_EVAL_EVERY_N_LAYERS` — the MoE prefill loop evals
@@ -251,13 +260,11 @@ fn growCoexistBytes(config: *const model_mod.ModelConfig, warm: WarmPrefix, seq:
     return warm.capacity_tokens *| kv_per_tok / attn *| window;
 }
 
-
 /// `glmDsaWith` reads the old indexer tail before append, then the new latent + indexer.
 /// The unused old latent is lazy and never materialized. Both indexer views may coexist.
 pub fn glm5DequantWidth(config: *const model_mod.ModelConfig) u64 {
     return (@as(u64, config.dsa_kv_lora_rank) + 4 * @as(u64, config.dsa_index_head_dim)) * 2;
 }
-
 
 /// Per-TOKEN bytes of prefill working set that live OUTSIDE the MLP envelope,
 /// because the arch runs streams the envelope does not model. MEASURED as the
@@ -289,6 +296,10 @@ pub fn prefillStreamBytesPerToken(config: *const model_mod.ModelConfig) u64 {
 }
 
 pub fn prefillStreamBytesPerTokenOn(config: *const model_mod.ModelConfig, nax: bool) u64 {
+    if (config.plugin) |b| {
+        const streams = b.billTerms().prefill_streams;
+        if (streams > 0) return streams;
+    }
     // GLM-5 on NAX: the sorted expert gather reads tokens through its row map (no top_k
     // replica) and the per-core KDA recurrence holds no per-layer q/k/v stream.
     if (nax and config.isGlm5()) return 0;

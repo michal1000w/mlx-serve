@@ -42,7 +42,6 @@ const sliceProbRow = @import("../sampling/spec_sampling.zig").sliceProbRow;
 const specDecodeUnsupported = @import("verify.zig").specDecodeUnsupported;
 const verifyArgmax = @import("verify.zig").verifyArgmax;
 
-
 fn embedTrunk(ctx: *const anyopaque, ids: mlx.mlx_array) anyerror!mlx.mlx_array {
     const xfm: *const transformer_mod.Transformer = @ptrCast(@alignCast(ctx));
     return xfm.rawEmbedding(ids);
@@ -90,6 +89,20 @@ pub const DflashPol = struct {
     timing: ?spec_rounds.Timing = null,
     timing_watch: ?io_util.Stopwatch = null,
 };
+
+pub fn ergoDraftWidth(width: u32, remaining: u32, anchor_pos: usize, position_cap: u32, context_base: usize, window: u32) u32 {
+    // Row zero attends W-1 earlier rows. A warm trunk hit can leave those taps missing.
+    if (context_base > anchor_pos -| (window - 1)) return 0;
+    // The target verifies the anchor plus the proposals in one forward.
+    const position_room = @as(usize, position_cap) -| anchor_pos;
+    return @intCast(@min(width, remaining -| 1, position_room -| 1));
+}
+
+pub fn ergoSeededSamplingNeedsPlain(sampling: SamplingParams, answer_temperature: f32) bool {
+    const think_stochastic = sampling.think_bound != null and (sampling.thinking_temperature orelse 0) > 0.01;
+    return sampling.seed != null and !sampling.keyed and
+        (sampling.temperature > 0.01 or answer_temperature > 0.01 or think_stochastic);
+}
 
 /// DFlash block-drafter step. ONE assistant forward proposes
 /// `block_size - 1` drafts, conditioned on the trunk's cached
@@ -179,24 +192,12 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     // The round policy replaces the serial fallback: a round with no drafts is the verify
     // forward at one row, so DFlash resumes whenever drafting pays again.
     if (self.dflash_pol != null and !policy_draft) round_width = 0;
-    self.dflash_round_width = round_width;
-    if (round_width == 0 and self.dflash_pol == null) {
-        const tok_opt = try self.next(allocator);
-        if (tok_opt == null) return null;
-        const tokens = try allocator.alloc(u32, 1);
-        tokens[0] = tok_opt.?;
-        return DrafterStepResult{ .tokens = tokens, .accepted_tokens = 0 };
-    }
-
     if (try self.checkStop()) return null; // t1 is this block's first emit: stop before drafting
 
     const xfm = self.xfm;
     const s = xfm.s;
     const model = self.dflash.?;
     const dctx = &self.dflash_ctx.?;
-    // Drafts the assistant proposes (0 = a plain round) and drafts the verify carries: the policy may keep fewer.
-    const m_draft: u32 = round_width;
-    var m: u32 = m_draft;
     const t1: u32 = self.next_token_id;
     // On the moe/GDN path positions come from moe_seq_offset (cache.step
     // is a bookkeeping counter the model never reads there — same rule as
@@ -210,8 +211,6 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     const hybrid_path = plugin_driver.positionsOf(self.xfm) == .hybrid;
     const anchor_pos: usize = if (moe_path or hybrid_path) self.ctx.moe_seq_offset.* else self.ctx.cache.step;
     const kv_step_snap = self.ctx.cache.step;
-    // A drafted round reads the whole context: whatever the plain rounds parked joins it first.
-    if (m_draft > 0) try self.dflashFlushPending(allocator);
     // Resync after crowd plain-batched decode where the trunk advanced without feeding assistant taps.
     if (dctx.absLen() + self.dflash_pending_rows != anchor_pos) {
         for (self.dflash_pending.items) |a| _ = mlx.mlx_array_free(a);
@@ -226,6 +225,21 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
         dctx.base_pos = anchor_pos;
     }
     std.debug.assert(dctx.absLen() + self.dflash_pending_rows == anchor_pos);
+
+    if (model.config.ergo_dspark) {
+        const position_cap = xfm.config.contextCap();
+        if (anchor_pos >= position_cap) {
+            self.done = true;
+            self.finish_reason = "length";
+            return null;
+        }
+        round_width = ergoDraftWidth(round_width, self.max_tokens -| self.completion_tokens, anchor_pos, position_cap, dctx.base_pos, model.config.sliding_window);
+    }
+    self.dflash_round_width = round_width;
+    // A drafted round reads the whole context, including the taps parked during plain rounds.
+    if (round_width > 0) try self.dflashFlushPending(allocator);
+    const m_draft = round_width;
+    var m = m_draft;
 
     const tracing = dflashTraceEnabled();
     var ph: io_util.Stopwatch = undefined;
@@ -246,8 +260,7 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     // drawn with the verify row's key, rows kept only while they match.
     const serial = self.sampling.keyed and self.sampling.temperature > 0.01 and self.sampling.seed != null;
     const stochastic = self.sampling.temperature > 0.01 and !serial;
-    // Prefix snapshots keep assistant K/V without the LiLiCorr anchor.
-    // A plain round supplies a fresh committed row for the next draft.
+    // A plain round replenishes missing Ergo history or the LiLiCorr anchor.
     if (m_draft == 0 or (model.lilicorr != null and dctx.anchor.ctx == null))
         return try self.dflashPlainRound(allocator, t1, serial, stochastic);
     if (self.dflash_pol != null) if (try self.dflashCopyRound(allocator, t1, anchor_pos, kv_step_snap, serial, stochastic, tracing, &ph, dflash_kv_watch)) |res| return res;
@@ -693,7 +706,15 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
     self.ctx.ple_defer = true;
     self.ctx.capture_ssm_seq = self.ctx.ssm_entries != null;
     if (use_vhead) self.ctx.skip_lm_head = true;
-    var verify_logits = xfm.forwardWith(&self.ctx, verify_input) catch |e| {
+    var verify_logits = blk: {
+        // Ergo has no recurrent capture flag to identify its chain verify to the plugin.
+        const was_verify = self.ctx.spec_verify;
+        if (model.config.ergo_dspark) self.ctx.spec_verify = true;
+        defer if (model.config.ergo_dspark) {
+            self.ctx.spec_verify = was_verify;
+        };
+        break :blk xfm.forwardWith(&self.ctx, verify_input);
+    } catch |e| {
         self.ctx.skip_lm_head = false;
         self.ctx.ple_defer = false;
         self.ctx.capture_ssm_seq = false;
@@ -803,7 +824,7 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
     // Append all 1+m verify captures into the assistant cache inside the verify
     // dispatch; partial accept trims the tail with an O(1) truncate (same path
     // under tracing).
-    const pre_append = model.lilicorr == null and sel_path == null;
+    const pre_append = !model.config.ergo_dspark and model.lilicorr == null and sel_path == null;
     const dctx_step_snap = dctx.cache.step;
     if (pre_append) {
         try dflash_mod.appendContext(model, dctx, cap_out, anchor_pos);
@@ -1486,7 +1507,6 @@ test "dflash sliding-window prefill skip matches full capture on first draft blo
     try testing.expectEqual(step_full.accepted_tokens, skip_acc);
 }
 
-
 test "lilicorr missing restored anchor takes a plain round and recovers it" {
     if (mlx.noGpuBackend()) return;
     const a = testing.allocator;
@@ -1891,7 +1911,6 @@ test "dflash: the round policy runs plain rounds between drafted ones, the strea
     _ = try policyArm(.{ .v2 = true, .trust = true, .sampled = true }, &serial);
 }
 
-
 test "dflash: lazy width planner probes wider on full-accept streak and jumps to m_draft on high acceptance" {
     var pol: DflashPol = .{};
     const m_draft: u32 = 7;
@@ -1972,7 +1991,8 @@ test "dflash: pre-append plus truncate rollback leaves assistant cache bit-ident
     // Path A: pre-append all bs rows, eval, then O(1) truncate to n_commit.
     try dflash_mod.appendContext(&dm, &ctx_pre, caps, 0);
     {
-        const ev = mlx.mlx_vector_array_new(); defer _ = mlx.mlx_vector_array_free(ev);
+        const ev = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ev);
         ctx_pre.appendEvalArrays(ev);
         try mlx.check(mlx.mlx_eval(ev));
     }
@@ -1981,7 +2001,8 @@ test "dflash: pre-append plus truncate rollback leaves assistant cache bit-ident
     // Path B: reference sliced append of only n_commit rows.
     try dflash_mod.appendContext(&dm, &ctx_ref, sliced, 0);
     {
-        const ev = mlx.mlx_vector_array_new(); defer _ = mlx.mlx_vector_array_free(ev);
+        const ev = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ev);
         ctx_ref.appendEvalArrays(ev);
         try mlx.check(mlx.mlx_eval(ev));
     }
@@ -1994,15 +2015,18 @@ test "dflash: pre-append plus truncate rollback leaves assistant cache bit-ident
     for (noise_f, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 11)) - 5)) * 0.1;
     const n_raw = mlx.mlx_array_new_data(noise_f.ptr, &[_]c_int{ 1, noise_ids.len, h }, 3, .float32);
     defer _ = mlx.mlx_array_free(n_raw);
-    var noise = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(noise);
+    var noise = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(noise);
     try mlx.check(mlx.mlx_astype(&noise, n_raw, .bfloat16, s));
 
     const y_pre = try dflash_mod.forwardBlock(&dm, &ctx_pre, noise, @intCast(n_commit));
     defer _ = mlx.mlx_array_free(y_pre);
     const y_ref = try dflash_mod.forwardBlock(&dm, &ctx_ref, noise, @intCast(n_commit));
     defer _ = mlx.mlx_array_free(y_ref);
-    var a32 = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(a32);
-    var b32 = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(b32);
+    var a32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a32);
+    var b32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b32);
     try mlx.check(mlx.mlx_astype(&a32, y_pre, .float32, s));
     try mlx.check(mlx.mlx_astype(&b32, y_ref, .float32, s));
     try mlx.check(mlx.mlx_array_eval(a32));
@@ -2042,4 +2066,164 @@ test "Transformer.dflash_plain starts seeded and sampleDflashPlainMs shares lear
     sampleDflashPlainMs(&gen, 28.0);
     try testing.expectEqual(@as(f32, 26.0), xfm.dflash_plain.ms);
     try testing.expectEqual(@as(u8, 0), xfm.dflash_plain.seed);
+}
+
+test "dflash: Ergo request draft width leaves room for the anchor at the position and token bounds" {
+    const cap = 1_048_576;
+    const window = 32768;
+    try testing.expectEqual(@as(u32, 8), ergoDraftWidth(8, 24, cap - 9, cap, cap - window - 9, window));
+    try testing.expectEqual(@as(u32, 2), ergoDraftWidth(8, 24, cap - 3, cap, cap - window - 3, window));
+    try testing.expectEqual(@as(u32, 0), ergoDraftWidth(8, 24, cap - 1, cap, cap - window - 1, window));
+    try testing.expectEqual(@as(u32, 0), ergoDraftWidth(8, 24, cap, cap, cap - window, window));
+    try testing.expectEqual(@as(u32, 3), ergoDraftWidth(8, 4, 0, cap, 0, window));
+}
+
+test "dflash: Ergo request seeded stochastic requests without keyed verification use plain decoding" {
+    var bound: @import("../../../sdk/request/forced.zig").ThinkBound = .{ .budget = 3, .opener_id = null, .closer_id = 1, .forced = &.{}, .in_think = false };
+    try testing.expect(ergoSeededSamplingNeedsPlain(.{ .seed = 42, .temperature = 1 }, 1));
+    try testing.expect(ergoSeededSamplingNeedsPlain(.{ .seed = 42, .temperature = 0 }, 1));
+    try testing.expect(ergoSeededSamplingNeedsPlain(.{ .seed = 42, .temperature = 0, .thinking_temperature = 1, .think_bound = &bound }, 0));
+    try testing.expect(!ergoSeededSamplingNeedsPlain(.{ .seed = 42, .temperature = 1, .keyed = true }, 1));
+    try testing.expect(!ergoSeededSamplingNeedsPlain(.{ .seed = 42, .temperature = 0 }, 0));
+    try testing.expect(!ergoSeededSamplingNeedsPlain(.{ .temperature = 1 }, 1));
+}
+
+test "dflash: Ergo request waits for every required tap row after a warm prefix restore" {
+    const cap = 100000;
+    const window = 32768;
+    try testing.expectEqual(@as(u32, 8), ergoDraftWidth(8, 32, 900, cap, 0, window));
+    try testing.expectEqual(@as(u32, 0), ergoDraftWidth(8, 32, 900, cap, 400, window));
+    try testing.expectEqual(@as(u32, 0), ergoDraftWidth(8, 32, 40966, cap, 8200, window));
+    try testing.expectEqual(@as(u32, 8), ergoDraftWidth(8, 32, 40967, cap, 8200, window));
+    try testing.expectEqual(@as(u32, 8), ergoDraftWidth(8, 32, 40968, cap, 8200, window));
+}
+
+test "dflash: Ergo target verify reaches the plugin as verify and restores the slot mode" {
+    const abi = @import("../../../abi/plugin.zig");
+    const Binding = @import("../plugin/config.zig").Binding;
+    const TestModel = struct {
+        ctx: *const transformer_mod.ForwardCtx,
+        refusal: ?abi.Verdict = null,
+        mode: ?abi.Mode = null,
+        logits: ?abi.Logits = null,
+        rows: u32 = 0,
+        was_verify_at_settle: ?bool = null,
+
+        fn forward(raw: *anyopaque, args: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            const model: *@This() = @ptrCast(@alignCast(raw));
+            model.mode = args.mode;
+            model.logits = args.logits;
+            model.rows = args.rows;
+            if (model.refusal) |v| return v;
+            const logits = [_]f32{ 0, 1, 0, 1, 0, 1 };
+            out.logits = .{ .ctx = mlx.mlx_array_new_data(&logits, &.{ 1, if (args.logits == .last_row) 1 else @intCast(args.rows), 2 }, 3, .float32).ctx };
+            for (out.captured.?[0..args.capture_layers.len]) |*capture|
+                capture.* = .{ .ctx = mlx.mlx_array_new_data(&logits, &.{ 1, @intCast(args.rows), 2 }, 3, .float32).ctx };
+            if (args.defer_host) out.owed = .input;
+            return .ok;
+        }
+
+        fn settle(raw: *anyopaque, _: abi.Span(u32), how: abi.Settle, _: *const abi.Span(u32)) callconv(.c) abi.Verdict {
+            const model: *@This() = @ptrCast(@alignCast(raw));
+            if (how != .flush) return .ok;
+            model.was_verify_at_settle = model.ctx.spec_verify;
+            return abi.Verdict.refuse(.failed, "fixture stops after the trunk forward");
+        }
+
+        const table: abi.ModelTable = .{
+            .name = .of("dflash_verify_fixture"),
+            .claims = undefined,
+            .parse = undefined,
+            .free_parsed = undefined,
+            .bill = undefined,
+            .load = undefined,
+            .unload = undefined,
+            .forward = &forward,
+            .forward_settle = &settle,
+            .cache = &.{},
+            .weights = &.{},
+        };
+    };
+
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var kv = try transformer_mod.KVCache.init(a, 1);
+    defer kv.deinit();
+    var seq: usize = 0;
+    var sidecar: dflash_mod.DflashModel = undefined;
+    var capture_ids = [_]u32{0};
+    sidecar.config.target_layer_ids = &capture_ids;
+    sidecar.config.capture_ids = &.{};
+    sidecar.config.ergo_dspark = true;
+    var binding: Binding = .{ .table = &TestModel.table, .parsed = .{ .caps = .{ .prompt_last_row = true } } };
+    var xfm: Transformer = undefined;
+    xfm.allocator = a;
+    xfm.s = s;
+    xfm.config = .{ .model_type = "ergo", .plugin = &binding };
+    xfm.moe_layers = null;
+    xfm.embedding_mode = false;
+    xfm.ane_prefill = null;
+    xfm.batched_kv_append_override = null;
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.ctx = .{ .cache = &kv, .moe_seq_offset = &seq, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null, .last_row_logits = true };
+    gen.dflash = &sidecar;
+    gen.dflash_ctx = .{ .cache = try transformer_mod.KVCache.init(a, 1), .base_pos = 0 };
+    defer gen.dflash_ctx.?.deinit();
+    var fake: TestModel = .{ .ctx = &gen.ctx };
+    var bound: plugin_driver.Bound = .{ .table = &TestModel.table, .model = &fake };
+    xfm.plugin = &bound;
+
+    const draft_ids = mlx.mlx_array_new_data(&[_]i32{ 5, 6 }, &.{ 1, 2 }, 2, .int32);
+    defer _ = mlx.mlx_array_free(draft_ids);
+    var watch = io_util.Stopwatch.init(testing.io);
+    const verify: VerifyIn = .{
+        .t1 = 4,
+        .m = 2,
+        .m_draft = 2,
+        .anchor_pos = 0,
+        .kv_step_snap = 0,
+        .serial = true,
+        .stochastic = false,
+        .tracing = false,
+        .ph = &watch,
+        .watch = watch,
+        .draft_ids = draft_ids,
+        .sel_path = null,
+        .draft_q = .{},
+    };
+    try testing.expectError(error.PluginSettleFailed, dflashVerify(&gen, a, verify));
+    try testing.expectEqual(@as(?abi.Mode, .verify), fake.mode);
+    try testing.expectEqual(@as(?abi.Logits, .all_rows), fake.logits);
+    try testing.expectEqual(@as(u32, 3), fake.rows);
+    try testing.expectEqual(@as(?bool, false), fake.was_verify_at_settle);
+    try testing.expect(!gen.ctx.spec_verify);
+    xfm.discardDeferredPle(&gen.ctx);
+
+    const prefill_logits = try xfm.forwardWith(&gen.ctx, draft_ids);
+    defer _ = mlx.mlx_array_free(prefill_logits);
+    try testing.expectEqual(@as(?abi.Mode, .prefill), fake.mode);
+    try testing.expectEqual(@as(?abi.Logits, .last_row), fake.logits);
+
+    fake.refusal = abi.Verdict.refuse(.failed, "InsufficientMemory");
+    try testing.expectError(error.InsufficientMemory, xfm.forwardWith(&gen.ctx, draft_ids));
+    try testing.expectError(error.InsufficientMemory, dflashVerify(&gen, a, verify));
+    try testing.expect(!gen.ctx.spec_verify);
+
+    fake.refusal = abi.Verdict.refuse(.too_large, "fixture stops inside the trunk forward");
+    try testing.expectError(error.PromptPastServedContext, dflashVerify(&gen, a, verify));
+    try testing.expectEqual(@as(?abi.Mode, .verify), fake.mode);
+    try testing.expect(!gen.ctx.spec_verify);
+
+    gen.ctx.spec_verify = true;
+    try testing.expectError(error.PromptPastServedContext, dflashVerify(&gen, a, verify));
+    try testing.expect(gen.ctx.spec_verify);
+
+    gen.ctx.spec_verify = false;
+    sidecar.config.ergo_dspark = false;
+    xfm.config.model_type = "llama";
+    try testing.expectError(error.PromptPastServedContext, dflashVerify(&gen, a, verify));
+    try testing.expectEqual(@as(?abi.Mode, .prefill), fake.mode);
+    try testing.expect(!gen.ctx.spec_verify);
 }

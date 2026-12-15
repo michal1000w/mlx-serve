@@ -25,17 +25,18 @@ pub fn parseCtrlToolCalls(allocator: std.mem.Allocator, text: []const u8, calls:
 
         if (std.mem.startsWith(u8, after, "{")) {
             if (balancedJsonObject(after)) |obj| {
-                const candidate = unwrapDoubleBraces(obj);
-                if (tryParseJsonToolCall(allocator, candidate)) |tc| {
+                if (tryParseJsonToolCall(allocator, unwrapDoubleBraces(obj))) |tc| {
                     try calls.append(allocator, tc);
-                    var next_pos = after_off + obj.len;
-                    const rest = std.mem.trimStart(u8, text[next_pos..], " \t\n\r");
-                    if (std.mem.startsWith(u8, rest, CTRL_TOOL_CLOSE)) {
-                        next_pos = text.len - rest.len + CTRL_TOOL_CLOSE.len;
-                    }
-                    pos = next_pos;
-                    continue;
                 }
+                // A balanced body ends this frame even if its JSON is rejected.
+                // Its successor has its own opener, and EOS is not body truncation.
+                const next_pos = after_off + obj.len;
+                const rest = std.mem.trimStart(u8, text[next_pos..], " \t\n\r");
+                pos = if (std.mem.startsWith(u8, rest, CTRL_TOOL_CLOSE))
+                    text.len - rest.len + CTRL_TOOL_CLOSE.len
+                else
+                    next_pos;
+                continue;
             }
         }
 

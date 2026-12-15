@@ -116,9 +116,10 @@ pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) void {
         mlx.dropLatchedErrorUnless(had_error);
         return failLoadRequest(sch, req, cause);
     };
-    // Re-apply so `fit` covers late allocations. Required Engram residency
+    // Re-apply so `fit` covers late allocations. Required model residency
     // already applied and verified the final load before publishing it.
-    const wired = if (req.entry.transformer) |xfm| @import("../plugin/intree.zig").dsv41RequiringEngramWiring(xfm) != null else false;
+    const intree = @import("../plugin/intree.zig");
+    const wired = if (req.entry.transformer) |xfm| intree.dsv41RequiringEngramWiring(xfm) != null or intree.ergoModule(xfm) != null else false;
     if (!wired) logWiredPolicy(mlx.applyWiredPolicy());
     readyLoadRequest(sch, req);
 }
