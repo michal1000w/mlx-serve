@@ -161,7 +161,7 @@ fn residentModelDiskBytesCore(
                     model_dir,
                     b,
                     span,
-                    plugin_driver.loadSettings(&settings, config),
+                    plugin_driver.plannedLoadSettings(&settings, config, true),
                     raw_shards,
                 )) |rank0_bytes| {
                     const bank_extra: u64 = if (config.modelopt and span.total > 0)
@@ -173,7 +173,7 @@ fn residentModelDiskBytesCore(
             }
         };
     }
-    const shards = try shardResidentBytes(allocator, io, model_dir, config);
+    const shards = try shardResidentBytes(allocator, io, model_dir, config, pipeline_span != null or group_share != null);
     const whole = if (config.modelopt) shards +| modelopt_pack.bankExpansionBytes(model_dir) else shards;
     return if (group_share) |gs| dist.shareForRanks(gs.group, config, whole, gs.avail) else dist.hostShare(model_dir, config, whole);
 }
@@ -190,13 +190,13 @@ fn baseShardBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u
     return shards;
 }
 
-fn shardResidentBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, config: *const model_mod.ModelConfig) !u64 {
+fn shardResidentBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, config: *const model_mod.ModelConfig, distributed: bool) !u64 {
     const shards = try baseShardBytes(allocator, io, model_dir, config);
     const b = config.plugin orelse return shards;
     const f = b.table.weights.resident_bytes orelse return shards;
     var settings: [256]u8 = undefined;
     var out = shards;
-    const v = f(&b.parsed, .of(model_dir), .of(plugin_driver.loadSettings(&settings, config)), shards, &out);
+    const v = f(&b.parsed, .of(model_dir), .of(plugin_driver.plannedLoadSettings(&settings, config, distributed)), shards, &out);
     if (!v.isOk()) {
         log.err("[preflight] {s}: {s}\n", .{ b.table.name.slice(), v.why.slice() });
         return error.ResidentBytesRefused;

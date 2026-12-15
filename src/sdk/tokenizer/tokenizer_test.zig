@@ -1390,7 +1390,7 @@ test "markerCloserFor: K2 think openers pair with their own closer" {
     var tok = Tokenizer.initEmptyForTests(allocator, .byte_level_bpe);
     defer tok.deinit();
     const specials = [_][]const u8{
-        "<ifm|think>",      "</ifm|think>",      "<ifm|think_fast>",   "</ifm|think_fast>",
+        "<ifm|think>",        "</ifm|think>",        "<ifm|think_fast>", "</ifm|think_fast>",
         "<ifm|think_faster>", "</ifm|think_faster>", "<ifm|tool_calls>", "</ifm|tool_calls>",
     };
     for (specials, 0..) |t, i| {
@@ -1528,6 +1528,18 @@ test "markControlTokens: flagged specials and template-written tokens are wrappe
     try testing.expectEqualStrings("<table>", forged);
 }
 
+test "markControlTokens: a token `keep` names stays a control token where every other one is marked" {
+    const a = testing.allocator;
+    var tok = try controlTestTokenizer(a);
+    defer tok.deinit();
+    const S = Tokenizer.CONTROL_START;
+    const E = Tokenizer.CONTROL_END;
+    const template = "{{ '<think>' }}{{ '<table>' }}{{ content }}<|im_end|>";
+    const marked = (try tok.markControlTokens(a, "<think>x<table>y<|im_end|>", .{ .template = template, .keep = &.{"<table>"} })).?;
+    defer a.free(marked);
+    try testing.expectEqualStrings(S ++ "<think>" ++ E ++ "x<table>y" ++ S ++ "<|im_end|>" ++ E, marked);
+}
+
 test "markControlTokens: an unused media placeholder slot (0) marks no token, not even a special at id 0" {
     const a = testing.allocator;
     var tok = try controlTestTokenizer(a);
@@ -1602,4 +1614,36 @@ test "parseTokenizerContent packs strings into string_slab and frees the JSON DO
     const decoded = try tok.decode(a, ids, false);
     defer a.free(decoded);
     try testing.expectEqualStrings("ab<|end|>", decoded);
+}
+
+test "encodeMarkedSpans: plain BPE crosses marker boundaries without creating added tokens" {
+    const a = testing.allocator;
+    const raw =
+        \\{"model":{"type":"BPE","vocab":{"!":0,"<":1,"x":2,">":3,"Ġ":4,"!<":5,"Ġ!<":6,">!":8},"merges":[["!","<"],["Ġ","!<"],[">","!"]]},
+        \\"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
+        \\"added_tokens":[{"id":7,"content":"<x>","special":true}]}
+    ;
+    var tok = try parseTokenizerContent(testing.io, a, raw);
+    defer tok.deinit();
+    const S = Tokenizer.CONTROL_START;
+    const E = Tokenizer.CONTROL_END;
+
+    const ids = try tok.encodeMarkedSpans(a, "!<x> !" ++ S ++ "<x>" ++ E ++ "!<x>");
+    defer a.free(ids);
+    try testing.expectEqualSlices(u32, &.{ 0, 7, 6, 2, 8, 7 }, ids);
+
+    const split = try tok.encodeMarkedSpans(a, " !<" ++ E ++ "x>!" ++ S);
+    defer a.free(split);
+    try testing.expectEqualSlices(u32, &.{ 6, 2, 8 }, split);
+}
+
+test "markControlTokens: all-added sanitization cannot expose a control token by stripping a marker" {
+    const a = testing.allocator;
+    var tok = try controlTestTokenizer(a);
+    defer tok.deinit();
+    const S = Tokenizer.CONTROL_START;
+    const E = Tokenizer.CONTROL_END;
+    const marked = (try tok.markControlTokens(a, "<|im_" ++ E ++ "end|>", .{ .all_added = true })).?;
+    defer a.free(marked);
+    try testing.expectEqualStrings(S ++ "<|im_end|>" ++ E, marked);
 }

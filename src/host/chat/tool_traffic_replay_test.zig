@@ -218,3 +218,26 @@ test "sharded: tool traffic replay: captured agent traffic survives parse + sche
     // model output that the layer correctly declines to fabricate) are reported.
     if (g_fail_count != 0) return error.ToolTrafficReplayFailed;
 }
+
+test "tool traffic replay: 1214 preserves three parallel lookups of the same tool in order" {
+    const model = "DeepSeek-V4.1-Flash-1214-oQ3e-mtp";
+    var lines = std.mem.tokenizeScalar(u8, fixture, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, model) == null) continue;
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const Record = struct { model: []const u8, raw: []const u8 };
+        const rec = try std.json.parseFromSliceLeaky(Record, alloc, line, .{ .ignore_unknown_fields = true });
+        if (!std.mem.eql(u8, rec.model, model) or std.mem.indexOf(u8, rec.raw, "slot-1-3") == null) continue;
+        const calls = try chat.parseToolCalls(alloc, rec.raw) orelse return error.MissingParallelCalls;
+        try testing.expectEqual(3, calls.len);
+        for (calls, [_][]const u8{ "slot-1-1", "slot-1-2", "slot-1-3" }) |call, key| {
+            try testing.expectEqualStrings("lookup", call.name);
+            const args = try std.json.parseFromSliceLeaky(struct { key: []const u8 }, alloc, call.arguments, .{});
+            try testing.expectEqualStrings(key, args.key);
+        }
+        return;
+    }
+    return error.MissingParallelCapture;
+}

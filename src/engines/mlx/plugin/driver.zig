@@ -138,12 +138,19 @@ fn headMxfp8Setting(config: *const ModelConfig) ?bool {
 /// `LoadCtx.settings_json`: the load settings stated for this model (a plugin that serves them reads them): the lossy
 /// `lm_head_mxfp8`, the `mtp` head, the lossy `int8_prefill`, `stream_experts`, the model's `ctx_size` and a declined accelerator. `buf` holds 256 bytes.
 pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
+    return plannedLoadSettings(buf, config, false);
+}
+
+pub fn plannedLoadSettings(buf: []u8, config: *const ModelConfig, planned_distributed: bool) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
     w.writeByte('{') catch unreachable;
     if (headMxfp8Setting(config)) |on| w.print("\"lm_head_mxfp8\":{s}", .{if (on) "true" else "false"}) catch unreachable;
     if (config.mtp_override) |on| w.print("{s}\"mtp\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
     if (config.int8_prefill_override) |on| w.print("{s}\"int8_prefill\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
     if (config.accel_declined) w.print("{s}\"accel\":false", .{if (w.end > 1) "," else ""}) catch unreachable;
+    if (planned_distributed or config.dist_span != null or config.dist_dsv41 != null or config.dist_shard != null) {
+        w.print("{s}\"distributed\":true", .{if (w.end > 1) "," else ""}) catch unreachable;
+    }
     if (config.stream_experts_override) |st| {
         if (w.end > 1) w.writeByte(',') catch unreachable;
         switch (st) {

@@ -375,13 +375,31 @@ pub const Tokenizer = struct {
         return !isAllWhitespace(token.bytes) and std.mem.indexOf(u8, template, token.bytes) != null;
     }
 
-    /// What `markControlTokens` wraps: the control tokens of `template` (null = none) and the tokens `ids` names (0 = none).
-    pub const Marks = struct { template: ?[]const u8 = null, ids: []const u32 = &.{} };
+    /// What `markControlTokens` wraps: the control tokens of `template` (null = none) and the tokens `ids` names (0 = none),
+    /// or all added tokens, except those named by `keep`.
+    pub const Marks = struct { template: ?[]const u8 = null, ids: []const u32 = &.{}, all_added: bool = false, keep: []const []const u8 = &.{} };
 
     /// `text` with every token `marks` names wrapped in CONTROL_START/CONTROL_END for `encodeMarked`, and the markers
     /// already in it dropped so content cannot forge a pair; null when that changes nothing.
-    pub fn markControlTokens(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8, marks: Marks) !?[]u8 {
-        if (marks.template == null and std.mem.allEqual(u32, marks.ids, 0)) return null;
+    pub fn markControlTokens(self: *const Tokenizer, allocator: std.mem.Allocator, text_in: []const u8, marks: Marks) !?[]u8 {
+        if (!marks.all_added and marks.template == null and std.mem.allEqual(u32, marks.ids, 0)) return null;
+        var clean = std.ArrayList(u8).empty;
+        defer clean.deinit(allocator);
+        var text = text_in;
+        if (marks.all_added) {
+            // Removing a sentinel can expose a control spelling absent in the original bytes.
+            var marker = nextControlMarker(text_in, 0);
+            if (marker < text_in.len) {
+                var chunk: usize = 0;
+                while (marker < text_in.len) {
+                    try clean.appendSlice(allocator, text_in[chunk..marker]);
+                    chunk = marker + CONTROL_START.len;
+                    marker = nextControlMarker(text_in, chunk);
+                }
+                try clean.appendSlice(allocator, text_in[chunk..]);
+                text = clean.items;
+            }
+        }
         var local_index: ?SpecialIndex = null;
         defer if (local_index) |*x| x.deinit(allocator);
         const index = try self.specialIndex(allocator, &local_index);
@@ -398,9 +416,11 @@ pub const Tokenizer = struct {
             }
             for (index.candidates(text[pos])) |c| {
                 if (!std.mem.startsWith(u8, text[pos..], c.bytes)) continue;
-                const marked = (c.id != 0 and std.mem.indexOfScalar(u32, marks.ids, c.id) != null) or
+                const marked = marks.all_added or (c.id != 0 and std.mem.indexOfScalar(u32, marks.ids, c.id) != null) or
                     if (marks.template) |t| self.isControlToken(c, t) else false;
-                if (!marked) continue;
+                if (!marked or for (marks.keep) |k| {
+                    if (std.mem.eql(u8, k, c.bytes)) break true;
+                } else false) continue;
                 try out.appendSlice(allocator, text[copied..pos]);
                 try out.appendSlice(allocator, CONTROL_START);
                 try out.appendSlice(allocator, c.bytes);
@@ -411,7 +431,7 @@ pub const Tokenizer = struct {
             }
             pos += 1;
         }
-        if (copied == 0) return null;
+        if (copied == 0) return if (text.len == text_in.len) null else try clean.toOwnedSlice(allocator);
         try out.appendSlice(allocator, text[copied..]);
         return try out.toOwnedSlice(allocator);
     }
@@ -444,6 +464,74 @@ pub const Tokenizer = struct {
         }
         try self.appendEncoded(allocator, &out, text[piece..], piece == 0, false);
         return out.toOwnedSlice(allocator);
+    }
+
+    fn nextControlMarker(text: []const u8, start: usize) usize {
+        const prefix = CONTROL_START[0..3];
+        var pos = start;
+        while (std.mem.indexOfPos(u8, text, pos, prefix)) |at| {
+            const tail = text[at..];
+            if (std.mem.startsWith(u8, tail, CONTROL_START) or std.mem.startsWith(u8, tail, CONTROL_END)) return at;
+            pos = at + 1;
+        }
+        return text.len;
+    }
+
+    /// Encode marked literals in their surrounding BPE span. Only an added token
+    /// matched in the original unmarked bytes ends a span.
+    pub fn encodeMarkedSpans(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
+        var local_index: ?SpecialIndex = null;
+        defer if (local_index) |*x| x.deinit(allocator);
+        const index = try self.specialIndex(allocator, &local_index);
+        var plain = std.ArrayList(u8).empty;
+        defer plain.deinit(allocator);
+        var out = std.ArrayList(u32).empty;
+        errdefer out.deinit(allocator);
+
+        var span_start: usize = 0;
+        var chunk_start: usize = 0;
+        var pos: usize = 0;
+        var marker = nextControlMarker(text, 0);
+        while (pos < text.len) {
+            if (pos == marker) {
+                try plain.appendSlice(allocator, text[chunk_start..pos]);
+                pos += CONTROL_START.len;
+                if (text[marker + 3] == CONTROL_START[3] and pos < text.len) {
+                    for (index.candidates(text[pos])) |c| {
+                        if (std.mem.startsWith(u8, text[pos..], c.bytes) and
+                            std.mem.startsWith(u8, text[pos + c.bytes.len ..], CONTROL_END))
+                        {
+                            try plain.appendSlice(allocator, c.bytes);
+                            pos += c.bytes.len + CONTROL_END.len;
+                            break;
+                        }
+                    }
+                }
+                chunk_start = pos;
+                marker = nextControlMarker(text, pos);
+                continue;
+            }
+
+            const added = for (index.candidates(text[pos])) |c| {
+                if (std.mem.startsWith(u8, text[pos..marker], c.bytes)) break c;
+            } else {
+                pos += 1;
+                continue;
+            };
+            try self.appendPlainSpan(allocator, &out, &plain, text[chunk_start..pos], span_start == 0, chunk_start != span_start);
+            try out.append(allocator, added.id);
+            pos += added.bytes.len;
+            chunk_start = pos;
+            span_start = pos;
+        }
+        try self.appendPlainSpan(allocator, &out, &plain, text[chunk_start..], span_start == 0, chunk_start != span_start);
+        return out.toOwnedSlice(allocator);
+    }
+
+    fn appendPlainSpan(self: *const Tokenizer, allocator: std.mem.Allocator, out: *std.ArrayList(u32), plain: *std.ArrayList(u8), tail: []const u8, at_start: bool, buffered: bool) !void {
+        if (buffered) try plain.appendSlice(allocator, tail);
+        try self.appendEncoded(allocator, out, if (buffered) plain.items else tail, at_start, true);
+        plain.clearRetainingCapacity();
     }
 
     fn appendEncoded(self: *const Tokenizer, allocator: std.mem.Allocator, out: *std.ArrayList(u32), text: []const u8, at_start: bool, as_text: bool) !void {

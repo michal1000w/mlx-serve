@@ -116,9 +116,10 @@ pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) void {
         mlx.dropLatchedErrorUnless(had_error);
         return failLoadRequest(sch, req, cause);
     };
-    // Re-apply so `fit` capacity covers everything this load brought in
-    // (MTP head / drafter / vision land after the mid-load apply).
-    logWiredPolicy(mlx.applyWiredPolicy());
+    // Re-apply so `fit` covers late allocations. Required Engram residency
+    // already applied and verified the final load before publishing it.
+    const wired = if (req.entry.transformer) |xfm| @import("../plugin/intree.zig").dsv41RequiringEngramWiring(xfm) != null else false;
+    if (!wired) logWiredPolicy(mlx.applyWiredPolicy());
     readyLoadRequest(sch, req);
 }
 

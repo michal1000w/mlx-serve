@@ -178,6 +178,11 @@ fn serializeMessagesJsonImpl(allocator: std.mem.Allocator, messages: []const Mes
             // to render duplicate content, wasting tokens.
         }
 
+        if (msg.task) |task| {
+            try buf.appendSlice(allocator, ",\"task\":");
+            try appendJsonString(allocator, &buf, @tagName(task));
+        }
+
         if (msg.reasoning_content) |rc| {
             // Key omitted entirely when absent: templates gate on
             // `message.reasoning_content is string`, and an explicit null
@@ -356,6 +361,14 @@ test "serializeMessagesJson carries assistant reasoning_content" {
     // A message without the field must not carry the key at all — templates
     // gate on `is string`, and an explicit null would still pass `is defined`.
     try testing.expect(parsed.value.array.items[0].object.get("reasoning_content") == null);
+}
+
+test "serializeMessagesJson carries DeepSeek quick task" {
+    const allocator = std.testing.allocator;
+    const messages = [_]Message{.{ .role = "user", .content = "Where is Rome?", .task = .query }};
+    const result = try serializeMessagesJson(allocator, &messages);
+    defer allocator.free(result);
+    try std.testing.expectEqualStrings("[{\"role\":\"user\",\"content\":\"Where is Rome?\",\"task\":\"query\"}]", result);
 }
 
 test "serializeMessagesJson embeds valid-JSON arguments as object (not string)" {

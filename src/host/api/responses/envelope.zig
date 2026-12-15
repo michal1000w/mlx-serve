@@ -130,7 +130,7 @@ pub fn renderResponsesTextEcho(allocator: std.mem.Allocator, root: std.json.Obje
     return try allocator.dupe(u8, "{\"format\":{\"type\":\"text\"}}");
 }
 
-pub fn renderResponsesReasoningEcho(allocator: std.mem.Allocator, root: std.json.ObjectMap) ![]const u8 {
+pub fn renderResponsesReasoningEcho(allocator: std.mem.Allocator, root: std.json.ObjectMap, dsv41: bool) ![]const u8 {
     var effort_buf: [32]u8 = undefined;
     var effort_str: []const u8 = "null";
     var summary_str: []const u8 = "null";
@@ -140,10 +140,13 @@ pub fn renderResponsesReasoningEcho(allocator: std.mem.Allocator, root: std.json
             const valid = std.mem.eql(u8, s, "minimal") or
                 std.mem.eql(u8, s, "low") or
                 std.mem.eql(u8, s, "medium") or
-                std.mem.eql(u8, s, "high");
+                std.mem.eql(u8, s, "high") or
+                (dsv41 and (std.mem.eql(u8, s, "none") or std.mem.eql(u8, s, "max")));
             if (valid) {
                 effort_str = std.fmt.bufPrint(&effort_buf, "\"{s}\"", .{s}) catch "null";
             }
+        } else if (dsv41 and ev == .integer and ev.integer >= 1 and ev.integer <= 100) {
+            effort_str = std.fmt.bufPrint(&effort_buf, "{d}", .{ev.integer}) catch unreachable;
         };
         if (rv.object.get("summary")) |sv| if (sv == .string) {
             const s = sv.string;

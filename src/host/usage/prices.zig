@@ -178,3 +178,12 @@ test "usage prices: the shipped book parses and every entry is reachable by its 
     try testing.expect(p.value.models.len > 0);
     for (p.value.models) |*e| for (e.match) |m| try testing.expect(p.value.lookup(m) != null);
 }
+
+test "usage prices: DeepSeek Flash 1214 uses the current flash endpoint and peak rate" {
+    const p = try parse(testing.allocator, embedded);
+    defer p.deinit();
+    const entry = p.value.lookup("mlx-community/DeepSeek-V4.1-Flash-1214-oQ3e-mtp").?;
+    try testing.expectEqualStrings("deepseek-flash", entry.apiModel);
+    try testing.expectApproxEqAbs(@as(f64, 1.506), entry.cost(1000000, 1000000, 1000000), 1e-12);
+    try testing.expect(std.mem.indexOf(u8, entry.note, "DeepSeek-V4.1-Flash-1214") != null);
+}

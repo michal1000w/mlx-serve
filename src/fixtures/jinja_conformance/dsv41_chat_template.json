@@ -1,6 +1,6 @@
 {
  "template": "dsv41_chat_template",
- "sha256": "3934a9d3add59f14827f6a8463c7615ceacac8270206b33a75cef1ba6fd08531",
+ "sha256": "216f9b2609d3b649cf0ed6e8ac0428965b6e538765dbba7599870a84aef716b3",
  "cases": [
   {
    "id": "simple/think_off",

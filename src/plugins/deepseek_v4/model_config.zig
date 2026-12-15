@@ -72,6 +72,7 @@ test "deepseek parse: equals the engine's ModelConfig on every V4 and V4.1 confi
     try expectEngineParse(model.dsv41_release_config, true);
     try expectEngineParse(@embedFile("../../fixtures/model-configs/deepseek_v41-iq-mlx-3.0bpw.json"), true);
     try expectEngineParse(@embedFile("../../fixtures/model-configs/deepseek_v41-oq2.5e-mtp.json"), true);
+    try expectEngineParse(@embedFile("../../fixtures/model-configs/deepseek_v41-1214-oq3e-mtp.json"), true);
     // A flat V4.1 (no text_config), null keys, a tied head, a nullable window: the readers' edge semantics.
     try expectEngineParse(
         \\{"model_type":"deepseek_v41","num_hidden_layers":3,"num_key_value_heads":1,"hc_mult":4,"sliding_window":null,

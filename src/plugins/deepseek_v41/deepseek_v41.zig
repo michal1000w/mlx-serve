@@ -500,6 +500,7 @@ pub const Dsv41Model = struct {
     hash: ?engram.Hash = null,
     token_map: []u32 = &.{},
     engrams: []EngramLayer = &.{},
+    engram_wiring_check: ?EngramWiringCheck = null,
     /// The request's prompt, whose later chunks' Engram rows are read while an earlier one runs.
     prompt: []u32 = &.{},
     ahead: ?*engram.Prefetch = null,
@@ -1947,6 +1948,7 @@ pub fn visionUnread(key: []const u8) bool {
     return false;
 }
 pub const InitOpts = struct {
+    engram_resident: bool = false,
     /// The activation dtype; tests run f32 against the f32 reference.
     act: mlx.mlx_dtype = .bfloat16,
     /// Load the DSpark stages when the checkpoint ships them.
@@ -2181,7 +2183,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (env.get(.DSPARK_PROFILE) != null) m.ds_prof = .{};
         m.ds_block = cfg.dsv4_dspark_block_size;
     }
-    if (!worker) if (opts.pack_dir) |dir| try initEngram(m, w, dir);
+    if (!worker) if (opts.pack_dir) |dir| try initEngram(m, w, dir, opts.engram_resident);
     {
         const k: usize = cfg.num_experts_per_tok;
         var ks: [64]u32 = undefined;
@@ -2239,6 +2241,81 @@ fn evalWeights(m: *Dsv41Model) !void {
 /// pages, and a pack near the RAM size had them compressed until the kernel killed the process.
 fn wireLoaded(m: *const Dsv41Model) !void {
     _ = mlx.applyWiredPolicy();
+    try submitWired(m);
+}
+
+pub fn requireEngramWiring(target: ?usize, accepted: usize, active: u64) !void {
+    if (active == 0 or (target orelse 0) < active or accepted < active) return error.EngramResidentWiringInsufficient;
+}
+
+extern fn dsv41_wired_size() usize;
+
+pub fn confirmEngramWiring(target: usize, accepted: usize, active: u64, wired: usize, payload: u64) !void {
+    try requireEngramWiring(target, accepted, active);
+    if (wired < @max(active, payload)) return error.EngramResidentWiringInsufficient;
+}
+
+pub fn engramWiringFootprint(memory: system.MlxMemory, resources: usize, page: usize) u64 {
+    // The Metal set accounts allocation sizes, while MLX bills buffer lengths.
+    // Leave room for its 1 MiB heap and up to one page of padding per resource.
+    return memory.active +| memory.pool +| (1 << 20) +| (resources *| page);
+}
+
+pub fn wireEngram(m: *const Dsv41Model) !void {
+    if (comptime builtin.os.tag != .macos) return error.EngramResidentUnsupported;
+    _ = mlx.mlx_clear_cache();
+    const policy = mlx.applyWiredPolicy();
+    try verifyEngramWiring(m, policy.target orelse return error.EngramResidentWiringInsufficient);
+}
+
+pub const EngramWiringCheck = struct {
+    verified_generation: u64,
+
+    pub fn verify(self: *EngramWiringCheck, generation: u64, context: anytype, verifyWiring: anytype) !void {
+        if (self.verified_generation == generation) return;
+        try verifyWiring(context);
+        self.verified_generation = generation;
+    }
+};
+
+/// Reapply after bringing in the final weights, including host-owned vision arrays.
+pub fn finalizeEngramWiring(m: *Dsv41Model) !void {
+    try wireEngram(m);
+    m.engram_wiring_check = .{ .verified_generation = mlx.wired_generation_shared.get().load(.acquire) };
+}
+
+pub fn ensureEngramWiring(m: *Dsv41Model) !void {
+    if (m.engram_wiring_check) |*check| {
+        const generation = mlx.wired_generation_shared.get().load(.acquire);
+        try check.verify(generation, m, verifyCurrentEngramWiring);
+    }
+}
+
+fn verifyCurrentEngramWiring(m: *const Dsv41Model) !void {
+    const accepted = mlx.wired_limit_shared.get().load(.acquire);
+    if (accepted == 0) return error.EngramResidentWiringInsufficient;
+    try verifyEngramWiring(m, accepted);
+}
+
+pub fn verifyEngramWiring(m: *const Dsv41Model, target: usize) !void {
+    if (comptime builtin.os.tag != .macos) return error.EngramResidentUnsupported;
+    _ = mlx.mlx_clear_cache();
+    const memory = system.memoryNow();
+    const resources = mlx.metalResourceLimit();
+    if (resources == 0) return error.EngramResidentWiringInsufficient;
+    const accepted = mlx.wired_limit_shared.get().load(.acquire);
+    const footprint = engramWiringFootprint(memory, resources, std.heap.pageSize());
+    try requireEngramWiring(target, accepted, footprint);
+    var payload: u64 = 0;
+    for (m.engrams) |*layer| payload +|= layer.table.residentBytes();
+    if (!mlx.rebuildWiredSet(accepted)) return error.EngramResidentWiringInsufficient;
+    const wired = dsv41_wired_size();
+    try confirmEngramWiring(target, accepted, memory.active, wired, payload);
+    try submitWired(m);
+    log.info("deepseek_v41: Engram wired with model ({d} MiB in Metal residency sets, {d} MiB accepted capacity)\n", .{ wired >> 20, accepted >> 20 });
+}
+
+fn submitWired(m: *const Dsv41Model) !void {
     const one = mlx.mlx_array_new_float(1.0);
     defer _ = mlx.mlx_array_free(one);
     var o = mlx.mlx_array_new();
@@ -2355,15 +2432,18 @@ pub fn packShipsStages(io: std.Io, dir_path: []const u8) bool {
     return stagesShipped(IndexHas{ .owners = &owners }, true);
 }
 
-/// What a load holds of the pack: its safetensors bytes less the Engram tables it preads and the tensors it
-/// drops (the vision tower on a text load; the DSpark stages when they do not load; a tensor's copy in a shard the
-/// index does not name for it).
-pub fn residentDiskBytes(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Config, mtp: ?bool, shards: u64) !u64 {
+/// The load bill excludes disk-backed Engram tables and unused tensors: an inactive vision tower or DSpark
+/// stage, and copies in shards the tensor index does not name. Resident affine tables stay in the bill.
+pub fn residentDiskBytes(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Config, mtp: ?bool, keep_engram: bool, shards: u64) !u64 {
     var total = shards -| try droppedBytes(gpa, dir, dsparkWanted(cfg, null, mtp), cfg.has_vision);
     for (cfg.dsv41_engram_layers[0..cfg.dsv41_n_engram_layers], 0..) |l, k| {
         var t = try engram.Table.open(gpa, dir, k, l, cfg.dsv41_engram_rows[k], cfg.dsv41_engram_head_dim);
         defer t.close();
         total -|= t.shardBytes();
+        if (keep_engram) {
+            if (t.mode != .affine) return error.EngramResidentUnsupported;
+            total +|= t.residentBytes();
+        }
     }
     // Its rows' LRU (`MLX_SERVE_DSV41_ENGRAM_LRU_MB`) fills on every load.
     if (cfg.dsv41_n_engram_layers > 0) total +|= edec.billBytes(env.span(.MLX_SERVE_DSV41_ENGRAM_LRU_MB));
@@ -2413,7 +2493,7 @@ fn droppedBytes(gpa: std.mem.Allocator, dir_path: []const u8, dspark: bool, visi
 
 /// Engram for the pack in `dir`: the token map, the hash, and each layer's
 /// table and projections. Without Engram layers in the config this is a no-op.
-fn initEngram(m: *Dsv41Model, w: *Weights, dir: []const u8) !void {
+fn initEngram(m: *Dsv41Model, w: *Weights, dir: []const u8, keep_engram: bool) !void {
     const c = &m.cfg;
     if (c.dsv41_n_engram_layers == 0) return;
     m.token_map = try engram.loadTokenMap(m.gpa, dir, c.vocab_size, c.dsv41_engram_compressed_vocab);
@@ -2426,6 +2506,7 @@ fn initEngram(m: *Dsv41Model, w: *Weights, dir: []const u8) !void {
         for (m.engrams[0..opened]) |*e| e.table.close();
         m.gpa.free(m.engrams);
         m.engrams = &.{};
+        if (keep_engram) _ = mlx.mlx_clear_cache();
     }
     const cols = m.hash.?.cols();
     for (0..n) |k| {
@@ -2451,8 +2532,28 @@ fn initEngram(m: *Dsv41Model, w: *Weights, dir: []const u8) !void {
             .qk = prod,
             .table = try engram.Table.open(m.gpa, dir, k, l, c.dsv41_engram_rows[k], c.dsv41_engram_head_dim),
         };
-        if (c.dsv41_streamed) m.engrams[k].table.readDirect() else m.engrams[k].table.openCodes();
         opened += 1;
+        const table = &m.engrams[k].table;
+        if (c.dsv41_streamed) {
+            table.readDirect();
+        } else if (!keep_engram or table.mode != .affine) {
+            table.openCodes();
+        }
+    }
+    if (keep_engram) {
+        var payload: u64 = 0;
+        for (m.engrams) |*layer| {
+            if (layer.table.mode != .affine) return error.EngramResidentUnsupported;
+            payload +|= layer.table.residentBytes();
+        }
+        if (payload == 0) return;
+        try engram.ensureResidentRoom(payload);
+        for (m.engrams) |*layer| {
+            if (layer.table.mode != .affine) continue;
+            log.info("deepseek_v41: reading affine Engram layer {d} into host memory ({d} MiB)\n", .{ layer.layer, layer.table.residentBytes() >> 20 });
+            try layer.table.loadResident();
+            log.info("deepseek_v41: affine Engram layer {d} is resident\n", .{layer.layer});
+        }
     }
 }
 
@@ -5799,6 +5900,7 @@ pub fn spliceImages(sc: *Scope, m: *const Dsv41Model, emb: A, id_arr: A, ids: []
 /// Under `tp` a decode token still on the GPU steps every rank without a round trip when the other ranks can follow
 /// (`tpPipeStep`); otherwise rank 0 reads it back and sends it with the step, as a host id goes.
 fn extendIds(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: Ids, want: Want, vision: ?VisionRows) !A {
+    try ensureEngramWiring(m);
     if (want == .encode and (m.ced_split == null or m.pair != null or m.tp != null or st.verify != null)) return error.Dsv41EncodeUnsupported;
     // The pass runs under its state's ablation (`abl.ablate`), the caller's put back at its exit.
     const ablation_was = m.ablation;
@@ -7688,6 +7790,7 @@ pub fn extendResumable(m: *Dsv41Model, gpa: std.mem.Allocator, ids: []const u32,
 /// is one decode token a state; with `verify` each chunk is a DSpark verify `[t1, drafts…]` (`dsparkBeginWith`'s
 /// rollback anchors, kept by `finishVerify`). Returns every row's `[R, V]` f32 logits, state by state (caller frees).
 pub fn extendBatched(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, chunks: []const []const u32, verify: bool) !A {
+    try ensureEngramWiring(m);
     const N = chunks.len;
     if (N == 0 or N > batchStates(m) or states.len != N or gens.len != N) return error.Dsv41BatchUnsupported;
     for (states, 0..) |st, k| for (states[0..k]) |o| if (o == st) return error.Dsv41BatchUnsupported;
@@ -8833,6 +8936,7 @@ pub const DsparkPhases = dsv4.DsparkPhases;
 /// bigram bias chained position by position on the GPU (greedy), and the
 /// confidence head's logit per position; it truncates the block only when a threshold is set.
 pub fn dsparkDraft(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32) !DsparkDraft {
+    try ensureEngramWiring(m);
     const t0 = monoUs();
     defer m.ds_draft_ns = @intCast((monoUs() - t0) * 1000);
     return draftRows(m, gpa, st, t1, false);
@@ -8869,6 +8973,7 @@ pub fn draftAheadFits(m: *const Dsv41Model, st: *const State, a: *const DraftAhe
 /// GPU (`mlx_async_eval`) and not read: the draft runs while the host does other work, `dsparkDraftCollect` reads it.
 /// The same ops as `dsparkDraft`'s (`draftGraph`).
 pub fn dsparkDraftLaunch(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32) !DraftAhead {
+    try ensureEngramWiring(m);
     if (!draftAheadOk(m)) return error.DraftAheadUnsupported;
     if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
     const t0 = monoUs();
@@ -8887,6 +8992,7 @@ pub fn dsparkDraftLaunch(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1:
 /// a launched draft read as `dsparkDraft` reads its own (`draftRead`); the
 /// draft's time (`ds_draft_ns`) its launch's and its read's.
 pub fn dsparkDraftCollect(m: *Dsv41Model, gpa: std.mem.Allocator, a: *DraftAhead) !DsparkDraft {
+    try ensureEngramWiring(m);
     const t0 = monoUs();
     defer m.ds_draft_ns = a.launch_ns + @as(u64, @intCast((monoUs() - t0) * 1000));
     var sc = Scope.init(gpa, m.s);
@@ -9003,6 +9109,7 @@ fn draftRead(sc: *Scope, m: *const Dsv41Model, gpa: std.mem.Allocator, t1: u32, 
 /// its own window of committed main rows, and the Markov chain steps every state's row at once. `keep_logits` also
 /// copies the Markov-biased rows to the host (a sharded draft has no whole row to copy).
 pub fn dsparkDraftBatched(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, t1s: []const u32, keep_logits: bool, out: []DsparkDraft) !void {
+    try ensureEngramWiring(m);
     if (states.len == 0 or gens.len != states.len or t1s.len != states.len) return error.Dsv41BatchUnsupported;
     if (m.draft_shard and states.len > region_rows) return error.Dsv41BatchUnsupported;
     if (m.draft_shard and keep_logits) return error.Dsv41DraftShardLogits;
@@ -9334,6 +9441,7 @@ test "dsv41 verify drafts: a streamed bank's verify (drafts + the committed toke
 /// the returned `vl_g` holds every position's logits, lazily. The drafts
 /// may be the stages' block or a copied continuation (`VERIFY_MAX_DRAFTS`).
 pub fn dsparkBeginWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, d: *const DsparkDraft) !DsparkPending {
+    try ensureEngramWiring(m);
     const b = d.len;
     if (b > VERIFY_MAX_DRAFTS) return error.TooManyDrafts;
     if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
@@ -9513,6 +9621,7 @@ pub fn dsparkRound(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, 
 
 /// `dsparkRound` over a given draft (a copied continuation).
 pub fn dsparkRoundWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, d: *const DsparkDraft, accepted_cap: usize) !DsparkRound {
+    try ensureEngramWiring(m);
     const sup: ?A = if (m.suppress.ctx != null) m.suppress else null;
     if (d.len <= VERIFY_MAX_DRAFTS and canExtendGreedyVhead(m, st, d.len + 1, sup)) {
         const b = d.len;
@@ -13034,19 +13143,20 @@ test "dsv41 ffnDecode multi-row (L = 2..6) matches composed path across quant wi
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const gpa = testing.allocator;
     const k = 6;
-    const d = 128;
-    const inter = 128;
+    const d = 256;
+    const inter = 256;
     for ([_]struct { bits: u32, sm: params.QuantMode }{
         .{ .bits = 2, .sm = .mxfp8 },
         .{ .bits = 3, .sm = .mxfp8 },
         .{ .bits = 4, .sm = .affine },
+        .{ .bits = 5, .sm = .affine },
         .{ .bits = 6, .sm = .affine },
         .{ .bits = 8, .sm = .affine },
     }) |tc| {
         const f = try FfnFixture.init(gpa, 12, d, inter, tc.bits, tc.sm);
         defer f.deinit(gpa);
         const sc = &f.sc;
-        for ([_]c_int{ 2, 4, 6 }) |L| {
+        for ([_]c_int{ 2, 3, 4, 5, 6 }) |L| {
             var key = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(key);
             try mlx.check(mlx.mlx_random_key(&key, @as(u64, @intCast(L)) * 31 + tc.bits));
@@ -13216,4 +13326,59 @@ test "dsv41 vhead: progressive bitplane argmax matches m.head.apply for dense BF
             try testing.expectEqual(ref_ids[0], got_ids[0]);
         }
     }
+}
+
+test "deepseek_v41 Engram wiring: Metal includes resident table bytes alongside evaluated weights" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (system.hostAvailableMemBytes() < 20 << 30 or mlx.WiredMode.fromEnv(env.span(.MLX_SERVE_WIRED)) != .max) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try engram.writeAffineFixture(io, td.dir, "");
+    var buf: [512]u8 = undefined;
+    var layers: [1]EngramLayer = undefined;
+    layers[0].table = try engram.Table.open(gpa, buf[0..try td.dir.realPath(io, &buf)], 0, 1, 4, 64);
+    defer layers[0].table.close();
+    try layers[0].table.loadResident();
+    var model: Dsv41Model = undefined;
+    model.s = mlx.gpuStream();
+    model.engrams = &layers;
+    var weight = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(weight);
+    const shape = [_]c_int{1 << 24};
+    try mlx.check(mlx.mlx_ones(&weight, &shape, shape.len, .float32, model.s));
+    try mlx.check(mlx.mlx_array_eval(weight));
+    try finalizeEngramWiring(&model);
+    try testing.expect(dsv41_wired_size() >= (1 << 26));
+    var vision = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(vision);
+    try mlx.check(mlx.mlx_ones(&vision, &shape, shape.len, .float32, model.s));
+    try mlx.check(mlx.mlx_array_eval(vision));
+    try finalizeEngramWiring(&model);
+    try testing.expect(dsv41_wired_size() >= (1 << 27));
+    try testing.expectEqual(mlx.wired_generation_shared.get().load(.acquire), model.engram_wiring_check.?.verified_generation);
+}
+
+test "deepseek_v41 Engram wiring: direct DSpark and trunk entry points refuse lost wiring" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const accepted = mlx.wired_limit_shared.get();
+    const previous = accepted.swap(0, .acq_rel);
+    defer accepted.store(previous, .release);
+    var m: Dsv41Model = undefined;
+    m.engram_wiring_check = .{ .verified_generation = mlx.wired_generation_shared.get().load(.acquire) +% 1 };
+    var st: State = undefined;
+    var ahead: DraftAhead = undefined;
+    var draft: DsparkDraft = undefined;
+    const gpa = testing.allocator;
+    const refused = error.EngramResidentWiringInsufficient;
+    try testing.expectError(refused, dsparkDraft(&m, gpa, &st, 0));
+    try testing.expectError(refused, dsparkDraftLaunch(&m, gpa, &st, 0));
+    try testing.expectError(refused, dsparkDraftCollect(&m, gpa, &ahead));
+    try testing.expectError(refused, dsparkDraftBatched(&m, gpa, &.{}, &.{}, &.{}, false, &.{}));
+    try testing.expectError(refused, extend(&m, gpa, &st, &.{}, .all));
+    try testing.expectError(refused, extendBatched(&m, gpa, &.{}, &.{}, &.{}, true));
+    try testing.expectError(refused, dsparkBeginWith(&m, gpa, &st, 0, &draft));
+    try testing.expectError(refused, dsparkRoundWith(&m, gpa, &st, 0, &draft, 0));
 }

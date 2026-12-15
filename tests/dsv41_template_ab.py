@@ -60,7 +60,22 @@ CASES = [
     ("history drops thinking/thinking", HISTORY, None, "thinking", "high"),
     ("history/chat", HISTORY, None, "chat", "low"),
     ("parallel calls/thinking", PARALLEL, TOOLS, "thinking", "high"),
+    ("reminder/thinking", SIMPLE + [{"role": "latest_reminder", "content": "Today is Monday."}], None, "thinking", "high"),
+    ("tool results retain current thought", TOOL_ROUND, None, "thinking", "high"),
 ]
+CASES += [
+    (f"task {task}/{mode}", [dict(SIMPLE[0], task=task)], None, mode, "high")
+    for task in ("action", "query", "authority", "domain", "read_url")
+    for mode in ("chat", "thinking")
+]
+CASES += [
+    ("task title/thinking", SIMPLE + [{"role": "assistant", "content": "Sunny.", "task": "title"}], None, "thinking", "high"),
+    ("task result omits reasoning", [dict(SIMPLE[0], task="action"),
+        {"role": "assistant", "content": "Answer", "reasoning_content": "Unused."}], None, "thinking", "high"),
+    ("task followed by another user message", [dict(SIMPLE[0], task="query"),
+        {"role": "user", "content": "And Rome?", "task": "domain"}], None, "thinking", "high"),
+]
+
 
 
 def load_encoder(path):

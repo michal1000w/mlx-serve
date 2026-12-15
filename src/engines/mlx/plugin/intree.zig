@@ -47,6 +47,13 @@ pub fn dsv41(xfm: *const Transformer) ?*v41plugin.Module {
     return if (served(b.table, @import("../../../plugins/deepseek_v41/config.zig").plugin.name)) v41plugin.moduleOf(b.model) else null;
 }
 
+pub fn dsv41RequiringEngramWiring(xfm: *const Transformer) ?*v41plugin.Module {
+    const binding = xfm.config.plugin orelse return null;
+    if (binding.outside) return null;
+    const mdl = dsv41(xfm) orelse return null;
+    return if (mdl.engram_wiring_check != null) mdl else null;
+}
+
 /// The DeepSeek-V4.1 live state of each slot behind `ctxs` and its identity, for a DSpark group round
 /// (`spec/dspark_group.zig`); false where the module runs no batch or a slot has none.
 pub fn dsv41States(xfm: *const Transformer, ctxs: []const *ForwardCtx, states: []*v41plugin.State, gens: []u64) bool {

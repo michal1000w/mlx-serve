@@ -36,7 +36,7 @@ const promptOpensThink = @import("../chat/reasoning/request.zig").promptOpensThi
 const promptOpensMuseHeader = @import("../chat/reasoning/request.zig").promptOpensMuseHeader;
 const reasoningDialect = @import("../chat/reasoning/request.zig").reasoningDialect;
 const toolCallFinishReason = @import("../chat/tools/pipeline.zig").toolCallFinishReason;
-const streamToolCallDelta = @import("../chat/tools/pipeline.zig").streamToolCallDelta;
+const namespaces = @import("tool_namespaces.zig");
 const shouldParseToolCalls = @import("../chat/tools/pipeline.zig").shouldParseToolCalls;
 const appendRawToolDump = @import("../chat/tools/pipeline.zig").appendRawToolDump;
 const parseToolCallsForRequest = @import("../chat/tools/pipeline.zig").parseToolCallsForRequest;
@@ -996,7 +996,7 @@ pub fn handleStreamingGeneration(
             for (tool_calls, 0..) |tc, i| {
                 const tc_id = try responses_mod.makeId(stream.io, allocator, "call");
                 defer allocator.free(tc_id);
-                const first_delta = try streamToolCallDelta(allocator, i, tc_id, tc.name, tc.arguments);
+                const first_delta = try namespaces.toolCallJson(allocator, lm.chat_config.?.dsv41_encoder, i, tc_id, tc.name, tc.arguments);
                 defer allocator.free(first_delta);
                 try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null, .tool_calls_json = first_delta }, null, null, null, .{ .logprobs_json = try lps.take() });
             }

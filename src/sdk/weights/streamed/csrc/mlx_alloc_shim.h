@@ -17,6 +17,7 @@ extern "C" {
  * (dsv41_alloc_last_error). */
 int dsv41_alloc_uninit(mlx_array *out, const int *shape, size_t ndim, mlx_dtype dtype);
 const char *dsv41_alloc_last_error(void);
+size_t dsv41_wired_size(void);
 
 /* *out (an mlx_array_new() handle) becomes a [shape] array of dtype over base's bytes from offset, a no-copy MTLBuffer
  * of its own that holds base. base: evaluated, at its buffer's start; offset: page-aligned; the page-rounded range

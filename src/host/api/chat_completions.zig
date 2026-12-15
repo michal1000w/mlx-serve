@@ -91,6 +91,7 @@ const contextOverflowMessage = @import("../http/errors.zig").contextOverflowMess
 const sendErrorResponse = @import("../http/errors.zig").sendErrorResponse;
 const cachedFormatChat = @import("format.zig").cachedFormatChat;
 const promptBoundary = @import("format.zig").promptBoundary;
+const namespaces = @import("tool_namespaces.zig");
 const speech_stream = @import("speech_stream.zig");
 const speech_api = @import("speech.zig");
 const cache_transfer = @import("cache_transfer.zig");
@@ -159,7 +160,7 @@ pub fn handleChatCompletions(
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
         return;
     }
-    const root = parsed.value.object;
+    var root = parsed.value.object;
     if (ablation.forRequest(stream, root, lm)) |r| {
         log.warn("POST /v1/chat/completions -> {d} (ablation)\n", .{r.code});
         try sendErrorResponse(allocator, stream, r.status, if (r.code == 401) "authentication_error" else "invalid_request_error", r.msg, r.code);
@@ -183,6 +184,19 @@ pub fn handleChatCompletions(
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
         return;
     }
+    var numeric_effort: [3]u8 = undefined;
+    if (chat_config.dsv41_encoder) @import("dsv41_effort.zig").normalize(root, .chat, &numeric_effort) catch {
+        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "DeepSeek V4.1 reasoning effort must be an integer from 1 to 100", 400);
+        return;
+    };
+    const request_arena = parsed.arena.allocator();
+    const normalized_tools = chat_config.dsv41_encoder and (namespaces.normalize(request_arena, &root) catch |err| switch (err) {
+        error.InvalidToolNamespace => {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid or conflicting tool namespace", 400);
+            return;
+        },
+        else => return err,
+    });
     const messages_val = root.get("messages").?;
 
     var messages = std.ArrayList(chat_mod.Message).empty;
@@ -218,6 +232,17 @@ pub fn handleChatCompletions(
         const obj = msg_val.object;
         const role_val = obj.get("role") orelse continue;
         if (role_val != .string) continue;
+
+        const task = if (chat_config.dsv41_encoder) blk: {
+            const value = obj.get("task") orelse break :blk null;
+            const parsed_task = if (value == .string) std.meta.stringToEnum(@import("../chat/types.zig").Dsv41Task, value.string) else null;
+            if (parsed_task) |candidate| {
+                const expected_role = if (candidate == .title) "assistant" else "user";
+                if (std.mem.eql(u8, role_val.string, expected_role)) break :blk candidate;
+            }
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Expected messages[].task to be title on an assistant message, or action, query, authority, domain, or read_url on a user message", 400);
+            return;
+        } else null;
 
         // Content can be null for assistant messages with tool_calls
         const content_val = obj.get("content");
@@ -356,7 +381,7 @@ pub fn handleChatCompletions(
         const content_out = spoken;
 
         // Skip messages with no content, no tool_calls, and no images/videos/audio
-        if (content_out.len == 0 and msg_tool_calls == null and msg_images == null and msg_videos == null and msg_audio == null and msg_reasoning == null and !std.mem.eql(u8, role_val.string, "tool")) continue;
+        if (content_out.len == 0 and msg_tool_calls == null and msg_images == null and msg_videos == null and msg_audio == null and msg_reasoning == null and task == null and !std.mem.eql(u8, role_val.string, "tool")) continue;
 
         try messages.append(allocator, .{
             .role = chat_mod.canonicalRole(role_val.string),
@@ -367,6 +392,7 @@ pub fn handleChatCompletions(
             .videos = msg_videos,
             .audio = msg_audio,
             .reasoning_content = msg_reasoning,
+            .task = task,
         });
     }
 
@@ -474,10 +500,10 @@ pub fn handleChatCompletions(
         }
 
         if (has_tools) {
-            // Find the tools array in the raw JSON body and extract it
-            if (extractJsonField(body, "tools")) |tools_str| {
-                tools_json = tools_str;
-            }
+            tools_json = if (normalized_tools)
+                try std.json.Stringify.valueAlloc(request_arena, root.get("tools").?, .{})
+            else
+                extractJsonField(body, "tools");
         }
     }
     // Refused before the prompt or any media is built: only a card that speaks tool turns takes both.
@@ -752,6 +778,7 @@ pub fn handleChatCompletions(
         null;
     defer if (request_kwargs) |k| allocator.free(k);
     if (request_kwargs) |k| render_config.chat_template_kwargs = k;
+    try chat_mod.orderToolResults(allocator, messages.items, chat_config);
     var tokenize_sw = Stopwatch.init(stream.io);
     var prompt_ids_raw = try cachedFormatChat(allocator, stream.io, lm, tok, &render_config, messages.items, tools_json, tool_choice_instruction, enable_thinking, if (effort_cfg) |e| e.effort else null, continue_final);
     var schema_proto: rp_mod.Protocol = undefined;
@@ -1224,13 +1251,7 @@ fn handleNonStreamingGeneration(
                 if (i > 0) try tc_buf.appendSlice(allocator, ",");
                 const tc_id = try responses_mod.makeId(stream.io, allocator, "call");
                 defer allocator.free(tc_id);
-                const escaped_name = try jsonEscape(allocator, tc.name);
-                defer allocator.free(escaped_name);
-                const escaped_args = try jsonEscape(allocator, tc.arguments);
-                defer allocator.free(escaped_args);
-                const tc_json = try std.fmt.allocPrint(allocator,
-                    \\{{"id":"{s}","type":"function","function":{{"name":{s},"arguments":{s}}}}}
-                , .{ tc_id, escaped_name, escaped_args });
+                const tc_json = try namespaces.toolCallJson(allocator, lm.chat_config.?.dsv41_encoder, null, tc_id, tc.name, tc.arguments);
                 defer allocator.free(tc_json);
                 try tc_buf.appendSlice(allocator, tc_json);
             }
@@ -1442,4 +1463,9 @@ test "a reply's usage caps its re-encoded reasoning tokens at completion_tokens"
     const json = try formatChatReply(a, testing.io, "m", .{ .content = "\"ok\"", .reasoning = "", .audio = "" }, "null", "stop", result, .{ .reasoning_tokens = 51, .audio = "" }, "");
     const usage = (try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{})).object.get("usage").?.object;
     try testing.expectEqual(@as(?i64, 50), if (usage.get("completion_tokens_details")) |d| d.object.get("reasoning_tokens").?.integer else null);
+}
+
+test {
+    _ = namespaces;
+    _ = @import("dsv41_effort.zig");
 }

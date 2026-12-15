@@ -12,6 +12,7 @@
 #include "mlx/allocator.h"
 #include "mlx/array.h"
 #include "mlx/backend/metal/device.h"
+#include "mlx/backend/metal/resident.h"
 #include "mlx/c/private/array.h"
 #include "mlx/c/private/enums.h"
 #include "mlx/config.h"
@@ -28,6 +29,16 @@ extern "C" {
 
 const char* dsv41_alloc_last_error(void) {
   return g_error.c_str();
+}
+
+size_t dsv41_wired_size(void) {
+  try {
+    auto& sets = mx::metal::device(mx::Device::gpu).residency_sets();
+    if (!sets.enabled()) return 0;
+    return sets.wired_size();
+  } catch (...) {
+    return 0;
+  }
 }
 
 int dsv41_alloc_uninit(mlx_array* out, const int* shape, size_t ndim, mlx_dtype dtype) {

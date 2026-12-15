@@ -4,6 +4,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const crt = @import("../../sdk/util/crt.zig");
+const system = @import("../../sdk/util/system.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const Config = @import("config.zig").Config;
 const weights_load = @import("../../sdk/weights/load.zig");
@@ -243,9 +244,60 @@ fn unpackTokenMap(map: []u32, raw: []const u8) !void {
     if (at != raw.len) return error.EngramTokenMap;
 }
 
-/// One layer's table, read per lookup from disk: the repack's flat mxfp8
-/// records (code bytes, then one e8m0 scale per 32), or an MLX affine
-/// table inside a safetensors shard (weight / scales / biases tensors).
+pub fn residencyRequested(dir_path: []const u8) !bool {
+    if (comptime builtin.os.tag != .macos) return false;
+    if (dir_path.len == 0) return false;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        error.NotDir => if (std.mem.endsWith(u8, dir_path, ".gguf")) return false else return err,
+        else => return err,
+    };
+    defer dir.close(io);
+    const marker = dir.statFile(io, ".mlx-serve-engram-resident", .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return marker.kind == .file and marker.size == 0;
+}
+
+const resident_reserve = 16 << 30;
+const resident_stage = 4 << 20;
+const resident_buffer_bytes = 1 << 30;
+
+extern fn dsv41_alloc_uninit(out: *mlx.mlx_array, shape: [*]const c_int, ndim: usize, dtype: mlx.mlx_dtype) c_int;
+
+const ResidentChunk = struct {
+    array: mlx.mlx_array,
+    raw: RawSlices,
+};
+
+const RawSlices = struct { w: []const u8, s: []const u8, b: []const u8 };
+
+const Resident = struct {
+    chunks: []ResidentChunk,
+    rows_per_chunk: usize,
+
+    fn releasePartial(self: Resident, count: usize) void {
+        for (self.chunks[0..count]) |chunk| _ = mlx.mlx_array_free(chunk.array);
+        std.heap.page_allocator.free(self.chunks);
+    }
+};
+
+fn residentRowsPerChunk(bytes_per_row: usize, max_bytes: usize) usize {
+    const rows = @max(1, max_bytes / bytes_per_row);
+    return @as(usize, 1) << @intCast(std.math.log2_int(usize, rows));
+}
+
+pub fn ensureResidentRoom(payload: u64) !void {
+    try checkResidentRoom(payload +| resident_stage, system.hostAvailableMemBytes());
+}
+
+fn checkResidentRoom(needed: u64, available: u64) !void {
+    if (available < needed +| resident_reserve) return error.EngramResidentMemory;
+}
+
+/// One Engram layer, read from disk or held in MLX-owned affine buffers.
 pub const Table = struct {
     fd: c_int,
     rows: u64,
@@ -260,6 +312,7 @@ pub const Table = struct {
     s_stride: u64,
     slen: usize,
     b_off: u64 = 0,
+    resident: ?Resident = null,
     /// The table sits in a shard the preflight bills (`preflight.modelDiskBytes`), so `shardBytes` takes it back out.
     in_shards: bool = false,
     /// A prompt grid's rows read whole and past the page cache (`readDirect`); else span by span through it.
@@ -300,9 +353,98 @@ pub const Table = struct {
         self.direct = true;
     }
 
+    pub fn residentBytes(self: *const Table) u64 {
+        return self.residentBytesWithLimit(resident_buffer_bytes);
+    }
+
+    fn residentBytesWithLimit(self: *const Table, limit: usize) u64 {
+        const row_bytes = self.wlen + 2 * self.slen;
+        const chunk_rows = residentRowsPerChunk(row_bytes, limit);
+        const page = std.heap.pageSize();
+        const full = self.rows / chunk_rows;
+        const tail = self.rows % chunk_rows;
+        return full * std.mem.alignForward(u64, chunk_rows * row_bytes, page) +
+            std.mem.alignForward(u64, tail * row_bytes, page);
+    }
+
+    pub fn loadResident(self: *Table) !void {
+        return self.loadResidentWithRoom(system.hostAvailableMemBytes, resident_buffer_bytes);
+    }
+
+    fn loadResidentWithRoom(self: *Table, available: *const fn () u64, limit: usize) !void {
+        if (comptime builtin.os.tag != .macos) return error.EngramResidentUnsupported;
+        if (self.mode != .affine or self.resident != null or self.direct) return error.EngramResidentUnsupported;
+        try checkResidentRoom(self.residentBytesWithLimit(limit) +| resident_stage, available());
+        const a = std.heap.page_allocator;
+        const row_bytes = self.wlen + 2 * self.slen;
+        const chunk_rows = residentRowsPerChunk(row_bytes, limit);
+        const rows: usize = @intCast(self.rows);
+        const chunks = try a.alloc(ResidentChunk, std.math.divCeil(usize, rows, chunk_rows) catch unreachable);
+        var filled: usize = 0;
+        errdefer (Resident{ .chunks = chunks, .rows_per_chunk = chunk_rows }).releasePartial(filled);
+        if (std.c.fcntl(self.fd, std.c.F.NOCACHE, @as(c_int, 1)) != 0) return error.EngramResidentUncached;
+        defer _ = std.c.fcntl(self.fd, std.c.F.NOCACHE, @as(c_int, 0));
+        const stage = try a.alloc(u8, resident_stage);
+        defer a.free(stage);
+
+        for (chunks, 0..) |*chunk, i| {
+            const first_row = i * chunk_rows;
+            const count = @min(chunk_rows, rows - first_row);
+            const bytes = count * row_bytes;
+            try checkResidentRoom(std.mem.alignForward(usize, bytes, std.heap.pageSize()) +| stage.len, available());
+            var array: mlx.mlx_array = .{ .ctx = null };
+            const shape = [_]c_int{@intCast(bytes)};
+            if (dsv41_alloc_uninit(&array, &shape, shape.len, .uint8) != 0) return error.EngramResidentAllocation;
+            errdefer _ = mlx.mlx_array_free(array);
+            const data = @constCast(mlx.mlx_array_data_uint8(array) orelse return error.EngramResidentAllocation);
+            const w = data[0 .. count * self.wlen];
+            const sc = data[w.len..][0 .. count * self.slen];
+            const bi = data[w.len + sc.len ..][0..sc.len];
+            try self.bulkRead(stage, w, self.w_off + first_row * self.w_stride, available);
+            try self.bulkRead(stage, sc, self.s_off + first_row * self.s_stride, available);
+            try self.bulkRead(stage, bi, self.b_off + first_row * self.s_stride, available);
+            chunk.* = .{ .array = array, .raw = .{ .w = w, .s = sc, .b = bi } };
+            filled += 1;
+        }
+        self.resident = .{ .chunks = chunks, .rows_per_chunk = chunk_rows };
+    }
+
+    fn bulkRead(self: *const Table, stage: []u8, dst: []u8, offset: u64, available: *const fn () u64) !void {
+        const page = std.heap.pageSize();
+        var pos: usize = 0;
+        while (pos < dst.len) {
+            try checkResidentRoom(stage.len, available());
+            const at = offset + pos;
+            const skip: usize = @intCast(at % page);
+            const count = @min(stage.len - skip, dst.len - pos);
+            const aligned_len = std.mem.alignForward(usize, count + skip, page);
+            const got = crt.pread(self.fd, stage.ptr, aligned_len, @intCast(at - skip));
+            if (got < 0 and std.c._errno().* == @backingInt(std.posix.E.INTR)) continue;
+            if (got < 0 or @as(usize, @intCast(got)) < skip + count) return error.EngramResidentRead;
+            @memcpy(dst[pos..][0..count], stage[skip..][0..count]);
+            pos += count;
+        }
+    }
+
+    fn residentRows(self: *const Table, ids: []const u32, w: []u8, sc: []u8, bi: []u8) bool {
+        const table = self.resident.?;
+        for (ids, 0..) |row, i| {
+            if (row >= self.rows) return false;
+            const raw = table.chunks[row / table.rows_per_chunk].raw;
+            const local = row % table.rows_per_chunk;
+            const wi = local * self.wlen;
+            const si = local * self.slen;
+            @memcpy(w[i * self.wlen ..][0..self.wlen], raw.w[wi..][0..self.wlen]);
+            @memcpy(sc[i * self.slen ..][0..self.slen], raw.s[si..][0..self.slen]);
+            @memcpy(bi[i * self.slen ..][0..self.slen], raw.b[si..][0..self.slen]);
+        }
+        return true;
+    }
+
     pub fn close(self: *Table) void {
         // the LRU let go of (its early reads in flight waited for).
         edec.forget(self.fd);
+        if (self.resident) |resident| resident.releasePartial(resident.chunks.len);
         // The direct Engram reads: the descriptor's block registration dropped with it.
         edir.unregister(self.fd);
         crt.close(self.fd);
@@ -522,6 +664,7 @@ pub const Table = struct {
     };
 
     pub fn read(self: *const Table, gpa: std.mem.Allocator, ids: []const u32) !Raw {
+        if (self.resident != null) return self.readAll(gpa, ids);
         // A prompt's spans repeat rows (common n-grams): each distinct row is read once.
         if (ids.len > GCD_ROWS) if (try self.readDistinct(gpa, ids)) |r| return r;
         return self.readAll(gpa, ids);
@@ -627,6 +770,10 @@ pub const Table = struct {
         errdefer gpa.free(sc);
         const bi = try gpa.alignedAlloc(u8, .@"4", if (self.mode == .affine) n * self.slen else 0);
         errdefer gpa.free(bi);
+        if (self.resident != null) {
+            if (!self.residentRows(ids, w, sc, bi)) return error.EngramRead;
+            return .{ .w = w, .s = sc, .b = bi };
+        }
         var job: Job = .{ .t = self, .ids = ids, .w = w, .s = sc, .b = bi };
         if (builtin.os.tag.isDarwin() and n <= GCD_ROWS) {
             // a decode token's or verify's rows wait at the first Engram layer while the GPU idles: the
@@ -671,6 +818,7 @@ pub const Table = struct {
     /// `ids`' rows read on a GCD worker into the LRU, for the verify that reads them next
     /// (engram_decode.zig `early`, the table's own slot `slot`); returns at once.
     pub fn readEarly(self: *const Table, slot: usize, ids: []const u32) void {
+        if (self.resident != null) return;
         edec.early(slot, self, readInto, self.fd, self.wlen, self.slen, if (self.mode == .affine) self.slen else 0, ids);
     }
     /// `ids`' rows into `w`, `s` and `b` (`Table.read`'s layout), a row a GCD work item; false on a failed read.
@@ -779,7 +927,6 @@ pub const Table = struct {
         /// Every `stride`-th row from `first`, read past the page cache: preads run in parallel where faults on one
         /// mapping would serialize.
         fn run(self: *Job, first: usize, stride: usize) bool {
-
             const t = self.t;
             const rec = t.records();
             var i = first;
@@ -1164,6 +1311,94 @@ test "dsv41 engram: a table nested under language_model. (oMLX's packs) opens li
     try testing.expectEqual(@as(u64, 288), t.shardBytes());
 }
 
+fn fixtureResidentRoom() u64 {
+    return resident_reserve + resident_stage + 2 * std.heap.pageSize();
+}
+
+test "dsv41 Engram residency: marker lookup distinguishes absent packs and I/O failures" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    var root_buffer: [512]u8 = undefined;
+    const root = root_buffer[0..try td.dir.realPath(io, &root_buffer)];
+    var path: [600]u8 = undefined;
+
+    try testing.expect(!try residencyRequested(""));
+    try testing.expect(!try residencyRequested(root));
+    try testing.expect(!try residencyRequested(try std.fmt.bufPrint(&path, "{s}/missing", .{root})));
+    try td.dir.writeFile(io, .{ .sub_path = "pack.gguf", .data = "" });
+    try testing.expect(!try residencyRequested(try std.fmt.bufPrint(&path, "{s}/pack.gguf", .{root})));
+    try td.dir.writeFile(io, .{ .sub_path = "not-a-pack", .data = "" });
+    try testing.expectError(error.NotDir, residencyRequested(try std.fmt.bufPrint(&path, "{s}/not-a-pack", .{root})));
+
+    try td.dir.symLink(io, "loop", "loop", .{});
+    try testing.expectError(error.SymLinkLoop, residencyRequested(try std.fmt.bufPrint(&path, "{s}/loop", .{root})));
+}
+
+test "dsv41 affine Engram residency: identical codes, scales and biases in row order" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeAffineFixture(io, td.dir, "");
+    const gpa = testing.allocator;
+    const shard = try td.dir.readFileAlloc(io, "model-00001.safetensors", gpa, .limited(4096));
+    defer gpa.free(shard);
+    for (shard[shard.len - 288 ..], 0..) |*byte, i| byte.* = @truncate(i * 19);
+    try td.dir.writeFile(io, .{ .sub_path = "model-00001.safetensors", .data = shard });
+    var buf: [512]u8 = undefined;
+    var table = try Table.open(gpa, buf[0..try td.dir.realPath(io, &buf)], 0, 1, 4, 64);
+    defer table.close();
+    const ids = [_]u32{ 3, 0, 2, 0, 1 };
+    const disk = try table.read(gpa, &ids);
+    defer disk.deinit(gpa);
+    try table.loadResidentWithRoom(fixtureResidentRoom, 144);
+    try testing.expectEqual(@as(usize, 2), table.resident.?.chunks.len);
+    edec.forget(table.fd);
+    try td.dir.writeFile(io, .{ .sub_path = "model-00001.safetensors", .data = "" });
+    try testing.expectEqual(@as(u64, 0), fileSize(table.fd));
+    const resident = try table.read(gpa, &ids);
+    defer resident.deinit(gpa);
+    try testing.expectEqualSlices(u8, disk.w, resident.w);
+    try testing.expectEqualSlices(u8, disk.s, resident.s);
+    try testing.expectEqualSlices(u8, disk.b, resident.b);
+
+    const span = 2;
+    const prefetch = try Prefetch.start(gpa, &.{&table}, &.{.{ .at = 0, .len = ids.len, .ids = &ids }}, 1, span);
+    defer prefetch.finish();
+    for (0..3) |index| {
+        const lo = index * span;
+        const hi = @min(lo + span, ids.len);
+        const prefetched = try prefetch.take(0, 0, index);
+        defer prefetched.deinit(gpa);
+        try testing.expectEqualSlices(u8, disk.w[lo * table.wlen .. hi * table.wlen], prefetched.w);
+        try testing.expectEqualSlices(u8, disk.s[lo * table.slen .. hi * table.slen], prefetched.s);
+        try testing.expectEqualSlices(u8, disk.b[lo * table.slen .. hi * table.slen], prefetched.b);
+    }
+    try testing.expectError(error.EngramRead, table.read(gpa, &.{4}));
+}
+
+test "dsv41 affine Engram residency: a failed read leaves the table disk-backed" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeAffineFixture(io, td.dir, "");
+    var buf: [512]u8 = undefined;
+    var table = try Table.open(testing.allocator, buf[0..try td.dir.realPath(io, &buf)], 0, 1, 4, 64);
+    defer table.close();
+    try td.dir.writeFile(io, .{ .sub_path = "model-00001.safetensors", .data = "" });
+    try testing.expectError(error.EngramResidentRead, table.loadResidentWithRoom(fixtureResidentRoom, 144));
+    try testing.expect(table.resident == null);
+}
+
+test "dsv41 affine Engram residency: unknown or insufficient room fails closed" {
+    try testing.expectError(error.EngramResidentMemory, checkResidentRoom(288, 0));
+    try testing.expectError(error.EngramResidentMemory, checkResidentRoom(288, resident_reserve + 287));
+    try checkResidentRoom(288, resident_reserve + 288);
+}
+
 /// oMLX's lossless layout: 4 rows of head_dim 64 as raw e4m3 codes (1.0) with row r's first scale 2^r, its second 0.5.
 fn writeRawFp8Fixture(io: std.Io, dir: std.Io.Dir) !void {
     return writeRawFp8FixtureAt(io, dir, "engram/model-00002-of-00002.safetensors");
@@ -1235,7 +1470,7 @@ fn writeDs4Fixture(io: std.Io, dir: std.Io.Dir) !void {
     try b.appendSlice(a, "GGUF" ++ std.mem.toBytes(@as(u32, 3)) ++ std.mem.toBytes(@as(u64, 2)) ++ std.mem.toBytes(@as(u64, 0)));
     const tensors = [_]struct { []const u8, []const u64, u32, u64 }{
         .{ "x", &.{8}, 0, 0 },
-        .{ "blk.1." ++ ds41_gguf.engram_leaf, &.{ 66, 4 }, @intFromEnum(ds41_gguf.engram_row_type), 32 },
+        .{ "blk.1." ++ ds41_gguf.engram_leaf, &.{ 66, 4 }, @backingInt(ds41_gguf.engram_row_type), 32 },
     };
     for (tensors) |t| {
         try b.appendSlice(a, &std.mem.toBytes(@as(u64, t[0].len)));

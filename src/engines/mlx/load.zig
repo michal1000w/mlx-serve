@@ -196,6 +196,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
 
     // Weights — first mlx call. Binds the stream on this thread.
     const weights_ptr = try sch.allocator.create(Weights);
+    var finalizing_engram = false;
+    errdefer if (finalizing_engram) {
+        _ = mlx.mlx_clear_cache();
+    };
     errdefer sch.allocator.destroy(weights_ptr);
     // A Thunderbolt pair plans the model before it loads (a type with no multi-Mac path is refused by name there).
     if (params.config.plugin != null) _ = try distributed.planFor(params.model_dir, params.config);
@@ -799,6 +803,13 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         };
     }
 
+    // The host can evaluate vision weights after the plugin's initial wiring.
+    // A refusal here still runs the load's local ownership cleanup.
+    if (@import("plugin/intree.zig").dsv41RequiringEngramWiring(xfm_ptr)) |mdl| {
+        finalizing_engram = true;
+        try finishEngramResidency(@import("../../plugins/deepseek_v41/deepseek_v41.zig").finalizeEngramWiring(mdl));
+    }
+
     // ── Phase 05: install everything onto the LoadedModel entry, mark
     //    ready, and update the scheduler's borrowed views. The registry
     //    mutex guards the state transition + `current_resident_bytes`
@@ -1264,4 +1275,18 @@ test "fitAccel: a load whose accelerators do not fit declines them, and no idle 
     try testing.expectEqual(@as(u64, 10), try fitAccel(&sch, params, billed));
     try testing.expect(config.accel_declined);
     try testing.expectEqual(model_registry_mod.LoadState.ready, idle.state);
+}
+
+fn finishEngramResidency(result: anyerror!void) !void {
+    result catch |err| {
+        log.err("[load] Engram residency failed: {s}\n", .{@errorName(err)});
+        if (err == error.EngramResidentWiringInsufficient) return error.InsufficientMemory;
+        return err;
+    };
+}
+
+test "Engram residency: late wiring pressure is retryable and other load errors survive" {
+    try std.testing.expectError(error.InsufficientMemory, finishEngramResidency(error.EngramResidentWiringInsufficient));
+    try std.testing.expectError(error.MissingWeight, finishEngramResidency(error.MissingWeight));
+    try finishEngramResidency({});
 }

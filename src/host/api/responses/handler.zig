@@ -519,10 +519,17 @@ fn handleResponsesInner(
     // Budget precedence as on chat: explicit reasoning_budget_tokens > --reasoning-budget (or the model rule); an
     // effort word sets none.
     const default_budget = defaultReasoningBudget(gen);
+    const echo_reasoning_json = try renderResponsesReasoningEcho(allocator, root, chat_config.dsv41_encoder);
+    defer allocator.free(echo_reasoning_json);
+    var numeric_effort: [3]u8 = undefined;
+    if (chat_config.dsv41_encoder) @import("../dsv41_effort.zig").normalize(root, .responses, &numeric_effort) catch {
+        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "DeepSeek V4.1 reasoning effort must be an integer from 1 to 100", 400);
+        return;
+    };
     const reasoning_cfg = responses_mod.parseReasoning(root.get("reasoning"), default_budget);
     const reasoning_named = if (root.get("reasoning")) |v| v == .object else false;
     const request_effort = if (reasoning_cfg.effort) |word| reasoningEffortFromWord(word, default_budget) else null;
-    const thinking = resolveThinking(gen, if (reasoning_named) reasoning_cfg.enable else null, request_effort, false, default_budget);
+    const thinking = resolveThinking(gen, if (reasoning_named) reasoning_cfg.enable else null, request_effort, chat_config.dsv41_encoder, default_budget);
     var enable_thinking = thinking.enable;
     const effort_word: ?[]const u8 = if (thinking.effort) |cfg| cfg.effort else null;
     const reasoning_budget: i32 = forcedReasoningBudget(gen, if (root.get("reasoning_budget_tokens")) |v| switch (v) {
@@ -580,7 +587,7 @@ fn handleResponsesInner(
     }
 
     // ── parse input → messages ──
-    var pi = responses_mod.parseInput(allocator, input_val, instructions, prev_messages, &namespace_aliases, appendImageUrlContent, visionPreprocFromConfig(config)) catch |err| {
+    var pi = responses_mod.parseInputWithCallGrouping(allocator, input_val, instructions, prev_messages, &namespace_aliases, appendImageUrlContent, visionPreprocFromConfig(config), chat_config.dsv41_encoder) catch |err| {
         log.warn("POST /v1/responses -> 400 (input parse: {s})\n", .{@errorName(err)});
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Failed to parse input", 400);
         return;
@@ -632,6 +639,7 @@ fn handleResponsesInner(
     // Iteration 1 timing + Iteration 2 cache. Responses sees the same
     // cache as chat-completions / messages because they all hash the
     // same canonical (messages, tools, flags) tuple.
+    try chat_mod.orderToolResults(allocator, pi.messages.items, chat_config);
     var tokenize_sw = Stopwatch.init(stream.io);
     var prompt_ids_raw = try cachedFormatChat(allocator, stream.io, lm, tok, chat_config, pi.messages.items, active_tools_json, active_tool_choice_instruction, enable_thinking, effort_word, false);
     var schema_proto: rp_mod.Protocol = undefined;
@@ -775,8 +783,6 @@ fn handleResponsesInner(
     defer allocator.free(echo_tool_choice_json);
     const echo_text_json = try renderResponsesTextEcho(allocator, root);
     defer allocator.free(echo_text_json);
-    const echo_reasoning_json = try renderResponsesReasoningEcho(allocator, root);
-    defer allocator.free(echo_reasoning_json);
     const echo_metadata_json = try renderResponsesMetadataEcho(allocator, root);
     defer allocator.free(echo_metadata_json);
 

@@ -1039,6 +1039,10 @@ pub fn maxBufferLength() usize {
     return defaultDeviceInfoSize("max_buffer_length");
 }
 
+pub fn metalResourceLimit() usize {
+    return defaultDeviceInfoSize("resource_limit");
+}
+
 /// The default CUDA device's compute capability (`.major` 12, `.minor` 0 on sm_120); 0 when unknown.
 pub fn cudaComputeCapability(part: enum { major, minor }) usize {
     return defaultDeviceInfoSize(if (part == .major) "compute_capability_major" else "compute_capability_minor");
@@ -1067,12 +1071,32 @@ pub const wired_limit_shared = @import("../sdk/util/shared.zig").Shared(
     @This(),
 );
 
+pub const wired_generation_shared = @import("../sdk/util/shared.zig").Shared(
+    std.atomic.Value(u64),
+    "mlx_wired_generation",
+    std.atomic.Value(u64).init(0),
+    @This(),
+);
+
 fn setWiredLimit(limit: usize) usize {
     var prev: usize = 0;
     if (mlx_set_wired_limit(&prev, limit) == 0) {
         wired_limit_shared.get().store(limit, .release);
+        if (prev != limit) _ = wired_generation_shared.get().fetchAdd(1, .release);
     }
     return prev;
+}
+
+/// Repopulate a set at the unchanged accepted capacity. A resize to the
+/// current capacity leaves previously skipped buffers out of the set.
+pub fn rebuildWiredSet(capacity: usize) bool {
+    if (capacity == 0 or wired_limit_shared.get().load(.acquire) != capacity) return false;
+    var previous: usize = 0;
+    if (mlx_set_wired_limit(&previous, 0) != 0) return false;
+    if (mlx_set_wired_limit(&previous, capacity) == 0) return true;
+    wired_limit_shared.get().store(0, .release);
+    _ = wired_generation_shared.get().fetchAdd(1, .release);
+    return false;
 }
 
 fn wiredLimitCap(active: usize) ?usize {

@@ -236,6 +236,9 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
             error.OutOfMemory => Verdict.refuse(.failed, "deepseek_v41: out of memory"),
             error.MissingWeight => Verdict.refuse(.failed, "deepseek_v41: a weight is missing"),
             error.StreamedRowsDoNotFit => Verdict.refuse(.too_large, "deepseek_v41: the streamed bank's rows do not fit the free memory"),
+            error.EngramResidentWiringDisabled, error.EngramResidentWiringFitUnsupported, error.EngramResidentUnsupported => Verdict.named(.unsupported, @errorName(e)),
+            error.EngramResidentWiringInsufficient, error.EngramResidentMemory => Verdict.named(.too_large, @errorName(e)),
+            error.EngramResidentAllocation, error.EngramResidentRead, error.EngramResidentUncached => Verdict.named(.failed, @errorName(e)),
             error.StreamedWeightsUnsupported => Verdict.refuse(.unsupported, "deepseek_v41: a streamed (experts.bin) pack needs the macOS build's expert streamer"),
             error.Dsv41TpStreamedExperts => Verdict.refuse(.unsupported, "deepseek_v41: streamed experts do not run split across two Macs; turn stream_experts off (each Mac holds half the experts)"),
             error.Dsv41PairStreamedExperts => Verdict.refuse(.unsupported, "deepseek_v41: stream_experts does not run on a layer split across two Macs; turn it off (each Mac would open slot rows for every layer)"),
@@ -267,6 +270,28 @@ fn gpuOf(s: mlx.mlx_stream) ?mlx.mlx_stream {
     return mlx.gpuStream();
 }
 
+// Engram residency requested by the marker is mandatory. The host can retry billing with accel=false.
+const EngramSettings = struct { distributed: bool = false };
+
+fn engramSettings(settings_json: []const u8) EngramSettings {
+    if (settings_json.len == 0) return .{};
+    const parsed = std.json.parseFromSlice(EngramSettings, gpa, settings_json, .{ .ignore_unknown_fields = true }) catch return .{};
+    defer parsed.deinit();
+    return parsed.value;
+}
+
+fn engramRequested(dir: []const u8, c: *const config.Config, settings: EngramSettings) !bool {
+    return engramRequestedWithWiring(dir, c, settings, mlx.WiredMode.fromEnv(env.span(.MLX_SERVE_WIRED)));
+}
+
+fn engramRequestedWithWiring(dir: []const u8, c: *const config.Config, settings: EngramSettings, wiring: mlx.WiredMode) !bool {
+    if (c.dsv41_n_engram_layers == 0 or !try @import("engram.zig").residencyRequested(dir)) return false;
+    if (settings.distributed or c.dsv41_streamed) return error.EngramResidentUnsupported;
+    if (wiring == .off) return error.EngramResidentWiringDisabled;
+    if (wiring == .fit) return error.EngramResidentWiringFitUnsupported;
+    return true;
+}
+
 /// The per-model `mtp` setting (`{"mtp": false}` keeps the DSpark stages off).
 fn mtpSetting(settings_json: []const u8) ?bool {
     if (settings_json.len == 0) return null;
@@ -288,6 +313,12 @@ pub fn tapDir(setting: []const u8) ?[]const u8 {
 fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     const io = std.Io.Threaded.global_single_threaded.io();
     const c = config.of(ctx.parsed);
+    var engram_settings = engramSettings(ctx.settings_json.slice());
+    engram_settings.distributed = engram_settings.distributed or ctx.tp_size > 0 or ctx.pair_remote.count > 0;
+    const keep_engram = try engramRequested(ctx.model_dir.slice(), c, engram_settings);
+    errdefer if (keep_engram) {
+        _ = mlx.mlx_clear_cache();
+    };
     // Before the weights: what is outside the server, for the bank's open (`bill_mod.inUseAt`).
     const start = bill_mod.reading();
     const m = try gpa.create(Model);
@@ -308,7 +339,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     defer if (quant) |q| q.close();
     // A pack an outside plugin reads has no tower reader here: its weights leave before the bank sizes its rows.
     if (quant != null) m.weights.dropPrefix("vision.");
-    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dsv41.dsparkWanted(&m.cfg, pair, mtpSetting(ctx.settings_json.slice())), .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tp_sum = try dsv41.tpSumWanted(), .draft_shard = ctx.tp_size > 0, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant });
+    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dsv41.dsparkWanted(&m.cfg, pair, mtpSetting(ctx.settings_json.slice())), .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tp_sum = try dsv41.tpSumWanted(), .draft_shard = ctx.tp_size > 0, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .engram_resident = keep_engram, .quant = quant });
     errdefer m.mdl.deinit();
     // The fused Markov chain's kernels compiled now, not in the first draft; a sharded draft holds only its rows of the
     // Markov head, which the fused chain's shape check refuses, and runs its own chain.
@@ -357,6 +388,8 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     errdefer if (m.vision_dir) |d| gpa.free(d);
     m.tower = if (c.dsv41_vision and taken == null and !lazy_tower) try vision.Dsv41Vision.init(gpa, m.cfg, &m.weights) else null;
     if (lazy_tower) std.log.info("deepseek_v41: the vision tower is read from the pack for each image, not resident", .{});
+    errdefer if (m.tower) |*t| t.deinit();
+    if (keep_engram) try dsv41.finalizeEngramWiring(m.mdl);
     return m;
 }
 
@@ -491,6 +524,7 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 
 pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
+    dsv41.ensureEngramWiring(m.mdl) catch |err| return Verdict.named(.failed, @errorName(err));
     if (!abi.declaresMode(m.caps, f.mode)) return Verdict.refuse(.unsupported, "deepseek_v41: forward mode not declared");
     if (f.capture_layers.len > 0) return Verdict.refuse(.unsupported, "deepseek_v41: no layer capture");
     // Before any forward: a position-0 run would reset the live state for rows nobody reads.
@@ -1091,10 +1125,11 @@ fn auxImportArrays(mp: *anyopaque, ids: abi.Span(u32), header: abi.Str, arrays: 
     return .ok;
 }
 
-/// The load reads its Engram tables from disk per lookup and drops the tensors it never loads
-/// (`dsv41.residentDiskBytes`); the `mtp` setting decides the DSpark stages.
+/// The pack's resident weight bill includes optional affine Engram residency and the DSpark stages when enabled.
 fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, settings_json: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
-    out.* = dsv41.residentDiskBytes(gpa, model_dir.slice(), config.of(p), mtpSetting(settings_json.slice()), shards) catch |e| return Verdict.named(.failed, @errorName(e));
+    const c = config.of(p);
+    const keep_engram = engramRequested(model_dir.slice(), c, engramSettings(settings_json.slice())) catch |e| return Verdict.named(.failed, @errorName(e));
+    out.* = dsv41.residentDiskBytes(gpa, model_dir.slice(), c, mtpSetting(settings_json.slice()), keep_engram, shards) catch |e| return Verdict.named(.failed, @errorName(e));
     return .ok;
 }
 
@@ -1157,7 +1192,26 @@ test "deepseek_v41 resident bill: a --mlx-gguf set (a file, not a pack dir) bill
     try std.testing.expectEqual(@as(u64, 10_000), out);
 }
 
-test "deepseek_v41 resident bill: the Engram tables it preads bill their LRU, not their shards" {
+test "deepseek_v41 Engram wiring: explicit off or an unaccepted or undersized limit refuses the marked load" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    const c: config.Config = .{ .model_type = "deepseek_v41", .dsv41_n_engram_layers = 1 };
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(io, &buf)];
+    try std.testing.expect(!try engramRequestedWithWiring(dir, &c, .{}, .off));
+    if (comptime @import("builtin").os.tag != .macos) return;
+    try td.dir.writeFile(io, .{ .sub_path = ".mlx-serve-engram-resident", .data = "" });
+    try std.testing.expectError(error.EngramResidentWiringDisabled, engramRequestedWithWiring(dir, &c, .{}, .off));
+    try std.testing.expectError(error.EngramResidentWiringFitUnsupported, engramRequestedWithWiring(dir, &c, .{}, .fit));
+    try std.testing.expect(try engramRequestedWithWiring(dir, &c, .{}, .max));
+    try std.testing.expectError(error.EngramResidentWiringInsufficient, dsv41.requireEngramWiring(null, 512, 512));
+    try std.testing.expectError(error.EngramResidentWiringInsufficient, dsv41.requireEngramWiring(512, 511, 512));
+    try std.testing.expectError(error.EngramResidentWiringInsufficient, dsv41.requireEngramWiring(511, 512, 512));
+    try dsv41.requireEngramWiring(512, 512, 512);
+}
+
+test "deepseek_v41 Engram residency: bill the table only when deployment opts in" {
     const io = std.Io.Threaded.global_single_threaded.io();
     var td = std.testing.tmpDir(.{});
     defer td.cleanup();
@@ -1165,6 +1219,43 @@ test "deepseek_v41 resident bill: the Engram tables it preads bill their LRU, no
     var buf: [512]u8 = undefined;
     const dir = buf[0..try td.dir.realPath(io, &buf)];
     try std.testing.expectEqual(10_000 - 288 + lru(), try engramResident(dir, "", 10_000));
+    try td.dir.writeFile(io, .{ .sub_path = ".mlx-serve-engram-resident", .data = "off" });
+    try std.testing.expectEqual(10_000 - 288 + lru(), try engramResident(dir, "", 10_000));
+    if (comptime @import("builtin").os.tag != .macos) return;
+    try td.dir.writeFile(io, .{ .sub_path = ".mlx-serve-engram-resident", .data = "" });
+    try std.testing.expectEqual(10_000 - 288 + std.heap.pageSize() + lru(), try engramResident(dir, "", 10_000));
+    const mandatory = try engramResident(dir, "", 10_000);
+    try std.testing.expectEqual(mandatory, try engramResident(dir, "{\"accel\":false}", 10_000));
+    try std.testing.expectError(error.Refused, engramResident(dir, "{\"distributed\":true}", 10_000));
+}
+
+test "deepseek_v41 Engram wiring rejects missing allocations and rechecks after policy changes" {
+    const footprint = dsv41.engramWiringFootprint(.{ .active = 980, .pool = 12 }, 4, 4096);
+    try std.testing.expectEqual(@as(u64, 992 + (1 << 20) + 4 * 4096), footprint);
+    try std.testing.expectError(error.EngramResidentWiringInsufficient, dsv41.requireEngramWiring(1024, 1024, footprint));
+    try std.testing.expectError(error.EngramResidentWiringInsufficient, dsv41.confirmEngramWiring(1024, 1024, 980, 979, 800));
+    try dsv41.confirmEngramWiring(1024, 1024, 980, 980, 800);
+    const Probe = struct {
+        calls: usize = 0,
+        fail: bool = false,
+
+        fn run(self: *@This()) !void {
+            self.calls += 1;
+            if (self.fail) return error.EngramResidentWiringInsufficient;
+        }
+    };
+    var probe: Probe = .{};
+    var check = dsv41.EngramWiringCheck{ .verified_generation = 3 };
+    try check.verify(3, &probe, Probe.run);
+    try check.verify(4, &probe, Probe.run);
+    try check.verify(4, &probe, Probe.run);
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    probe.fail = true;
+    try std.testing.expectError(error.EngramResidentWiringInsufficient, check.verify(6, &probe, Probe.run));
+    try std.testing.expectEqual(@as(u64, 4), check.verified_generation);
+    probe.fail = false;
+    try check.verify(6, &probe, Probe.run);
+    try std.testing.expectEqual(@as(usize, 3), probe.calls);
 }
 
 test "deepseek_v41 resident bill: neither the vision tower nor DSpark stages that will not load" {

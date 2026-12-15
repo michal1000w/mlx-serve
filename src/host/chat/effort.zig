@@ -240,9 +240,14 @@ pub fn serializeExtraContext(allocator: std.mem.Allocator, chat_config: *const C
     } else if (dsv4_style) {
         // V4.1 renders a numeric budget for every thinking turn (its own ladder).
         const v41 = std.mem.indexOf(u8, chat_config.chat_template, "(range 1-100") != null;
-        try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
-        try buf.appendSlice(allocator, if (v41) dsv41EffortFor(effort) else dsv4EffortFor(effort));
-        try buf.append(allocator, '"');
+        const level = if (v41) std.fmt.parseInt(u8, effort orelse "", 10) catch 0 else 0;
+        if (level >= 1 and level <= 100) {
+            try buf.print(allocator, ",\"reasoning_effort\":{d}", .{level});
+        } else {
+            try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
+            try buf.appendSlice(allocator, if (v41) dsv41EffortFor(effort) else dsv4EffortFor(effort));
+            try buf.append(allocator, '"');
+        }
     } else if (isMuseSparkEffortTemplate(chat_config.chat_template)) {
         try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
         try buf.appendSlice(allocator, museSparkEffortFor(effort, enable_thinking));
@@ -665,5 +670,26 @@ test "Muse Spark: reasoning_effort_map uses low|medium|high|xhigh and is exclude
         var needle_buf: [64]u8 = undefined;
         const needle = try std.fmt.bufPrint(&needle_buf, "\"reasoning_effort\":\"{s}\"", .{c.want});
         try testing.expect(std.mem.indexOf(u8, extra, needle) != null);
+    }
+}
+
+test "V41 encoder: a numeric effort remains a number in the prompt" {
+    const a = testing.allocator;
+    const cfg = ChatConfig{
+        .chat_template = @embedFile("../../fixtures/dsv41_chat_template.jinja"),
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = a,
+        .dsv41_encoder = true,
+    };
+    for ([_][]const u8{ "1", "37", "100" }) |value| {
+        const extra = try serializeExtraContext(a, &cfg, true, value);
+        defer a.free(extra);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, extra, .{});
+        defer parsed.deinit();
+        const effort = parsed.value.object.get("reasoning_effort").?;
+        try testing.expect(effort == .integer);
+        try testing.expectEqual(try std.fmt.parseInt(i64, value, 10), effort.integer);
     }
 }

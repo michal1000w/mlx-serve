@@ -403,3 +403,12 @@ every time, serial decode too (the model writes `{"name":"read_file"args":{"path
 `{}`. Fix: an unbalanced payload runs to its end tag (or the next call) and a body that does not parse ships the first
 `args` object that does (`salvageArgs`); a truncated one still ships `{}`. Guard: corpus `a payload missing the comma
 before args keeps its args`.
+
+## Parallel tool results reached DeepSeek-V4.1 in completion order
+Defect: an agent that runs a turn's calls together appends each result as it finishes; DeepSeek-V4.1's prompt carries no
+call id in `<tool_result>`, so the model read Rome's weather as the answer to its Paris call. Cause: the release's
+encoder sorts a run's results into the calls' order (`sort_tool_results_by_call_order`) and our pinned template, built
+from the in-order shapes, did not. Fix: `chat.orderToolResults` (DeepSeek-V4.1 only) reorders the turns in place before
+the render and the media walk, so a result's images move with it. Guard: `orderToolResults` tests pin the release's bytes.
+For stateless Responses requests, group adjacent `function_call` items into one assistant turn even when the client
+omits reasoning or supplies only encrypted reasoning. Otherwise each call has a separate result order.

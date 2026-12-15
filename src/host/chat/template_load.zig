@@ -12,6 +12,7 @@ const testing = std.testing;
 const ImageData = @import("types.zig").ImageData;
 const VideoData = @import("types.zig").VideoData;
 const Message = @import("types.zig").Message;
+const ToolCall = @import("types.zig").ToolCall;
 const ChatConfig = @import("types.zig").ChatConfig;
 const renderChatTemplate = @import("render.zig").renderChatTemplate;
 const templateRendersToolTurn = @import("render.zig").templateRendersToolTurn;
@@ -178,6 +179,7 @@ pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []con
         .allocator = allocator,
         .renders_tool_turn = renders_tool_turn,
         .image_placeholder = if (dsv41) "<\xef\xbd\x9cdeepseek_image\xef\xbd\x9c>" else null,
+        .dsv41_encoder = dsv41,
     };
 }
 
@@ -199,13 +201,21 @@ pub fn formatChat(
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const marked = try markUntrustedContent(arena.allocator(), tok, messages, chat_config);
-    const rendered = try renderChatTemplate(allocator, marked, chat_config, tools_json, tool_choice_instruction, enable_thinking, effort, continue_final);
+    const tools = if (chat_config.dsv41_encoder and tools_json != null)
+        (try markJsonStrings(arena.allocator(), tok, tools_json.?, .{ .all_added = true })) orelse tools_json.?
+    else
+        tools_json;
+    const instruction = if (chat_config.dsv41_encoder and tool_choice_instruction != null)
+        (try tok.markControlTokens(arena.allocator(), tool_choice_instruction.?, .{ .all_added = true })) orelse tool_choice_instruction.?
+    else
+        tool_choice_instruction;
+    const rendered = try renderChatTemplate(allocator, marked, chat_config, tools, instruction, enable_thinking, effort, continue_final);
     defer allocator.free(rendered);
 
     var ids = std.ArrayList(u32).empty;
     errdefer ids.deinit(allocator);
 
-    const body = try tok.encodeMarked(allocator, rendered);
+    const body = if (chat_config.dsv41_encoder) try tok.encodeMarkedSpans(allocator, rendered) else try tok.encodeMarked(allocator, rendered);
     defer allocator.free(body);
     // A template that writes `{{ bos_token }}` itself already opens with it (Gemma 3): one BOS, as mlx-lm and HF give.
     if (chat_config.add_bos_token) if (tok.bos_id) |bos| if (body.len == 0 or body[0] != bos) {
@@ -253,19 +263,162 @@ pub fn leadingBlockEnd(
 /// `sanitize_control_tokens`). Assistant turns are the model's own output, and the server writes their
 /// think tags itself (the Responses history), so they keep their specials, all but a media placeholder: only an
 /// attached item renders one, so in any turn's text, reasoning included, it is text.
+/// DeepSeek-V4.1 is the exception (`ChatConfig.dsv41_encoder`): its encoder keeps only the grounding markers as control
+/// tokens in an assistant's answer, reasoning and tool arguments.
 fn markUntrustedContent(arena: std.mem.Allocator, tok: *const Tokenizer, messages: []const Message, chat_config: *const ChatConfig) ![]const Message {
-    const media: Tokenizer.Marks = .{ .ids = &chat_config.media_ids };
-    const untrusted: Tokenizer.Marks = .{ .template = chat_config.chat_template, .ids = &chat_config.media_ids };
+    const untrusted: Tokenizer.Marks = .{ .template = chat_config.chat_template, .ids = &chat_config.media_ids, .all_added = chat_config.dsv41_encoder };
+    const assistant: Tokenizer.Marks = if (chat_config.dsv41_encoder)
+        .{ .all_added = true, .keep = &dsv41_grounding }
+    else
+        .{ .ids = &chat_config.media_ids };
     var out: ?[]Message = null;
     for (messages, 0..) |m, i| {
-        const content = try tok.markControlTokens(arena, m.content, if (std.mem.eql(u8, m.role, "assistant")) media else untrusted);
-        const reasoning = if (m.reasoning_content) |r| try tok.markControlTokens(arena, r, media) else null;
-        if (content == null and reasoning == null) continue;
+        const is_assistant = std.mem.eql(u8, m.role, "assistant");
+        const content = try tok.markControlTokens(arena, m.content, if (is_assistant) assistant else untrusted);
+        const reasoning = if (m.reasoning_content) |r| try tok.markControlTokens(arena, r, assistant) else null;
+        const calls = if (is_assistant and chat_config.dsv41_encoder) try markToolArguments(arena, tok, m.tool_calls orelse &.{}, assistant) else null;
+        if (content == null and reasoning == null and calls == null) continue;
         if (out == null) out = try arena.dupe(Message, messages);
         if (content) |c| out.?[i].content = c;
         if (reasoning) |r| out.?[i].reasoning_content = r;
+        if (calls) |c| out.?[i].tool_calls = c;
     }
     return out orelse messages;
+}
+
+/// The eight markers DeepSeek-V4.1's encoder leaves as control tokens in assistant text (`_GROUNDING_TOKENS`).
+const dsv41_grounding = [_][]const u8{
+    "<｜/polygon｜>",
+    "<｜polygon｜>",
+    "<｜/point｜>",
+    "<｜point｜>",
+    "<｜/box｜>",
+    "<｜box｜>",
+    "<｜/ref｜>",
+    "<｜ref｜>",
+};
+
+/// DeepSeek accepts a JSON object encoded twice, and wraps a non-object as a single parameter.
+fn argumentObject(arena: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    var text = std.mem.trim(u8, raw, " \r\n\t");
+    if (std.mem.startsWith(u8, text, "\"")) {
+        const inner = std.json.parseFromSliceLeaky([]const u8, arena, text, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => "",
+        };
+        text = std.mem.trim(u8, inner, " \r\n\t");
+    }
+    if (std.mem.startsWith(u8, text, "{") and try std.json.validate(arena, text)) return text;
+    return std.json.Stringify.valueAlloc(arena, .{ .arguments = raw }, .{});
+}
+
+fn markToolArguments(arena: std.mem.Allocator, tok: *const Tokenizer, calls: []const ToolCall, marks: Tokenizer.Marks) !?[]const ToolCall {
+    var out: ?[]ToolCall = null;
+    for (calls, 0..) |tc, i| {
+        const name = try tok.markControlTokens(arena, tc.name, .{ .all_added = true });
+        const object = try argumentObject(arena, tc.arguments);
+        const args = (try markJsonStrings(arena, tok, object, marks)) orelse object;
+        if (name == null and args.ptr == tc.arguments.ptr and args.len == tc.arguments.len) continue;
+        if (out == null) out = try arena.dupe(ToolCall, calls);
+        out.?[i].name = name orelse tc.name;
+        out.?[i].arguments = args;
+    }
+    return out;
+}
+
+fn markJsonStrings(arena: std.mem.Allocator, tok: *const Tokenizer, args: []const u8, marks: Tokenizer.Marks) !?[]const u8 {
+    var scanner = std.json.Scanner.initCompleteInput(arena, args);
+    defer scanner.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    var copied: usize = 0;
+    while (true) {
+        const start = scanner.cursor;
+        const token = scanner.nextAllocMax(arena, .alloc_if_needed, args.len) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return try tok.markControlTokens(arena, args, marks),
+        };
+        const value = switch (token) {
+            .string, .allocated_string => |v| v,
+            .end_of_document => break,
+            else => continue,
+        };
+        const marked = (try tok.markControlTokens(arena, value, marks)) orelse continue;
+        const quote = std.mem.indexOfScalarPos(u8, args, start, '"') orelse unreachable;
+        try out.appendSlice(arena, args[copied..quote]);
+        try out.appendSlice(arena, try std.json.Stringify.valueAlloc(arena, marked, .{}));
+        copied = scanner.cursor;
+    }
+    if (copied == 0) return null;
+    try out.appendSlice(arena, args[copied..]);
+    return out.items;
+}
+
+/// DeepSeek-V4.1's `sort_tool_results_by_call_order`: in a run of user and tool turns, the tool results move into the
+/// order of the latest assistant's calls (an id it does not name sorts as its first call, stably); user turns keep
+/// their places. In place, before the render and the media walk, so images follow their results.
+pub fn orderToolResults(allocator: std.mem.Allocator, messages: []Message, chat_config: *const ChatConfig) !void {
+    if (!chat_config.dsv41_encoder) return;
+    var calls: []const ToolCall = &.{};
+    var i: usize = 0;
+    while (i < messages.len) {
+        const role = messages[i].role;
+        if (std.mem.eql(u8, role, "assistant")) {
+            if (messages[i].tool_calls) |tc| if (tc.len > 0) {
+                calls = tc;
+            };
+            i += 1;
+            continue;
+        }
+        if (!std.mem.eql(u8, role, "user") and !std.mem.eql(u8, role, "tool")) {
+            i += 1;
+            continue;
+        }
+        var end = i + 1;
+        while (end < messages.len) : (end += 1) {
+            if (std.mem.eql(u8, messages[end].role, "tool")) continue;
+            if (messages[i].task != null or !std.mem.eql(u8, messages[end].role, "user")) break;
+        }
+        try sortRun(allocator, messages[i..end], calls);
+        i = end;
+    }
+}
+
+fn sortRun(allocator: std.mem.Allocator, run: []Message, calls: []const ToolCall) !void {
+    if (calls.len < 2) return;
+    var count: usize = 0;
+    for (run) |m| {
+        if (std.mem.eql(u8, m.role, "tool")) count += 1;
+    }
+    if (count < 2) return;
+
+    var ranks: std.StringHashMapUnmanaged(usize) = .empty;
+    defer ranks.deinit(allocator);
+    for (calls, 0..) |tc, n| {
+        if (tc.id.len != 0) try ranks.put(allocator, tc.id, n);
+    }
+    const Result = struct {
+        rank: usize,
+        message: Message,
+
+        fn before(_: void, a: @This(), b: @This()) bool {
+            return a.rank < b.rank;
+        }
+    };
+    const results = try allocator.alloc(Result, count);
+    defer allocator.free(results);
+    var n: usize = 0;
+    for (run) |m| {
+        if (!std.mem.eql(u8, m.role, "tool")) continue;
+        results[n] = .{ .rank = ranks.get(m.tool_call_id orelse "") orelse 0, .message = m };
+        n += 1;
+    }
+    std.mem.sort(Result, results, {}, Result.before);
+    n = 0;
+    for (run) |*m| {
+        if (!std.mem.eql(u8, m.role, "tool")) continue;
+        m.* = results[n].message;
+        n += 1;
+    }
 }
 
 fn radioTestTokenizer(allocator: std.mem.Allocator) !Tokenizer {
@@ -295,7 +448,7 @@ test "chat_template accepts HF's list-of-named-templates shape" {
     // not be served at all.
     const a = std.testing.allocator;
 
-    {   // the shape that panicked: pick the entry named "default"
+    { // the shape that panicked: pick the entry named "default"
         const json =
             \\{"chat_template":[{"name":"tool_use","template":"TOOLS"},
             \\{"name":"default","template":"PLAIN"}]}
@@ -304,7 +457,7 @@ test "chat_template accepts HF's list-of-named-templates shape" {
         defer p.deinit();
         try std.testing.expectEqualStrings("PLAIN", chatTemplateFromValue(p.value.object.get("chat_template")).?);
     }
-    {   // no "default" named: fall back to the first usable entry
+    { // no "default" named: fall back to the first usable entry
         const json =
             \\{"chat_template":[{"name":"tool_use","template":"TOOLS"}]}
         ;
@@ -312,7 +465,7 @@ test "chat_template accepts HF's list-of-named-templates shape" {
         defer p.deinit();
         try std.testing.expectEqualStrings("TOOLS", chatTemplateFromValue(p.value.object.get("chat_template")).?);
     }
-    {   // the ordinary string shape is untouched
+    { // the ordinary string shape is untouched
         const json =
             \\{"chat_template":"BARE"}
         ;
@@ -320,7 +473,7 @@ test "chat_template accepts HF's list-of-named-templates shape" {
         defer p.deinit();
         try std.testing.expectEqualStrings("BARE", chatTemplateFromValue(p.value.object.get("chat_template")).?);
     }
-    {   // junk shapes return null so the caller uses its jinja/family fallback
+    { // junk shapes return null so the caller uses its jinja/family fallback
         const json =
             \\{"chat_template":[{"name":"x"},{"nope":1}]}
         ;
@@ -330,7 +483,7 @@ test "chat_template accepts HF's list-of-named-templates shape" {
     }
     try std.testing.expect(chatTemplateFromValue(null) == null);
 
-    {   // transformers >= 5 saves the template to chat_template.jinja and leaves
+    { // transformers >= 5 saves the template to chat_template.jinja and leaves
         // an `{% include %}` POINTER in tokenizer_config.json (mlx-community
         // Laguna-S-2.1-oQ4e-fast, issue #169). jinja.cpp has no `include`, so
         // taking the pointer literally fails the render and SILENTLY drops to
@@ -343,7 +496,7 @@ test "chat_template accepts HF's list-of-named-templates shape" {
         defer p.deinit();
         try std.testing.expect(chatTemplateFromValue(p.value.object.get("chat_template")) == null);
     }
-    {   // whitespace/dash variants are the same pointer
+    { // whitespace/dash variants are the same pointer
         const json =
             \\{"chat_template":"\n  {%- include \"chat_template.jinja\" -%}\n"}
         ;
@@ -351,7 +504,7 @@ test "chat_template accepts HF's list-of-named-templates shape" {
         defer p.deinit();
         try std.testing.expect(chatTemplateFromValue(p.value.object.get("chat_template")) == null);
     }
-    {   // a real template that merely CONTAINS the word include is untouched
+    { // a real template that merely CONTAINS the word include is untouched
         const json =
             \\{"chat_template":"{% if x %}include{% endif %}"}
         ;
@@ -402,8 +555,12 @@ test "RADIO video placeholders: literal HTML stays text in every role" {
     defer tok.deinit();
     const config = ChatConfig{
         .chat_template = "{% for m in messages %}{{ m.role + ':' }}{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{% if p.type == 'image' %}{{ '<image>' }}{% elif p.type == 'video' %}{{ '<video>' }}{% elif p.type == 'text' %}{{ p.text }}{% endif %}{% endfor %}{% endif %}{% endfor %}",
-        .bos_token = null, .eos_token = null, .add_bos_token = false,
-        .allocator = a, .renders_tool_turn = true, .video_placeholder = "<img>",
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = a,
+        .renders_tool_turn = true,
+        .video_placeholder = "<img>",
     };
     for ([_][]const u8{ "system", "user", "assistant", "tool" }) |role| {
         const messages = [_]Message{.{ .role = role, .content = "How do I autoplay a <video> element?" }};
@@ -422,7 +579,11 @@ test "RADIO video placeholders: only attached clips create video atoms" {
     defer tok.deinit();
     const config = ChatConfig{
         .chat_template = "{% for m in messages %}{% for p in m.content %}{% if p.type == 'image' %}{{ '<image>' }}{% elif p.type == 'video' %}{{ '<video>' }}{% elif p.type == 'text' %}{{ p.text }}{% endif %}{% endfor %}{% endfor %}",
-        .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a, .video_placeholder = "<img>",
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = a,
+        .video_placeholder = "<img>",
     };
     const clips = [_]VideoData{.{ .pixels = "", .grid_t = 128, .grid_h = 32, .grid_w = 32 }};
     const images = [_]ImageData{.{ .pixels = "", .width = 32, .height = 32 }};
@@ -443,7 +604,12 @@ test "formatChat: a media placeholder spelled in an assistant's answer or reason
     defer tok.deinit();
     const config = ChatConfig{
         .chat_template = "{% for m in messages %}{{ m.role + ':' }}{% if m.reasoning_content is defined %}{{ m.reasoning_content }}{% endif %}{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{% if p.type == 'image' %}{{ '<image>' }}{% elif p.type == 'text' %}{{ p.text }}{% endif %}{% endfor %}{% endif %}{% endfor %}",
-        .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a, .renders_tool_turn = true, .media_ids = .{ 1000, 0, 0 },
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = a,
+        .renders_tool_turn = true,
+        .media_ids = .{ 1000, 0, 0 },
     };
     const images = [_]ImageData{.{ .pixels = "", .width = 32, .height = 32 }};
     const messages = [_]Message{
@@ -457,6 +623,131 @@ test "formatChat: a media placeholder spelled in an assistant's answer or reason
     const text = try tok.decode(a, ids, false);
     defer a.free(text);
     try std.testing.expect(std.mem.indexOf(u8, text, "accent <image> for the strip") != null);
+}
+
+test "orderToolResults: a DeepSeek-V4.1 run's tool results take the preceding assistant's call order" {
+    // Bar: encoding.py's sort_tool_results_by_call_order, byte for byte, user text left in its slot.
+    const a = testing.allocator;
+    const calls = [_]ToolCall{
+        .{ .id = "a", .name = "w", .arguments = "{\"city\":\"Paris\"}" },
+        .{ .id = "b", .name = "w", .arguments = "{\"city\":\"Rome\"}" },
+    };
+    var messages = [_]Message{
+        .{ .role = "user", .content = "Weather?" },
+        .{ .role = "assistant", .content = "", .tool_calls = &calls },
+        .{ .role = "tool", .content = "Rome", .tool_call_id = "b" },
+        .{ .role = "user", .content = "Also" },
+        .{ .role = "tool", .content = "Paris", .tool_call_id = "a" },
+    };
+    const config = ChatConfig{
+        .chat_template = @embedFile("../../fixtures/dsv41_chat_template.jinja"),
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = a,
+        .dsv41_encoder = true,
+    };
+    var unchanged = messages;
+    try orderToolResults(testing.allocator, &unchanged, &.{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a });
+    try testing.expectEqualStrings("Rome", unchanged[2].content);
+
+    try orderToolResults(testing.allocator, &messages, &config);
+    const rendered = try renderChatTemplate(a, &messages, &config, null, null, false, null, false);
+    defer a.free(rendered);
+    try testing.expectEqualStrings("<｜begin▁of▁sentence｜><｜User｜>Weather?<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n" ++
+        "<｜DSML｜ invoke name=\"w\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n" ++
+        "<｜DSML｜ invoke name=\"w\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Rome</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n" ++
+        "</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Paris</tool_result>\n\nAlso\n\n<tool_result>Rome</tool_result><｜Assistant｜></think>", rendered);
+}
+
+test "orderToolResults: an unknown or missing call id sorts as the first call, stably; a lone result never moves" {
+    const a = testing.allocator;
+    const calls = [_]ToolCall{
+        .{ .id = "a", .name = "w", .arguments = "{}" }, .{ .id = "b", .name = "w", .arguments = "{}" }, .{ .id = "c", .name = "w", .arguments = "{}" },
+    };
+    const config = ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a, .dsv41_encoder = true };
+    var messages = [_]Message{
+        .{ .role = "assistant", .content = "", .tool_calls = &calls },
+        .{ .role = "tool", .content = "c", .tool_call_id = "c" },
+        .{ .role = "tool", .content = "x", .tool_call_id = "zz" },
+        .{ .role = "tool", .content = "b", .tool_call_id = "b" },
+        .{ .role = "tool", .content = "y" },
+        .{ .role = "tool", .content = "a", .tool_call_id = "a" },
+    };
+    try orderToolResults(testing.allocator, &messages, &config);
+    for ([_][]const u8{ "x", "y", "a", "b", "c" }, messages[1..]) |want, m| try testing.expectEqualStrings(want, m.content);
+}
+
+test "DeepSeek Flash 1214 orderToolResults: a repeated id takes its last call position" {
+    const calls = [_]ToolCall{
+        .{ .id = "a", .name = "w", .arguments = "{}" },
+        .{ .id = "b", .name = "w", .arguments = "{}" },
+        .{ .id = "a", .name = "w", .arguments = "{}" },
+    };
+    var messages = [_]Message{
+        .{ .role = "assistant", .content = "", .tool_calls = &calls },
+        .{ .role = "tool", .content = "a", .tool_call_id = "a" },
+        .{ .role = "tool", .content = "b", .tool_call_id = "b" },
+    };
+    const config = ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = testing.allocator, .dsv41_encoder = true };
+    try orderToolResults(testing.allocator, &messages, &config);
+    try testing.expectEqualStrings("b", messages[1].content);
+    try testing.expectEqualStrings("a", messages[2].content);
+}
+
+/// Byte-level test tokenizer with DeepSeek's think tag (template-written), DSML marker (template-written) and a
+/// grounding marker (flagged special).
+fn dsv41TestTokenizer(allocator: std.mem.Allocator) !Tokenizer {
+    var tok = try radioTestTokenizer(allocator);
+    errdefer tok.deinit();
+    for ([_][]const u8{ "<think>", "｜DSML｜", "<｜box｜>" }, 1100..) |name, id| {
+        const text = try allocator.dupe(u8, name);
+        try tok.special_tokens.put(text, @intCast(id));
+        try tok.id_to_token.put(@intCast(id), text);
+    }
+    const flagged = try allocator.alloc(tokenizer_mod.FlaggedSpecial, 1);
+    flagged[0] = .{ .id = 1102, .content = tok.id_to_token.get(1102).? };
+    tok.flagged_specials = flagged;
+    return tok;
+}
+
+test "formatChat: DeepSeek-V4.1's assistant turns keep only the grounding markers as control tokens" {
+    // Bar: encoding.py's tokenize_prompt; a think tag or DSML marker the assistant wrote, in its answer, reasoning
+    // or tool arguments (an escaped spelling included), is text.
+    const a = testing.allocator;
+    var tok = try dsv41TestTokenizer(a);
+    defer tok.deinit();
+    const calls = [_]ToolCall{
+        .{ .id = "a", .name = "run", .arguments = "{\"code\":\"x｜DSML｜y\"}" },
+        .{ .id = "b", .name = "run", .arguments = "{\"code\":\"x\\uff5cDSML\\uff5cy\"}" },
+    };
+    const messages = [_]Message{
+        .{ .role = "user", .content = "u" },
+        .{ .role = "assistant", .content = "c<think>d<｜box｜>", .reasoning_content = "r<think>", .tool_calls = &calls },
+    };
+    var config = ChatConfig{
+        .chat_template = "<think>{% for m in messages %}{{ m['role'] }}:{% if m['reasoning_content'] %}{{ m['reasoning_content'] }}{% endif %}{{ m['content'] }}{% if m['tool_calls'] %}{% for tc in m['tool_calls'] %}<｜DSML｜{{ tc['function']['arguments']['code'] }}{% endfor %}{% endif %}{% endfor %}",
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = a,
+        .renders_tool_turn = true,
+        .dsv41_encoder = true,
+    };
+    const ids = try formatChat(a, &tok, &messages, &config, null, null, true, null, false);
+    defer a.free(ids);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u32, ids, &.{1100}));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u32, ids, &.{1101}));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u32, ids, &.{1102}));
+    const text = try tok.decode(a, ids, false);
+    defer a.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "x｜DSML｜y<｜DSML｜x｜DSML｜y") != null);
+
+    // Any other model keeps the assistant's specials, as before.
+    config.dsv41_encoder = false;
+    const plain = try formatChat(a, &tok, &messages, &config, null, null, true, null, false);
+    defer a.free(plain);
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u32, plain, &.{1100}));
 }
 
 test "loadChatConfig: a pack whose HF tokenizer sits in tokenizer-compat/ reads its config and template there" {
@@ -566,4 +857,113 @@ test "dirModelType: reads model_type when config.json contains bare Infinity and
     const mt = dirModelType(io, allocator, pbuf[0..plen]) orelse return error.TestUnexpectedNull;
     defer allocator.free(mt);
     try testing.expectEqualStrings("nemotron_h", mt);
+}
+
+test "DeepSeek Flash 1214: unflagged added tokens outside the template are literal in history" {
+    const a = testing.allocator;
+    var tok = try dsv41TestTokenizer(a);
+    defer tok.deinit();
+    const config = ChatConfig{
+        .chat_template = "{% for m in messages %}{{ m['content'] }}{% endfor %}",
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = a,
+        .dsv41_encoder = true,
+    };
+    const messages = [_]Message{
+        .{ .role = "user", .content = "<think><｜box｜>" },
+        .{ .role = "assistant", .content = "<think><｜box｜>" },
+    };
+    const ids = try formatChat(a, &tok, &messages, &config, null, null, false, null, false);
+    defer a.free(ids);
+    try testing.expectEqual(@as(usize, 0), std.mem.count(u32, ids, &.{1100}));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u32, ids, &.{1102}));
+}
+
+test "V41 encoder: tool schemas and invocation names are plain text" {
+    const a = testing.allocator;
+    var tok = try dsv41TestTokenizer(a);
+    defer tok.deinit();
+    const config = ChatConfig{
+        .chat_template = "{{ tools[0]['function']['description'] }}:{{ messages[1]['tool_calls'][0]['function']['name'] }}",
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = a,
+        .renders_tool_turn = true,
+        .dsv41_encoder = true,
+    };
+    const calls = [_]ToolCall{.{ .id = "a", .name = "<think>", .arguments = "{}" }};
+    const messages = [_]Message{
+        .{ .role = "user", .content = "go" },
+        .{ .role = "assistant", .content = "", .tool_calls = &calls },
+    };
+    const tools =
+        \\[{"type":"function","function":{"name":"run","description":"\u003cthink>"}}]
+    ;
+    const ids = try formatChat(a, &tok, &messages, &config, tools, null, false, null, false);
+    defer a.free(ids);
+    const literal = "<think>:<think>";
+    var expected: [literal.len]u32 = undefined;
+    for (literal, 0..) |b, i| expected[i] = b;
+    try testing.expectEqualSlices(u32, &expected, ids);
+}
+
+test "V41 encoder: historical arguments tolerate a second JSON encoding or a raw string" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var tok = try dsv41TestTokenizer(a);
+    defer tok.deinit();
+    const calls = [_]ToolCall{
+        .{ .id = "a", .name = "run", .arguments =
+        \\"{\"q\":42}"
+        },
+        .{ .id = "b", .name = "run", .arguments = "plain" },
+    };
+    const marked = try markToolArguments(arena.allocator(), &tok, &calls, .{ .all_added = true });
+    const got = marked orelse &calls;
+    try testing.expectEqualStrings("{\"q\":42}", got[0].arguments);
+    try testing.expectEqualStrings("{\"arguments\":\"plain\"}", got[1].arguments);
+}
+
+test "V41 encoder: a user after a task starts a new result group" {
+    const a = testing.allocator;
+    const calls = [_]ToolCall{
+        .{ .id = "a", .name = "lookup", .arguments = "{}" },
+        .{ .id = "b", .name = "lookup", .arguments = "{}" },
+    };
+    var messages = [_]Message{
+        .{ .role = "assistant", .content = "", .tool_calls = &calls },
+        .{ .role = "user", .content = "task", .task = .query },
+        .{ .role = "tool", .content = "B", .tool_call_id = "b" },
+        .{ .role = "user", .content = "new" },
+        .{ .role = "tool", .content = "A", .tool_call_id = "a" },
+    };
+    try orderToolResults(a, &messages, &.{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a, .dsv41_encoder = true });
+    try testing.expectEqualStrings("B", messages[2].content);
+    try testing.expectEqualStrings("A", messages[4].content);
+}
+
+test "V41 encoder: forced tool instructions preserve literal control spellings" {
+    const a = testing.allocator;
+    var tok = try dsv41TestTokenizer(a);
+    defer tok.deinit();
+    const config = ChatConfig{
+        .chat_template = "{{ messages[0]['content'] }}",
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = a,
+        .dsv41_encoder = true,
+    };
+    const instruction = try @import("tools/tool_choice.zig").toolChoiceInstruction(a, .{ .name = "search::run<think>" });
+    defer a.free(instruction);
+    const ids = try formatChat(a, &tok, &.{.{ .role = "user", .content = "go" }}, &config, null, instruction, true, null, false);
+    defer a.free(ids);
+    const text = try tok.decode(a, ids, false);
+    defer a.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "search::run<think>") != null);
+    try testing.expectEqual(@as(usize, 0), std.mem.count(u32, ids, &.{1100}));
 }

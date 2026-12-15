@@ -13,9 +13,9 @@
 {%- set budget = budgets[effort] if effort is string else effort -%}
 {%- set DSML = '｜DSML｜' -%}
 {#- A late system turn counts as a user turn; tools anywhere keep every thought. -#}
-{%- set st = namespace(last_user=-1, prev='') -%}
+{%- set st = namespace(last_user=-1, prev='', prev_task='') -%}
 {%- for m in messages -%}
-{%- if m['role'] == 'user' or m['role'] == 'tool' or (m['role'] == 'system' and not loop.first) -%}
+{%- if m['role'] == 'user' or (m['role'] == 'system' and not loop.first) -%}
 {%- set st.last_user = loop.index0 -%}
 {%- endif -%}
 {%- endfor -%}
@@ -56,11 +56,13 @@ Otherwise, output directly after </think> with tool calls or final response.
 {%- if m['role'] == 'system' -%}
 {%- if not loop.first -%}<｜System｜>{{- m['content'] or '' -}}{%- endif -%}
 {%- elif m['role'] == 'user' -%}
-{%- if st.prev == 'user' -%}{{- '\n\n' -}}{%- else -%}<｜User｜>{%- endif -%}{{- m['content'] or '' -}}
+{%- if st.prev == 'user' and not st.prev_task -%}{{- '\n\n' -}}{%- else -%}<｜User｜>{%- endif -%}{{- m['content'] or '' -}}
 {%- elif m['role'] == 'tool' -%}
 {%- if st.prev == 'user' -%}{{- '\n\n' -}}{%- else -%}<｜User｜>{%- endif -%}<tool_result>{{- m['content'] or '' -}}</tool_result>
+{%- elif m['role'] == 'latest_reminder' -%}
+<｜latest_reminder｜>{{- m['content'] or '' -}}
 {%- elif m['role'] == 'assistant' -%}
-{%- if thinking and (not drop or idx > st.last_user) -%}{{- m['reasoning_content'] if m['reasoning_content'] is string else '' -}}</think>{%- endif -%}
+{%- if thinking and not st.prev_task and (not drop or idx > st.last_user) -%}{{- m['reasoning_content'] if m['reasoning_content'] is string else '' -}}</think>{%- endif -%}
 {{- m['content'] or '' -}}
 {%- if m['tool_calls'] -%}{{ '\n\n' }}<{{ DSML }} calls>
 {% for tc in m['tool_calls'] %}<{{ DSML }} invoke name="{{ tc['function']['name'] }}">
@@ -72,8 +74,16 @@ Otherwise, output directly after </think> with tool calls or final response.
 {%- endif -%}
 {#- The assistant turn opens after the last user-side message before it. -#}
 {%- set user_side = m['role'] in ['user', 'tool'] or (m['role'] == 'system' and not loop.first) -%}
-{%- set st.prev = 'user' if m['role'] in ['user', 'tool'] else m['role'] -%}
-{%- if user_side and ((loop.last and add_generation_prompt) or (not loop.last and messages[idx + 1]['role'] == 'assistant')) -%}
+{%- if not (st.prev == 'user' and (m['role'] == 'tool' or (m['role'] == 'user' and not st.prev_task))) -%}
+{%- set st.prev_task = m['task'] if m['task'] is defined and m['task'] is string else '' -%}
+{%- endif -%}
+{%- if (loop.last and add_generation_prompt) or (not loop.last and messages[idx + 1]['role'] in ['assistant', 'latest_reminder']) -%}
+{%- if st.prev_task -%}
+{%- if st.prev_task == 'action' -%}<｜Assistant｜>{%- if thinking -%}<think>{%- else -%}</think>{%- endif -%}{%- endif -%}
+<｜{{ st.prev_task }}｜>
+{%- elif user_side -%}
 <｜Assistant｜>{%- if thinking and (not drop or idx >= st.last_user) -%}<think>{%- else -%}</think>{%- endif -%}
 {%- endif -%}
+{%- endif -%}
+{%- set st.prev = 'user' if m['role'] in ['user', 'tool'] else m['role'] -%}
 {%- endfor -%}

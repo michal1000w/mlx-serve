@@ -2,8 +2,13 @@
 
 DeepSeek-V4.1-Flash (`model_type: deepseek_v41`, 1M context, MLX packs) with its vision tower, as a native,
 module-owned arch. Unpaired captures transfer to the engine's prefix cache, keyed on image rows. Packs:
-`ddalcu/DeepSeek-V4.1-Flash-1017-MLX-Serve-iQ-MLX-3.0bpw`, `mlx-community/DeepSeek-V4.1-Flash-1017-oQ2.5e-mtp`, and
+`ddalcu/DeepSeek-V4.1-Flash-1017-MLX-Serve-iQ-MLX-3.0bpw`, `mlx-community/DeepSeek-V4.1-Flash-1017-oQ2.5e-mtp`,
+`mlx-community/DeepSeek-V4.1-Flash-1214-oQ3e-mtp` (1214: the same arch, config and tokenizer; new weights), and
 OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin (its trunk and its `experts.bin` bank).
+
+On macOS, an empty regular `.mlx-serve-engram-resident` file in the pack directory opts a standalone resident
+load into keeping affine Engram tables in MLX-owned buffers. Keep the payload in the admission bill whenever enabled.
+Disk and resident lookups must return identical raw codes, scales and biases. See `docs/reference.md`.
 
 ## Files
 - `plugin.zig`: the table; `CacheHooks.aux` / live `state_bytes`; streamed/paired legacy `resume_prompt`;
@@ -112,7 +117,8 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
 - A row in a batch depends on its own state only, but two rows take the MoE's gather kernels where one row takes
   the one-expert kernels: batched logits match a solo step to kernel numerics, not bits. Past one row they match bit
   for bit on the fixture, so a slot's greedy group rounds never depend on who shares them.
-- The V4.1 template, like V4's, is byte-pinned (`tests/dsv41_template_ab.py`).
+- The V4.1 template, like V4's, is byte-pinned (`tests/dsv41_template_ab.py`); what the encoder does past the text
+  (result order, assistant control tokens) is `ChatConfig.dsv41_encoder` (`src/host/chat/AGENTS.md`).
 - A pack an outside quant plugin claims (`sdk/quant/outside.zig`, exllamav3's EXL3 trunk) loads its weights through it:
   `Lin.ext` and `Experts.ext` hold no MLX arrays, so a path that reads a linear's `w`/`s` checks `ext` first; the
   head counts through `hasHead`, not `head.w` (a head of `ext` alone was skipped as a tensor rank's).
@@ -187,7 +193,7 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
 
 ## Fixtures
 - `conformanceFixture`: `fixture.v41Files` (the `tests/dump_dsv41_fixtures.py` pipe layout, 8 layers, no Engram or
-  DSpark). Parse fixtures: `src/fixtures/model-configs/deepseek_v41-*.json` (configs of the two packs above).
+  DSpark). Parse fixtures: `src/fixtures/model-configs/deepseek_v41-*.json` (configs of the packs above).
 
 ## The row from the root architecture table
 

@@ -549,6 +549,29 @@ const corpus = [_]Expect{
         .tool_arg_value = "Paris",
     },
     .{
+        // DeepSeek-V4.1-Flash-1214 batches independent calls as several invokes in one block.
+        .family = "dsv41-dsml",
+        .name = "V4.1 parallel invokes of different tools after thinking keep their own arguments",
+        .raw = "Read both, then list.</think>\n\n<｜DSML｜ calls>\n" ++
+            "<｜DSML｜ invoke name=\"files::read_file\">\n" ++
+            "<｜DSML｜ parameter name=\"path\" string=\"true\">a.txt</｜DSML｜ parameter>\n" ++
+            "</｜DSML｜ invoke>\n" ++
+            "<｜DSML｜ invoke name=\"list_dir\">\n" ++
+            "<｜DSML｜ parameter name=\"depth\" string=\"false\">2</｜DSML｜ parameter>\n" ++
+            "</｜DSML｜ invoke>\n" ++
+            "<｜DSML｜ invoke name=\"files::read_file\">\n" ++
+            "<｜DSML｜ parameter name=\"path\" string=\"true\">b.txt</｜DSML｜ parameter>\n" ++
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+        .thinking = true,
+        .opened_by_template = true,
+        .reasoning_contains = "Read both",
+        .tool_name = "files::read_file",
+        .tool_arg_key = "path",
+        .tool_arg_value = "a.txt",
+        .tool_count = 3,
+        .last_tool_arg_value = "b.txt",
+    },
+    .{
         .family = "dsv4-dsml",
         .name = "server-cut DSML value ships completed pairs, never the fragment",
         .raw = "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"write_file\">\n" ++

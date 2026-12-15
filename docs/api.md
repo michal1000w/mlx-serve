@@ -20,6 +20,14 @@ Supports `messages`, `max_tokens`, `temperature`, `top_p`, `top_k`, `stream`, `s
 
 `"suppress_cjk": true` keeps every token that writes CJK (Han, kana, Hangul, CJK punctuation, fullwidth forms) out of sampling, drafts included, on `/v1/messages`, `/v1/responses` and `/v1/completions` too. A non-boolean is a 400, `null` leaves it off, and a model whose engine samples elsewhere (GGUF, Neural Engine) refuses it by name.
 
+### DeepSeek V4.1 Flash
+
+Thinking defaults to high. Use `none` to disable it, or select `low`, `medium`, `high`, `max` or an integer from 1 to 100. The field is `reasoning_effort` in Chat Completions, `output_config.effort` in Messages and `reasoning.effort` in Responses. Effort controls the prompt. Limit thinking tokens with `reasoning_budget_tokens` in Chat Completions and Responses, or `thinking.budget_tokens` in Messages.
+
+Chat Completions accepts the `latest_reminder` role for a reminder after the assistant header. A user message can specify a quick instruction with `task` set to `action`, `query`, `authority`, `domain` or `read_url`. An assistant message can use `title` for a conversation title.
+
+A function tool or call can include a `namespace` string or an object with `name` and optional `description`. The namespace can sit beside or inside `function`. A qualified name such as `search::lookup` must agree with any explicit namespace. Returned calls carry `namespace` and the bare `function.name`. Return one result per call ID, in any order.
+
 ### Directional ablation
 
 With `--ablation-profiles <dir>` and `--ablation-key-file <path>`, `/v1/chat/completions` and `/v1/completions` take

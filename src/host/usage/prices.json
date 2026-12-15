@@ -34,7 +34,7 @@
       "apiModel": "deepseek-flash",
       "source": "https://api-docs.deepseek.com/quick_start/pricing",
       "basis": "official",
-      "note": "Standard (peak) list rate. DeepSeek charges half outside its weekday peak hours (01:00-04:00 and 06:00-10:00 UTC).",
+      "note": "deepseek-flash now serves DeepSeek-V4.1-Flash-1214; its rates did not change with that release. Standard (peak) list rate, charged 01:00-04:00 and 06:00-10:00 UTC, Monday to Friday; DeepSeek charges half at every other hour and on Chinese public holidays.",
       "tiers": [{ "promptTokensUpTo": null, "input": 0.30, "cachedInput": 0.006, "output": 1.20 }]
     },
     {

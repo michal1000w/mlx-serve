@@ -402,5 +402,258 @@
   "thinking_mode": "thinking",
   "reasoning_effort": "high",
   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Get weather\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Weather in Paris and Rome?<｜Assistant｜><think></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Rome</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Paris: sunny, 22C</tool_result>\n\n<tool_result>Rome: cloudy, 19C</tool_result><｜Assistant｜><think>"
+ },
+ {
+  "label": "reminder/thinking",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Paris?"
+   },
+   {
+    "role": "latest_reminder",
+    "content": "Today is Monday."
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "thinking",
+  "reasoning_effort": "high",
+  "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Weather in Paris?<｜Assistant｜><think><｜latest_reminder｜>Today is Monday."
+ },
+ {
+  "label": "tool results retain current thought",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are helpful."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Paris?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "Need the tool.",
+    "tool_calls": [
+     {
+      "id": "tc_0",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "Paris",
+        "days": 3
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": "Sunny, 22C",
+    "tool_call_id": "tc_0"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "thinking",
+  "reasoning_effort": "high",
+  "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are helpful.<｜User｜>Weather in Paris?<｜Assistant｜><think>Need the tool.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Sunny, 22C</tool_result><｜Assistant｜><think>"
+ },
+ {
+  "label": "task action/chat",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Paris?",
+    "task": "action"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "reasoning_effort": "high",
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>Weather in Paris?<｜Assistant｜></think><｜action｜>"
+ },
+ {
+  "label": "task action/thinking",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Paris?",
+    "task": "action"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "thinking",
+  "reasoning_effort": "high",
+  "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Weather in Paris?<｜Assistant｜><think><｜action｜>"
+ },
+ {
+  "label": "task query/chat",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Paris?",
+    "task": "query"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "reasoning_effort": "high",
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>Weather in Paris?<｜query｜>"
+ },
+ {
+  "label": "task query/thinking",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Paris?",
+    "task": "query"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "thinking",
+  "reasoning_effort": "high",
+  "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Weather in Paris?<｜query｜>"
+ },
+ {
+  "label": "task authority/chat",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Paris?",
+    "task": "authority"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "reasoning_effort": "high",
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>Weather in Paris?<｜authority｜>"
+ },
+ {
+  "label": "task authority/thinking",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Paris?",
+    "task": "authority"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "thinking",
+  "reasoning_effort": "high",
+  "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Weather in Paris?<｜authority｜>"
+ },
+ {
+  "label": "task domain/chat",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Paris?",
+    "task": "domain"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "reasoning_effort": "high",
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>Weather in Paris?<｜domain｜>"
+ },
+ {
+  "label": "task domain/thinking",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Paris?",
+    "task": "domain"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "thinking",
+  "reasoning_effort": "high",
+  "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Weather in Paris?<｜domain｜>"
+ },
+ {
+  "label": "task read_url/chat",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Paris?",
+    "task": "read_url"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "chat",
+  "reasoning_effort": "high",
+  "expected": "<｜begin▁of▁sentence｜><｜User｜>Weather in Paris?<｜read_url｜>"
+ },
+ {
+  "label": "task read_url/thinking",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Paris?",
+    "task": "read_url"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "thinking",
+  "reasoning_effort": "high",
+  "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Weather in Paris?<｜read_url｜>"
+ },
+ {
+  "label": "task title/thinking",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Paris?"
+   },
+   {
+    "role": "assistant",
+    "content": "Sunny.",
+    "task": "title"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "thinking",
+  "reasoning_effort": "high",
+  "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Weather in Paris?<｜Assistant｜><think></think>Sunny.<｜end▁of▁sentence｜><｜title｜>"
+ },
+ {
+  "label": "task result omits reasoning",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Paris?",
+    "task": "action"
+   },
+   {
+    "role": "assistant",
+    "content": "Answer",
+    "reasoning_content": "Unused."
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "thinking",
+  "reasoning_effort": "high",
+  "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Weather in Paris?<｜Assistant｜><think><｜action｜>Answer<｜end▁of▁sentence｜>"
+ },
+ {
+  "label": "task followed by another user message",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Paris?",
+    "task": "query"
+   },
+   {
+    "role": "user",
+    "content": "And Rome?",
+    "task": "domain"
+   }
+  ],
+  "tools": null,
+  "thinking_mode": "thinking",
+  "reasoning_effort": "high",
+  "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Weather in Paris?<｜User｜>And Rome?<｜domain｜>"
  }
 ]

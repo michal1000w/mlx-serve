@@ -606,6 +606,11 @@ pub fn handleAnthropicMessages(
     // resolveThinking rule. An explicit `budget_tokens` outranks the
     // budget derived from the word; the word itself rides through to templates
     // that read it (qwen3.8's preamble, dsv4's).
+    var numeric_effort: [3]u8 = undefined;
+    if (chat_config.dsv41_encoder) @import("dsv41_effort.zig").normalize(root, .messages, &numeric_effort) catch {
+        try sendAnthropicError(allocator, stream, "invalid_request_error", "DeepSeek V4.1 reasoning effort must be an integer from 1 to 100", 400);
+        return;
+    };
     const output_cfg = parseAnthropicOutputConfig(root);
     if (output_cfg.schema_invalid) {
         try sendAnthropicError(allocator, stream, "invalid_request_error", "output_config.format.schema must be a JSON object when format.type is json_schema", 400);
@@ -702,6 +707,7 @@ pub fn handleAnthropicMessages(
         }
         try dropMedia(allocator, messages.items, &content_allocs);
     }
+    try chat_mod.orderToolResults(allocator, messages.items, chat_config);
     var tokenize_sw = Stopwatch.init(stream.io);
     // The `thinking` budget object carries no effort string, but
     // `output_config.effort` does — templates that read the word (dsv4,

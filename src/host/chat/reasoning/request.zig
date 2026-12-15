@@ -32,23 +32,44 @@ pub fn messageReasoningFromObj(obj: std.json.ObjectMap) ?[]const u8 {
     return null;
 }
 
-/// True when the rendered generation prompt ends inside a template-opened
-/// think block (Qwen 3.5/3.6 render `…assistant\n<think>\n` when thinking is
-/// on). Decodes the last few prompt tokens — cheap, engine-agnostic, and
-/// independent of the tokenize cache. Drives the unclosed-think split policy
-/// in `chat.splitThinkBlock` so a length-truncated thought never leaks into
-/// visible content.
+/// True when generation starts inside a template-opened thought. This also
+/// seeds the split policy for replies that end before their closing marker.
 pub fn promptOpensThink(
     allocator: std.mem.Allocator,
     lm: *LoadedModel,
     tok: *const Tokenizer,
     prompt_ids: []const u32,
 ) bool {
+    if (lm.chat_config) |cc| if (cc.dsv41_encoder) return dsv41PromptOpensThink(tok, prompt_ids);
     if (prompt_ids.len == 0) return false;
     const n = @min(prompt_ids.len, 8);
     const tail = decodeTokens(allocator, lm, tok, prompt_ids[prompt_ids.len - n ..], false) catch return false;
     defer allocator.free(tail);
     return chat_mod.promptTailOpensThink(tail);
+}
+
+// A latest reminder can follow the Assistant's think opener, with any
+// amount of literal text. Only added IDs count as structure in this format.
+fn dsv41PromptOpensThink(tok: *const Tokenizer, prompt_ids: []const u32) bool {
+    const opener = tok.specialTokenId(chat_mod.BARE_THINK_OPENER) orelse return false;
+    const assistant = tok.specialTokenId("<｜Assistant｜>") orelse return false;
+    const reminder = tok.specialTokenId("<｜latest_reminder｜>");
+    var saw_reminder = false;
+    var i = prompt_ids.len;
+    while (i > 0) {
+        i -= 1;
+        const id = prompt_ids[i];
+        if (id == opener) {
+            return (saw_reminder or i == prompt_ids.len - 1) and i > 0 and prompt_ids[i - 1] == assistant;
+        }
+        if (id == reminder) {
+            saw_reminder = true;
+            continue;
+        }
+        const text = tok.id_to_token.get(id) orelse continue;
+        if (id == tok.specialTokenId(text)) return false;
+    }
+    return false;
 }
 
 fn promptOpensCtrlThink(
@@ -57,6 +78,7 @@ fn promptOpensCtrlThink(
     tok: *const Tokenizer,
     prompt_ids: []const u32,
 ) bool {
+    if (lm.chat_config) |cc| if (cc.dsv41_encoder) return false;
     if (prompt_ids.len == 0) return false;
     const n = @min(prompt_ids.len, 8);
     const tail = decodeTokens(allocator, lm, tok, prompt_ids[prompt_ids.len - n ..], false) catch return false;
@@ -260,7 +282,11 @@ pub fn resolveReasoningProtocol(
         proto.configureChannels();
         if (!proto.startFromPrompt(tail)) return false;
     } else {
-        switch (chat_mod.promptThinkTailClass(trimmed)) {
+        const tail_class: @import("think_tags.zig").ThinkTailClass = if (chat_config.dsv41_encoder)
+            if (dsv41PromptOpensThink(tok, prompt_ids)) .bare else .none
+        else
+            chat_mod.promptThinkTailClass(trimmed);
+        switch (tail_class) {
             .bare => {
                 proto.kind = .bare_think;
                 if (!proto.setCloser(chat_mod.BARE_THINK_CLOSER)) return false;
@@ -780,4 +806,61 @@ test "an absent reasoning budget arms an unreachable bound, a set one keeps its 
     try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), thinkBoundBudget(-1));
     try std.testing.expectEqual(@as(u32, 0), thinkBoundBudget(0));
     try std.testing.expectEqual(@as(u32, 2048), thinkBoundBudget(2048));
+}
+
+test "DeepSeek V4.1 latest reminder continues only a real open thought" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tok = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+    defer tok.deinit();
+    for (tok.byte_to_unicode, 0..) |cp, byte| {
+        var buf: [4]u8 = undefined;
+        const n = try std.unicode.utf8Encode(cp, &buf);
+        const text = try a.dupe(u8, buf[0..n]);
+        try tok.vocab.put(text, @intCast(byte));
+        try tok.id_to_token.put(@intCast(byte), text);
+        try tok.unicode_to_byte.put(cp, @intCast(byte));
+    }
+    const assistant = 300;
+    const open = 301;
+    const close = 302;
+    const reminder = 303;
+    const action = 304;
+    const user = 305;
+    for ([_][]const u8{ "<｜Assistant｜>", "<think>", "</think>", "<｜latest_reminder｜>", "<｜action｜>", "<｜User｜>" }, assistant..) |name, id| {
+        const text = try a.dupe(u8, name);
+        try tok.special_tokens.put(text, @intCast(id));
+        try tok.id_to_token.put(@intCast(id), text);
+    }
+    var cc = chat_mod.ChatConfig{
+        .chat_template = "",
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = a,
+        .dsv41_encoder = true,
+    };
+    var lm: LoadedModel = undefined;
+    lm.engine = null;
+    lm.chat_config = &cc;
+    const short = [_]u32{ assistant, open, reminder, 'x' };
+    var long: [103]u32 = undefined;
+    long[0..3].* = .{ assistant, open, reminder };
+    @memset(long[3..], 'x');
+    for ([_][]const u32{ &short, &long }) |ids| {
+        const opened = promptOpensThink(a, &lm, &tok, ids);
+        const split = chat_mod.splitThinkBlock("reason</think>answer", true, opened);
+        try t.expect(opened);
+        try t.expectEqualStrings("reason", split.reasoning_content.?);
+        try t.expectEqualStrings("answer", split.content);
+    }
+    const negative = [_][]const u32{
+        &.{ assistant, close, reminder, 'x' },
+        &.{ assistant, open, action, reminder, 'x' },
+        &.{ assistant, open, action },
+        &.{ assistant, open, reminder, user, 'x' },
+        &.{ user, '<', 't', 'h', 'i', 'n', 'k', '>' },
+    };
+    for (negative) |ids| try t.expect(!promptOpensThink(a, &lm, &tok, ids));
+    try t.expect(promptOpensThink(a, &lm, &tok, &.{ assistant, open }));
 }

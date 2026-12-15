@@ -136,6 +136,8 @@ pub fn foldSystemMessages(allocator: std.mem.Allocator, messages: *std.ArrayList
     return text;
 }
 
+pub const Dsv41Task = enum { action, query, authority, domain, title, read_url };
+
 pub const Message = struct {
     role: []const u8,
     content: []const u8,
@@ -150,6 +152,7 @@ pub const Message = struct {
     /// turns (laguna) read it; templates that strip history reasoning
     /// (Qwen, Gemma) never reference the field and render unchanged.
     reasoning_content: ?[]const u8 = null,
+    task: ?Dsv41Task = null,
 };
 
 /// Chat template configuration loaded from tokenizer_config.json.
@@ -172,6 +175,9 @@ pub const ChatConfig = struct {
     image_placeholder: ?[]const u8 = null,
     /// `ModelConfig.mediaPlaceholderIds`: only an attached item renders one, so in any turn's text they are text.
     media_ids: [3]u32 = @splat(0),
+    /// DeepSeek-V4.1's encoder (`encoding.py`) rules a template cannot carry: a run's tool results in the order of the
+    /// calls before them (`orderToolResults`), and an assistant turn keeping only the grounding markers as control tokens.
+    dsv41_encoder: bool = false,
 
     pub fn deinit(self: *ChatConfig) void {
         self.allocator.free(self.chat_template);

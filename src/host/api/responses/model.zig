@@ -594,6 +594,19 @@ pub fn parseInput(
     image_decoder: ?ImageUrlDecoder,
     vp: chat_mod.VisionPreproc,
 ) !ParsedInput {
+    return parseInputWithCallGrouping(allocator, input_val, instructions, previous_messages, namespace_aliases, image_decoder, vp, false);
+}
+
+pub fn parseInputWithCallGrouping(
+    allocator: std.mem.Allocator,
+    input_val: std.json.Value,
+    instructions: ?[]const u8,
+    previous_messages: ?[]const chat_mod.Message,
+    namespace_aliases: ?*const NamespaceAliases,
+    image_decoder: ?ImageUrlDecoder,
+    vp: chat_mod.VisionPreproc,
+    group_parallel_calls: bool,
+) !ParsedInput {
     var pi: ParsedInput = .{
         .messages = std.ArrayList(chat_mod.Message).empty,
         .owned_strings = std.ArrayList([]const u8).empty,
@@ -627,7 +640,9 @@ pub fn parseInput(
         },
         .array => |arr| {
             var reasoning_turn: ?usize = null;
-            for (arr.items) |item| {
+            var i: usize = 0;
+            while (i < arr.items.len) : (i += 1) {
+                const item = arr.items[i];
                 if (item != .object) {
                     reasoning_turn = null;
                     continue;
@@ -650,7 +665,13 @@ pub fn parseInput(
                     try appendMessageItem(allocator, &pi, obj, image_decoder, vp);
                     try joinReasoningTurn(allocator, &pi, &reasoning_turn, before);
                 } else if (std.mem.eql(u8, t, "function_call")) {
-                    try appendFunctionCallInputItem(allocator, &pi, obj, namespace_aliases);
+                    // Responses flattens an assistant's parallel calls into separate items.
+                    var end = i + 1;
+                    if (group_parallel_calls) {
+                        while (end < arr.items.len and isFunctionCallInputItem(arr.items[end])) : (end += 1) {}
+                    }
+                    try appendFunctionCallInputItems(allocator, &pi, arr.items[i..end], namespace_aliases);
+                    i = end - 1;
                     try joinReasoningTurn(allocator, &pi, &reasoning_turn, before);
                 } else if (std.mem.eql(u8, t, "function_call_output")) {
                     try appendFunctionCallOutputItem(allocator, &pi, obj, image_decoder, vp);
@@ -870,12 +891,17 @@ fn appendMessageItem(
     });
 }
 
-fn appendFunctionCallInputItem(
+fn isFunctionCallInputItem(item: std.json.Value) bool {
+    if (item != .object) return false;
+    const kind = item.object.get("type") orelse return false;
+    return kind == .string and std.mem.eql(u8, kind.string, "function_call");
+}
+
+fn parseFunctionCallInputItem(
     allocator: std.mem.Allocator,
-    pi: *ParsedInput,
     obj: std.json.ObjectMap,
     namespace_aliases: ?*const NamespaceAliases,
-) !void {
+) chat_mod.ToolCall {
     const call_id = if (obj.get("call_id")) |v| (if (v == .string) v.string else "") else "";
     var name: []const u8 = if (obj.get("name")) |v| (if (v == .string) v.string else "") else "";
     const args = if (obj.get("arguments")) |v| (if (v == .string) v.string else "{}") else "{}";
@@ -889,10 +915,21 @@ fn appendFunctionCallInputItem(
         };
     }
 
-    const tcs = try allocator.alloc(chat_mod.ToolCall, 1);
-    errdefer allocator.free(tcs);
-    tcs[0] = .{ .id = call_id, .name = name, .arguments = args };
-    try pi.owned_tool_calls.append(allocator, tcs);
+    return .{ .id = call_id, .name = name, .arguments = args };
+}
+
+fn appendFunctionCallInputItems(
+    allocator: std.mem.Allocator,
+    pi: *ParsedInput,
+    items: []const std.json.Value,
+    namespace_aliases: ?*const NamespaceAliases,
+) !void {
+    const tcs = try allocator.alloc(chat_mod.ToolCall, items.len);
+    for (tcs, items) |*call, item| call.* = parseFunctionCallInputItem(allocator, item.object, namespace_aliases);
+    {
+        errdefer allocator.free(tcs);
+        try pi.owned_tool_calls.append(allocator, tcs);
+    }
     try pi.messages.append(allocator, .{
         .role = "assistant",
         .content = "",
@@ -2138,4 +2175,61 @@ test "makeId: 144-bit CSPRNG body as base64url, no clock or counter" {
         run = if (c >= '0' and c <= '9') run + 1 else 0;
         try testing.expect(run < 13);
     }
+}
+
+test "V4.1 stateless parallel history groups calls and orders results" {
+    const a = testing.allocator;
+    const cases = [_][]const u8{
+        "",
+        "{\"type\":\"reasoning\",\"encrypted_content\":\"opaque\",\"summary\":[]},",
+        "{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"inspect\"}]},",
+    };
+    for (cases, 0..) |reasoning, i| {
+        const input = try std.mem.concat(a, u8, &.{
+            "[{\"role\":\"user\",\"content\":\"compare\"},",
+            reasoning,
+            \\{"type":"function_call","call_id":"c1","name":"lookup","arguments":"{}"},
+            \\{"type":"function_call","call_id":"c2","name":"lookup","arguments":"{}"},
+            \\{"type":"function_call_output","call_id":"c2","output":"second"},
+            \\{"type":"function_call_output","call_id":"c1","output":"first"},
+            \\{"type":"function_call","call_id":"c3","name":"lookup","arguments":"{}"},
+            \\{"type":"function_call_output","call_id":"c3","output":"third"}]
+            ,
+        });
+        defer a.free(input);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, input, .{});
+        defer parsed.deinit();
+        var pi = try parseInputWithCallGrouping(a, parsed.value, null, null, null, null, .{}, true);
+        defer pi.deinit();
+        try testing.expectEqual(@as(usize, 6), pi.messages.items.len);
+        const assistant = pi.messages.items[1];
+        const expected_reasoning: ?[]const u8 = if (i == 2) "inspect" else null;
+        try testing.expectEqualDeep(expected_reasoning, assistant.reasoning_content);
+        const calls = assistant.tool_calls.?;
+        try testing.expectEqual(@as(usize, 2), calls.len);
+        try testing.expectEqualStrings("c1", calls[0].id);
+        try testing.expectEqualStrings("c2", calls[1].id);
+        try testing.expectEqualStrings("c2", pi.messages.items[2].tool_call_id.?);
+        try chat_mod.orderToolResults(a, pi.messages.items, &.{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a, .dsv41_encoder = true });
+        try testing.expectEqualStrings("c1", pi.messages.items[2].tool_call_id.?);
+        try testing.expectEqualStrings("c2", pi.messages.items[3].tool_call_id.?);
+        try testing.expectEqualStrings("first", pi.messages.items[2].content);
+        try testing.expectEqualStrings("second", pi.messages.items[3].content);
+        try testing.expectEqualStrings("c3", pi.messages.items[4].tool_calls.?[0].id);
+        try testing.expectEqualStrings("c3", pi.messages.items[5].tool_call_id.?);
+    }
+}
+
+test "V4.1 stateless parallel history leaves other parsers with individual calls" {
+    const a = testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a,
+        \\[{"type":"function_call","call_id":"c1","name":"lookup","arguments":"{}"},
+        \\ {"type":"function_call","call_id":"c2","name":"lookup","arguments":"{}"}]
+    , .{});
+    defer parsed.deinit();
+    var pi = try parseInput(a, parsed.value, null, null, null, null, .{});
+    defer pi.deinit();
+    try testing.expectEqual(@as(usize, 2), pi.messages.items.len);
+    try testing.expectEqualStrings("c1", pi.messages.items[0].tool_calls.?[0].id);
+    try testing.expectEqualStrings("c2", pi.messages.items[1].tool_calls.?[0].id);
 }

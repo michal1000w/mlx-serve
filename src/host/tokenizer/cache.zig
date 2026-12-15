@@ -79,6 +79,8 @@ pub const TokenizeCache = struct {
             h.update("\x1e");
             if (m.reasoning_content) |rc| h.update(rc);
             h.update("\x1e");
+            if (m.task) |task| h.update(@tagName(task));
+            h.update("\x1e");
             if (m.tool_calls) |tcs| {
                 for (tcs) |tc| {
                     h.update(tc.name);
@@ -198,6 +200,16 @@ test "TokenizeCache key distinguishes assistant reasoning_content" {
     const k1 = TokenizeCache.keyFor(&m1, null, null, true, null, false, null).?;
     const k2 = TokenizeCache.keyFor(&m2, null, null, true, null, false, null).?;
     try std.testing.expect(k1 != k2);
+}
+
+test "TokenizeCache key distinguishes DeepSeek quick tasks" {
+    var messages = [_]chat_mod.Message{.{ .role = "user", .content = "Weather in Rome?" }};
+    const plain = TokenizeCache.keyFor(&messages, null, null, true, null, false, null).?;
+    messages[0].task = .query;
+    const query = TokenizeCache.keyFor(&messages, null, null, true, null, false, null).?;
+    messages[0].task = .domain;
+    const domain = TokenizeCache.keyFor(&messages, null, null, true, null, false, null).?;
+    try std.testing.expect(plain != query and plain != domain and query != domain);
 }
 
 test "TokenizeCache key distinguishes reasoning_effort" {

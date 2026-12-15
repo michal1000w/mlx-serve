@@ -400,7 +400,8 @@ pub fn parseOsReserveGib(raw: []const u8) error{InvalidOsReserve}!u64 {
     return @as(u64, n) << 30;
 }
 
-fn hostAvailableMemBytes() u64 {
+/// Physical host RAM available without paging anonymous allocations. Zero when the query fails.
+pub fn hostAvailableMemBytes() u64 {
     if (comptime builtin.os.tag == .windows) return windowsMemStatus().ullAvailPhys;
     if (comptime !builtin.os.tag.isDarwin()) return linuxMemInfoKib("MemAvailable:") * 1024;
     return darwinFree(darwinVm() orelse return 0);
