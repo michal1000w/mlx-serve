@@ -26,6 +26,39 @@
    | 128 agents — steady (agg), tok/s | *(73.8 agg)* | *(90.8 agg)* | 733.4 *(490.8 agg)* | 527.6 *(353.3 agg)* | — |
    | Peak RSS (32k) | 166.3 GB | 84.3 GB | 31.8 GB | 67.7 GB | 343.2 GB |
 
+### DeepSeek V4.1 Flash 1214 and Amazon Ergo on M3 Ultra
+
+Mac Studio M3 Ultra, 512 GiB unified memory, ReleaseFast with full warm-up. Rates are tokens per second. The earlier DeepSeek fleet and 32k tables use **1017**.
+
+| Model | Single-agent task | Prompt tokens | Reasoning | Cold prefill | Plain decode | DSpark decode |
+|---|---|---:|---|---:|---:|---:|
+| DeepSeek 1214 | Original incident report | 65,656–65,657 | High | 1,034.8 | — | 53.2 |
+| DeepSeek 1214 | New SQL query | 65,643 | High | 1,035.4 | — | 65.9 |
+| DeepSeek 1214 | TypeScript edit | 66,084 | High | 1,036.4 | — | 91.5 |
+| Amazon Ergo 1.1T | Original paragraph | 79 | Off | 34.7 | 11.6 | 10.3 |
+| Amazon Ergo 1.1T | Arithmetic | 88 | Off | 35.0 | 11.4 | 18.7 |
+| Amazon Ergo 1.1T | Python leap-year function | 81 | Off | 33.1 | 11.3 | 26.9 |
+| Amazon Ergo 1.1T | Streamed tool call | 117 | On | 35.4 | 11.4 | 21.9 |
+
+**DeepSeek** used `mlx-community/DeepSeek-V4.1-Flash-1214-oQ3e-mtp` with resident Engram weights. Each row gives the median of three uncached requests. All nine answers passed the task checks. Decode includes reasoning tokens.
+
+**Ergo** used [Ciru CVQ with Amazon DSpark](docs/reference.md#amazon-ergo) at a 16,384-token context limit with nine-row verification. Each row is one greedy pair with matching outputs, 41–74 generated tokens. Drafted requests ran first and plain requests reused the prompt. Decode excludes prefill. The short prose sample accepted too few drafts to beat plain decoding. Dashes indicate rates omitted from this table.
+
+#### Concurrent requests on the same M3 Ultra
+
+| Model | Agents | Prompt per agent | Cache | Output tokens | Wall time | Aggregate output tok/s |
+|---|---:|---|---|---:|---:|---:|
+| DeepSeek 1214 | 2 | 65k–66k | Cold | 1,684 | 182.90 s | 9.2 |
+| DeepSeek 1214 | 4 | 65k–66k | Warm | 1,955 | 20.32 s | 96.2 |
+| DeepSeek 1214 | 8 | 65k–66k | Cold | 4,301 | 769.45 s | 5.6 |
+| Amazon Ergo 1.1T | 3 | 66–67 | Warm | 32 | 3.49 s plain / 3.12 s DSpark enabled | 9.2 plain / 10.3 DSpark enabled |
+
+Aggregate output rate divides total generated tokens by elapsed time from request launch through the last response, including prompt processing. Each row represents one group. Cache state and output lengths differ across groups.
+
+DeepSeek ran independent SQL and edit tasks with high reasoning and DSpark. All 14 answers passed. Cold groups processed 807 and 691 prompt tokens/s until every agent had produced its first token, respectively. Their output streams did not overlap. Peak overlap was four warm streams. Aggregate throughput from first output to final response was **96.4 tokens/s**. Preparing those four prompts took 258.1 s separately.
+
+Ergo repeated three distinct text markers with reasoning off. Both runs reused all but the last token of each prompt. All replies matched, and one of three requests attempted drafting in the DSpark run.
+
 > No support for M5 Neural Accelerators for now as I don't have an M5 machine nor budget for one
 
 ![MLX-Serve, a local LLM and media server for Apple Silicon](website/assets/mlx-serve-header.jpg)
