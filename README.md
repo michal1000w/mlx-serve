@@ -42,7 +42,21 @@ Mac Studio M3 Ultra, 512 GiB unified memory, ReleaseFast with full warm-up. Rate
 
 **DeepSeek** used `mlx-community/DeepSeek-V4.1-Flash-1214-oQ3e-mtp` with resident Engram weights. Each row gives the median of three uncached requests. All nine answers passed the task checks. Decode includes reasoning tokens.
 
-**Ergo** used [Ciru CVQ with Amazon DSpark](docs/reference.md#amazon-ergo) at a 16,384-token context limit with nine-row verification. Each row is one greedy pair with matching outputs, 41–74 generated tokens. Drafted requests ran first and plain requests reused the prompt. Decode excludes prefill. The short prose sample accepted too few drafts to beat plain decoding. Dashes indicate rates omitted from this table.
+**Ergo** results in the single-agent and concurrent tables used the direct kernel from `31b7792e`. Both used [Ciru CVQ with Amazon DSpark](docs/reference.md#amazon-ergo) at a 16,384-token context limit with nine-row verification. Each single-agent row is one greedy pair with matching outputs, 41–74 generated tokens. Drafted requests ran first and plain requests reused the prompt. Decode excludes prefill. The short prose sample accepted too few drafts to beat plain decoding. Dashes indicate rates omitted from this table.
+
+#### Amazon Ergo 1.1T with paired expert projections on M3 Ultra
+
+When two rows select the same expert, the grouped kernel decodes its CVQ weights once for both up projections. This applies to 256-expert layers during 32-row prefill and nine-row verification.
+
+| Task | Prompt tokens | Direct prefill | Grouped prefill | Direct DSpark decode | Grouped DSpark decode |
+|---|---:|---:|---:|---:|---:|
+| Original paragraph | 62–63 | 34.13 | 36.15 | 10.62 | 10.88 |
+| Arithmetic | 647 | 35.46 | 40.18 | 18.29 | 19.63 |
+| Python leap-year function | 64 | 34.10 | 36.23 | 24.93 | 26.62 |
+
+Each column reports median tokens/s for three greedy requests per task after one warm-up, with reasoning off and two prompt tokens cached. The direct kernel at `31b7792e` and the grouped kernel produced identical replies on all 12 paired requests, including warm-ups. Both runs used DSpark.
+
+In a separate 79-token prose test, plain and drafted replies matched with two tokens cached but diverged with 43 cached. Greedy drafting can change the wording of a reply.
 
 #### Concurrent requests on the same M3 Ultra
 

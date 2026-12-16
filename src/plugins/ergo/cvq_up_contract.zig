@@ -2,6 +2,8 @@ const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const ops = @import("../../mlx/ops.zig");
 const kc = @import("../../sdk/testing/kernel_contract/root.zig");
+const grouped = @import("cvq_up_grouped.zig");
+const metal_device = @import("../../mlx/device.zig");
 const up = @import("cvq_up.zig");
 const trellis = @import("trellis.zig");
 
@@ -21,6 +23,29 @@ const launch: metal.Launch = .{
     .m2 = up.threads,
 };
 
+const pair_launch: metal.Launch = .{
+    .name = grouped.grouped_name,
+    .inputs = grouped.grouped_inputs,
+    .outputs = up.outputs,
+    .source = grouped.grouped_source,
+    .header = grouped.grouped_header,
+    .tg_bytes = 0,
+    .min_gen = 15,
+    .m1 = up.threads,
+    .m2 = up.threads,
+};
+const lane_pair_launch: metal.Launch = .{
+    .name = grouped.grouped_lanes_name,
+    .inputs = grouped.grouped_inputs,
+    .outputs = up.outputs,
+    .source = grouped.grouped_source,
+    .header = grouped.grouped_header,
+    .tg_bytes = 0,
+    .min_gen = 15,
+    .m1 = up.threads,
+    .m2 = up.threads,
+};
+
 const expert_count = 8;
 const patterns = 16;
 const slabs_per_expert = up.output_width / up.slab_rows;
@@ -34,6 +59,7 @@ const Fixture = struct {
     picks: []u32 = &.{},
     decoded: []i8 = &.{},
     corrupt: bool = false,
+    experts: c_int = expert_count,
 
     pub fn deinit(c: *Fixture) void {
         c.rig.a.free(c.x);
@@ -42,11 +68,18 @@ const Fixture = struct {
         c.rig.deinit();
     }
 
-    pub fn geometry(_: *const Fixture, sh: Shape) ?metal.Geometry {
+    pub fn geometry(c: *const Fixture, sh: Shape) ?metal.Geometry {
         if (sh.k != up.input_width or sh.n != up.output_width) return null;
         const rows = std.math.cast(c_int, sh.rows) orelse return null;
         const grid = up.grid(rows) orelse return null;
-        var geo: metal.Geometry = .{ .grid = grid, .tg = .{ up.threads, 1, 1 } };
+        var geo: metal.Geometry = .{
+            .grid = if (c.launch == &launch) grid else grouped.groupedGrid(rows, c.experts, 2),
+            .tg = .{ up.threads, 1, 1 },
+        };
+        if (c.launch != &launch) {
+            geo.int("TILE", 2);
+            geo.flag("LANE_LAYOUT", c.launch == &lane_pair_launch);
+        }
         geo.out(&.{ rows, up.top_k, up.output_width }, .float32);
         return geo;
     }
@@ -70,9 +103,10 @@ const Fixture = struct {
         errdefer a.free(decoded);
         const codes = try a.alloc(u8, (5 + 6 + 7 + 8) * 65536 + 3);
         defer a.free(codes);
-        const scales = try a.alloc(f64, expert_count * up.output_width);
+        const experts: usize = @intCast(c.experts);
+        const scales = try a.alloc(f64, experts * up.output_width);
         defer a.free(scales);
-        const slabs = try a.alloc(u32, expert_count * slabs_per_expert * 4);
+        const slabs = try a.alloc(u32, experts * slabs_per_expert * 4);
         defer a.free(slabs);
 
         var prng = std.Random.DefaultPrng.init(seed);
@@ -113,7 +147,7 @@ const Fixture = struct {
             }
             offset += slab.len;
         }
-        for (0..expert_count) |expert| {
+        for (0..experts) |expert| {
             for (0..slabs_per_expert) |slab| {
                 const band = rateIndex(expert, slab);
                 slabs[(expert * slabs_per_expert + slab) * 4 ..][0..4].* = .{ @intCast(offsets[band]), 0, @intCast(rates[band]), 0 };
@@ -126,7 +160,7 @@ const Fixture = struct {
             slabs[idx + 8 + 1] = 1;
             slabs[idx + 12 + 3] = 1;
             slabs[idx + 16] = @intCast(codes.len - 128);
-            picks[1] = expert_count;
+            picks[1] = @intCast(experts);
         }
 
         c.rig.reset();
@@ -136,8 +170,8 @@ const Fixture = struct {
             try c.rig.inputRaw(.uint32, &.{ rows, up.top_k }, std.mem.sliceAsBytes(picks)),
             try c.rig.inputRaw(.int8, &.{256}, std.mem.asBytes(&lut)),
             try c.rig.inputRaw(.uint8, &.{@intCast(codes.len)}, codes),
-            try c.rig.inputRaw(.uint32, &.{ expert_count, slabs_per_expert, 4 }, std.mem.sliceAsBytes(slabs)),
-            try c.rig.input(.float32, &.{ expert_count, up.output_width }, scales),
+            try c.rig.inputRaw(.uint32, &.{ c.experts, slabs_per_expert, 4 }, std.mem.sliceAsBytes(slabs)),
+            try c.rig.input(.float32, &.{ c.experts, up.output_width }, scales),
         };
         a.free(c.x);
         a.free(c.picks);
@@ -155,7 +189,29 @@ const Fixture = struct {
     }
 
     pub fn run(c: *Fixture) !void {
-        try c.rig.launch(c.launch, c.geometry(c.sh).?, &c.args);
+        const geo = c.geometry(c.sh).?;
+        if (c.launch == &launch) return c.rig.launch(c.launch, geo, &c.args);
+        var g = ops.Graph.init(c.rig.a, c.rig.stream());
+        defer g.deinit();
+        const rows: c_int = @intCast(c.sh.rows);
+        const plan = try grouped.plan(&g, c.args[1], c.args[5], rows, c.experts, 2);
+        var args = c.args ++ [_]Array{plan};
+        if (c.launch == &lane_pair_launch) args[0] = try grouped.laneActivations(&g, args[0], rows);
+        try c.rig.launch(c.launch, geo, &args);
+    }
+
+    pub fn replaced(c: *Fixture) ![]const u8 {
+        var g = ops.Graph.init(c.rig.a, c.rig.stream());
+        defer g.deinit();
+        const old = metal_device.device_override;
+        defer metal_device.device_override = old;
+        metal_device.device_override = .{};
+        const direct = try up.project(&g, c.args[0], c.args[1], c.args[2], c.packedWeights());
+        return c.rig.bytesOf(&.{direct});
+    }
+
+    fn packedWeights(c: *const Fixture) @import("weights.zig").CVQ {
+        return .{ .codes = c.args[3], .slabs = c.args[4], .scale = c.args[5] };
     }
 
     fn project(c: *const Fixture, want: []f64, mag: ?[]f64, acc: spec.Accum, order: spec.Order) void {
@@ -207,6 +263,8 @@ fn depth(_: Shape) usize {
 }
 
 pub fn register(set: *kc.Set) !void {
+    try @import("cvq_up_aux_contract.zig").register(set);
+
     try set.add(Fixture, .{ .rig = metal.Rig.init(set.a) }, .{
         .name = "ergo packed CVQ up",
         .accum = .f32,
@@ -219,6 +277,18 @@ pub fn register(set: *kc.Set) !void {
             .{ .rows = 8, .n = up.output_width, .k = up.input_width },
         },
     }, null);
+    inline for (.{ 9, 32 }) |rows| {
+        const selected = if (rows == 9) &pair_launch else &lane_pair_launch;
+        try set.add(Fixture, .{ .rig = metal.Rig.init(set.a), .launch = selected, .experts = 256 }, .{
+            .name = if (rows == 9) "ergo packed CVQ up pairs" else "ergo packed CVQ up lane pairs",
+            .accum = .f32,
+            .depth = depth,
+            .ops = 2,
+            .out = .f32,
+            .replaces = "direct CVQ up",
+            .served = &.{.{ .rows = rows, .n = up.output_width, .k = up.input_width }},
+        }, null);
+    }
 }
 
 test "Ergo CVQ up matches the contract launch with two-dimensional code storage" {
@@ -251,4 +321,24 @@ test "Ergo CVQ up marks invalid slab ranges and expert IDs without reading them"
     for (values[0 .. 5 * up.slab_rows]) |v| try std.testing.expect(std.math.isNan(v));
     for (values[5 * up.slab_rows .. up.output_width]) |v| try std.testing.expect(std.math.isFinite(v));
     for (values[up.output_width .. 2 * up.output_width]) |v| try std.testing.expect(std.math.isNan(v));
+}
+
+test "Ergo CVQ grouped up wrapper preserves every activation bit at measured widths" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const t = std.testing;
+    const old = metal_device.device_override;
+    defer metal_device.device_override = old;
+    for ([_]usize{ 9, 32 }) |rows| {
+        const selected = if (rows == 9) &pair_launch else &lane_pair_launch;
+        var c: Fixture = .{ .rig = metal.Rig.init(t.allocator), .launch = selected, .experts = 256, .corrupt = true };
+        defer c.deinit();
+        try t.expect(try c.prepare(.{ .rows = rows, .n = up.output_width, .k = up.input_width }, .random, 11));
+        const reference = try t.allocator.dupe(u8, try c.replaced());
+        defer t.allocator.free(reference);
+        metal_device.device_override = .{ .gen = 15, .dies = 2 };
+        var g = ops.Graph.init(t.allocator, c.rig.stream());
+        defer g.deinit();
+        const actual = try up.project(&g, c.args[0], c.args[1], c.args[2], c.packedWeights());
+        try t.expectEqualSlices(u8, reference, try c.rig.bytesOf(&.{actual}));
+    }
 }

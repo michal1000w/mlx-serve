@@ -1,5 +1,7 @@
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
+const metal_device = @import("../../mlx/device.zig");
+const grouped = @import("cvq_up_grouped.zig");
 const ops = @import("../../mlx/ops.zig");
 const CVQ = @import("weights.zig").CVQ;
 const Array = ops.Array;
@@ -21,6 +23,17 @@ var kernel_cache: ?mlx.mlx_fast_metal_kernel = null;
 pub fn grid(rows: c_int) ?[3]c_int {
     if (rows <= 0 or rows > std.math.maxInt(c_int) / (top_k * output_width)) return null;
     return .{ output_width * 32, rows * top_k, 1 };
+}
+
+const Variant = enum { direct, pairs, lanes };
+
+fn variant(rows: c_int, experts: c_int, hardware: metal_device.Device) Variant {
+    if (experts != 256 or hardware.gen != 15 or hardware.dies != 2) return .direct;
+    return switch (rows) {
+        9 => .pairs,
+        32 => .lanes,
+        else => .direct,
+    };
 }
 
 /// Projects rotated FP32 activations into selected expert rows and applies ReLU².
@@ -48,6 +61,11 @@ pub fn project(g: *Graph, x: Array, ids: Array, lut: Array, w: CVQ) !Array {
         return error.InvalidErgoCvqUpDtype;
     if (!mlx.streamIsGpu(g.s) or mlx.cudaAvailable() or !mlx.metalKernelsAvailable())
         return error.ErgoCvqUpMetalUnavailable;
+
+    if (experts == 256 and (rows == 9 or rows == 32)) {
+        const mode = variant(rows, experts, metal_device.device());
+        if (mode != .direct) return grouped.project(g, x, ids, lut, w, rows, experts, 2, mode == .lanes);
+    }
 
     const kernel = kernel_cache orelse blk: {
         const names = mlx.mlx_vector_string_new_data(inputs.ptr, inputs.len);
@@ -84,4 +102,17 @@ test "Ergo CVQ up rejects incorrect activation geometry before Metal launch" {
     defer g.deinit();
     const x = try g.fromSlice(f32, &.{0}, &.{ 1, 1 });
     try std.testing.expectError(error.InvalidErgoCvqUpShape, project(&g, x, .{}, .{}, .{ .codes = .{}, .slabs = .{}, .scale = .{} }));
+}
+
+test "Ergo grouped CVQ dispatch is limited to measured M3 Ultra widths" {
+    const t = std.testing;
+    const ultra: metal_device.Device = .{ .gen = 15, .dies = 2 };
+    try t.expectEqual(Variant.pairs, variant(9, 256, ultra));
+    try t.expectEqual(Variant.lanes, variant(32, 256, ultra));
+    for ([_]c_int{ 1, 8, 10, 31, 33 }) |rows| {
+        try t.expectEqual(Variant.direct, variant(rows, 256, ultra));
+    }
+    try t.expectEqual(Variant.direct, variant(9, 32, ultra));
+    try t.expectEqual(Variant.direct, variant(9, 256, .{ .gen = 15, .dies = 1 }));
+    try t.expectEqual(Variant.direct, variant(32, 256, .{ .gen = 17, .dies = 2 }));
 }

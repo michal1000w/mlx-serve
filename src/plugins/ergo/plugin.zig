@@ -39,9 +39,14 @@ fn bill(p: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) 
         const down: u64 = @intCast(w8.majorParts(@intCast(width)));
         break :blk (up * width + down * hidden) * @sizeOf(f32);
     } else 0;
+    const grouped_up = @import("cvq_up_grouped.zig");
+    const grouped = if (c.pack_kind == .cvq_v23 and hidden == 8192 and c.num_experts == 256)
+        @max(grouped_up.bytesPerRow(9, 256, false), grouped_up.bytesPerRow(32, 256, true))
+    else
+        0;
     const logits = @as(u64, c.vocab_size) * @sizeOf(f32);
     const captures = 5 * hidden * (@sizeOf(f32) + 2 * @sizeOf(u16));
-    out.* = .{ .prefill_streams = prefill_eval_every * (experts + shared) + logits + captures };
+    out.* = .{ .prefill_streams = prefill_eval_every * (experts + shared + grouped) + logits + captures };
 }
 
 fn draftEnabled(json: abi.Str) bool {
@@ -331,7 +336,7 @@ test "Ergo Ciru reciprocal factors are in the mandatory resident bill only for C
     }
 }
 
-test "Ergo shared CVQ bills both split projections at each pending layer" {
+test "Ergo CVQ bill includes split projections and grouped buffers at each pending layer" {
     var c = try config.Config.parse(std.testing.allocator, @embedFile("../../fixtures/model-configs/ergo-cvq-v23.json"));
     const parsed: abi.Parsed = .{ .private = &c };
     var cvq_bill: abi.Bill = .{};
@@ -339,5 +344,9 @@ test "Ergo shared CVQ bills both split projections at each pending layer" {
     bill(&parsed, &.{ .context = 16384 }, &cvq_bill);
     c.pack_kind = .bf16;
     bill(&parsed, &.{ .context = 16384 }, &native);
-    try std.testing.expectEqual(native.prefill_streams + prefill_eval_every * 2 * 32 * 8192 * @sizeOf(f32), cvq_bill.prefill_streams);
+    const grouped_up = @import("cvq_up_grouped.zig");
+    try std.testing.expectEqual(@as(u64, 65), grouped_up.bytesPerRow(9, 256, false));
+    const grouped_per_row = (32 * 8192 * @sizeOf(f32) + 513 * @sizeOf(u32) + 31) / 32;
+    try std.testing.expectEqual(@as(u64, grouped_per_row), grouped_up.bytesPerRow(32, 256, true));
+    try std.testing.expectEqual(native.prefill_streams + prefill_eval_every * (2 * 32 * 8192 * @sizeOf(f32) + grouped_per_row), cvq_bill.prefill_streams);
 }
