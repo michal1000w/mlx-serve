@@ -46,17 +46,17 @@ Mac Studio M3 Ultra, 512 GiB unified memory, ReleaseFast with full warm-up. Rate
 
 #### Amazon Ergo 1.1T with paired expert projections on M3 Ultra
 
-When two rows select the same expert, the grouped kernel decodes its CVQ weights once for both up projections. This applies to 256-expert layers during 32-row prefill and nine-row verification.
+When two rows select the same expert, the grouped kernel decodes its CVQ weights once for both up projections. This applies to 256-expert layers during 32-row prefill and nine-row verification. Prefill also shares the lookup table across each threadgroup. Verification computes router scores one row at a time to match plain decoding.
 
 | Task | Prompt tokens | Direct prefill | Grouped prefill | Direct DSpark decode | Grouped DSpark decode |
 |---|---:|---:|---:|---:|---:|
-| Original paragraph | 62–63 | 34.13 | 36.15 | 10.62 | 10.88 |
-| Arithmetic | 647 | 35.46 | 40.18 | 18.29 | 19.63 |
-| Python leap-year function | 64 | 34.10 | 36.23 | 24.93 | 26.62 |
+| Original paragraph | 62–63 | 34.13 | 37.23 | 10.62 | 10.94 |
+| Arithmetic | 647 | 35.46 | 42.08 | 18.29 | 19.71 |
+| Python leap-year function | 64 | 34.10 | 37.05 | 24.93 | 26.73 |
 
 Each column reports median tokens/s for three greedy requests per task after one warm-up, with reasoning off and two prompt tokens cached. The direct kernel at `31b7792e` and the grouped kernel produced identical replies on all 12 paired requests, including warm-ups. Both runs used DSpark.
 
-In a separate 79-token prose test, plain and drafted replies matched with two tokens cached but diverged with 43 cached. Greedy drafting can change the wording of a reply.
+In a separate 79-token prose test, plain and drafted replies matched with two tokens cached (64 generated tokens) and again with 43 cached (72 generated tokens). The two cache settings produced different paragraphs.
 
 #### Concurrent requests on the same M3 Ultra
 

@@ -127,7 +127,7 @@ fn runForward(cfg: *const config.Config, weights: *const weights_mod.Weights, s:
         const ffn_out = switch (layer.ffn) {
             .dense => |ff| try dense(lg, ffn_in, ff),
             .moe => |moe| blk: {
-                const route = try math.route(lg, ffn_in, moe.gate, moe.bias, @intCast(cfg.num_experts_per_tok), @floatCast(cfg.moe_routed_scaling_factor));
+                const route = try math.route(lg, ffn_in, moe.gate, moe.bias, @intCast(cfg.num_experts_per_tok), @floatCast(cfg.moe_routed_scaling_factor), f.mode == .verify);
                 const flat = try lg.reshape(ffn_in, &.{ rows, @intCast(cfg.hidden_size) });
                 const ciru = moe.up.slabs.ctx != null;
                 const expert_rows = if (ciru)

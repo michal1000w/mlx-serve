@@ -21,14 +21,26 @@ pub fn residual(g: *Graph, residual_f32: Array, branch_bf16: Array, post_norm: A
 }
 
 /// Return [tokens, k] expert indices in descending corrected-score order and FP32 weights rounded through BF16.
-pub fn route(g: *Graph, normalized_bf16: Array, gate_kernel: Array, bias_f32: Array, k: c_int, scaling: f32) !Route {
+pub fn route(g: *Graph, normalized_bf16: Array, gate_kernel: Array, bias_f32: Array, k: c_int, scaling: f32, serial: bool) !Route {
     var c = g.scope();
     defer c.deinit();
     const kernel_shape = ops.shape(gate_kernel);
     if (kernel_shape.len != 2 or k < 1 or k > kernel_shape[1]) return error.InvalidErgoRouterShape;
     const tokens = try c.reshape(normalized_bf16, &.{ -1, kernel_shape[0] });
     // The operands enter in BF16, and the router consumes the FP32 dot product.
-    const scores = try c.sigmoid(try c.matmul(try c.astype(tokens, .float32), try c.astype(gate_kernel, .float32)));
+    const inputs = try c.astype(tokens, .float32);
+    const gate = try c.astype(gate_kernel, .float32);
+    const rows = ops.shape(inputs)[0];
+    const logits = if (serial and rows > 1) blk: {
+        const products = try c.a.alloc(Array, @intCast(rows));
+        defer c.a.free(products);
+        for (products, 0..) |*product, index| {
+            const row: c_int = @intCast(index);
+            product.* = try c.matmul(try c.sliceAxis(inputs, 0, row, row + 1), gate);
+        }
+        break :blk try c.concat(products, 0);
+    } else try c.matmul(inputs, gate);
+    const scores = try c.sigmoid(logits);
     const corrected = try c.add(scores, bias_f32);
     const order = try c.argsort(try c.neg(corrected), -1);
     const ids = try c.sliceAxis(order, 1, 0, k);
@@ -123,7 +135,7 @@ test "Ergo math matches Amazon oracle on Metal" {
     const res_gold = try g.fromSlice(f32, &.{ 1.199422836303711, 2.5885653495788574, 0.3201800584793091, 4.422184467315674 }, &.{ 2, 2 });
     const relu_gold = try g.fromSlice(f32, &.{ 4.0, 0.0, 0.0, 0.212890625 }, &.{ 2, 2 });
 
-    const routed = try route(&g, x, kernel, bias, 2, 1.4142135623730951);
+    const routed = try route(&g, x, kernel, bias, 2, 1.4142135623730951, false);
     try std.testing.expectEqual(.float32, ops.dtype(routed.weights));
     try checkF32(&g, ids_gold, routed.indices, 0);
     try checkF32(&g, route_gold, routed.weights, 0);
@@ -283,4 +295,47 @@ test "Ergo Ciru precomputed factors reproduce exact FP32 restoration across widt
         try ops.evalMany(&.{ want, got });
         try std.testing.expectEqualSlices(u32, @as([*]const u32, @ptrCast(mlx.mlx_array_data_float32(want).?))[0 .. slots * h], @as([*]const u32, @ptrCast(mlx.mlx_array_data_float32(got).?))[0 .. slots * h]);
     }
+}
+
+test "Ergo verify routing preserves serial expert IDs and weights at nine rows" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const std = @import("std");
+    const t = std.testing;
+    const metal = @import("../../sdk/testing/kernel_contract/metal.zig");
+    var rig = metal.Rig.init(t.allocator);
+    defer rig.deinit();
+    var g = Graph.init(t.allocator, rig.stream());
+    defer g.deinit();
+    const rows = 9;
+    const width = 8192;
+    const experts = 256;
+    const top_k = 8;
+    const router = try t.allocator.alloc(f32, width * experts);
+    defer t.allocator.free(router);
+    const input = try t.allocator.alloc(f32, rows * width);
+    defer t.allocator.free(input);
+    var bias: [experts]f32 = undefined;
+    // This seed puts the M3 Ultra's second row near a BF16 weight boundary.
+    var prng = std.Random.DefaultPrng.init(0x4552474f + 2884);
+    const rng = prng.random();
+    for (router) |*v| v.* = (rng.float(f32) + rng.float(f32) + rng.float(f32) - 1.5) * 0.024;
+    for (input) |*v| v.* = (rng.float(f32) + rng.float(f32) + rng.float(f32) - 1.5) * 2;
+    for (&bias) |*v| v.* = (rng.float(f32) - 0.5) * 0.2;
+    const x = try g.astype(try g.fromSlice(f32, input, &.{ rows, width }), .bfloat16);
+    const gate = try g.astype(try g.fromSlice(f32, router, &.{ width, experts }), .bfloat16);
+    const b = try g.fromSlice(f32, &bias, &.{experts});
+    const batched = try route(&g, x, gate, b, top_k, @sqrt(8.0), true);
+    var serial_ids: [rows]Array = undefined;
+    var serial_weights: [rows]Array = undefined;
+    for (&serial_ids, &serial_weights, 0..) |*ids, *weights, i| {
+        const row: c_int = @intCast(i);
+        const single = try route(&g, try g.sliceAxis(x, 0, row, row + 1), gate, b, top_k, @sqrt(8.0), false);
+        ids.* = single.indices;
+        weights.* = single.weights;
+    }
+    const expected = try t.allocator.dupe(u8, try rig.bytesOf(&.{
+        try g.concat(&serial_ids, 0), try g.concat(&serial_weights, 0),
+    }));
+    defer t.allocator.free(expected);
+    try t.expectEqualSlices(u8, expected, try rig.bytesOf(&.{ batched.indices, batched.weights }));
 }
